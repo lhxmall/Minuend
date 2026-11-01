@@ -6,7 +6,7 @@ use minuend_types::{
     VAULT_AA_ADDRESS,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub mod deposit_verify;
 pub mod frame;
@@ -714,13 +714,31 @@ impl Batch {
         if replay.state.state_root() != prev_root {
             return Err(SettleError::PrevMismatch);
         }
-        if self
+        // Deposits the producer REJECTED are posted as `R:` and carry no
+        // evidence (often there is no vault payment at all). Only the
+        // deposits posted as applied need evidence and an endorsement; a
+        // rejected one is replayed unendorsed, so it is rejected again
+        // whatever the validator's own AA feed saw. (Demanding evidence for
+        // every deposit unit let one bogus deposit unit jam an honest
+        // batch, and endorsing every one replayed a deposit the producer
+        // rejected for a lagging endorsement as applied.) A lying label
+        // cannot help the producer: the replayed descriptors must match
+        // the posted ops root.
+        let posted_rejected =
+            |i: usize| self.ops.len() == self.units.len() && self.ops[i].starts_with("R:");
+        let applied_units: Vec<minuend_dag::Unit> = self
             .units
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !posted_rejected(*i))
+            .map(|(_, u)| u.clone())
+            .collect();
+        if applied_units
             .iter()
             .any(|u| matches!(u.op, minuend_dag::Op::AssetDeposit { .. }))
         {
             // H2: deposit anchors are no longer self-attested — every batch
-            // carrying AssetDeposit ops must present independently
+            // carrying applied AssetDeposit ops must present independently
             // verifiable evidence (joint pays the vault the claimed amount
             // in the claimed asset). Any failure maps to DepositEvidence.
             // Pre-deploy (empty expected vault) evidence checks skip when
@@ -731,7 +749,7 @@ impl Batch {
                 return Err(SettleError::DepositEvidence);
             }
             deposit_verify::verify_all(
-                &self.units,
+                &applied_units,
                 &self.deposit_evidences,
                 &vault,
                 &replay.state.assets,
@@ -740,11 +758,19 @@ impl Batch {
         }
         // The endorsement is keyed by asset, so an anchor that paid one
         // asset can never credit another.
-        for u in &self.units {
-            if let minuend_dag::Op::AssetDeposit { aa_unit, asset, .. } = &u.op {
-                replay.state.deposits_allowed.insert((*aa_unit, *asset));
+        // (A rejected duplicate of an applied deposit keeps the endorsement.)
+        let key = |u: &minuend_dag::Unit| match &u.op {
+            minuend_dag::Op::AssetDeposit { aa_unit, asset, .. } => Some((*aa_unit, *asset)),
+            _ => None,
+        };
+        let endorsed: HashSet<([u8; 32], minuend_types::AssetId)> =
+            applied_units.iter().filter_map(key).collect();
+        for (i, u) in self.units.iter().enumerate() {
+            if let Some(k) = key(u).filter(|k| posted_rejected(i) && !endorsed.contains(k)) {
+                replay.state.deposits_allowed.remove(&k);
             }
         }
+        replay.state.deposits_allowed.extend(endorsed);
         for u in &self.units {
             replay.ingest(u.clone()).map_err(|_| SettleError::Replay)?;
         }
@@ -1655,6 +1681,77 @@ mod tests {
         let mut batch = Batch::from_applied(&pre.state, &mut eng, &applied).unwrap();
         batch.deposit_evidences = evidences;
         batch.validate_against(prev_root, &mut pre).unwrap();
+    }
+
+    #[test]
+    fn rejected_deposit_in_an_honest_batch_validates() {
+        // A deposit the producer rejected (its vault payment was not
+        // endorsed when it applied: watcher lag, a bounced payment, or no
+        // payment at all) is posted as R: with no evidence. Replay used to
+        // demand evidence for EVERY deposit unit and endorse every one, so
+        // the honest batch failed validation (anyone could jam the
+        // operator with one bogus deposit unit), and a lagging deposit
+        // with evidence replayed as applied.
+        for with_evidence in [false, true] {
+            let (mut eng, pre, mut applied, prev_root, mut evidences) = seed_batch();
+            let j3 = payment_joint(3, 500 * USD_SCALE, None, &test_addr(3));
+            let a3: [u8; 32] = obyte_hash::get_unit_hash(&j3).unwrap();
+            let d3 = sign_unit(
+                vec![*applied.last().unwrap()],
+                Op::AssetDeposit {
+                    asset: minuend_types::COLLATERAL_ASSET,
+                    account: acct_of(&sk(3)),
+                    addr: test_addr(3),
+                    amount: 500 * USD_SCALE as i128,
+                    aa_unit: a3,
+                },
+                &sk(3),
+            );
+            let id3 = unit_id(&d3);
+            applied.push(id3);
+            eng.ingest(d3).unwrap();
+            assert_eq!(eng.unit_applied(&id3), Some(false), "not endorsed");
+            if with_evidence {
+                evidences.push(evidence_from(
+                    &j3,
+                    (500 * USD_SCALE as i128).to_string(),
+                    minuend_types::COLLATERAL_ASSET,
+                ));
+            }
+            let mut batch = Batch::from_applied(&pre.state, &mut eng, &applied).unwrap();
+            assert!(batch.ops[4].starts_with("R:"));
+            batch.deposit_evidences = evidences;
+            let mut replay = pre.clone();
+            assert_eq!(
+                batch.validate_against(prev_root, &mut replay),
+                Ok(()),
+                "evidence {with_evidence}"
+            );
+        }
+        // A rejected duplicate of an applied deposit (same anchor) must not
+        // take the applied one's endorsement away.
+        let (mut eng, pre, mut applied, prev_root, evidences) = seed_batch();
+        let j1 = payment_joint(1, 10_000 * USD_SCALE, None, &test_addr(1));
+        let a1: [u8; 32] = obyte_hash::get_unit_hash(&j1).unwrap();
+        let dup = sign_unit(
+            vec![*applied.last().unwrap()],
+            Op::AssetDeposit {
+                asset: minuend_types::COLLATERAL_ASSET,
+                account: acct_of(&sk(1)),
+                addr: test_addr(1),
+                amount: 10_000 * USD_SCALE as i128,
+                aa_unit: a1,
+            },
+            &sk(1),
+        );
+        let did = unit_id(&dup);
+        applied.push(did);
+        eng.ingest(dup).unwrap();
+        assert_eq!(eng.unit_applied(&did), Some(false), "duplicate anchor");
+        let mut batch = Batch::from_applied(&pre.state, &mut eng, &applied).unwrap();
+        batch.deposit_evidences = evidences;
+        let mut replay = pre.clone();
+        assert_eq!(batch.validate_against(prev_root, &mut replay), Ok(()));
     }
 
     #[test]
