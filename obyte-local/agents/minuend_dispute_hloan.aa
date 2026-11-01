@@ -236,8 +236,8 @@
 							term: 1,
 							challenger: "{$c}",
 							n: "{$n}",
-							ct: "q{$ct}",
-							lt: "q{$lt1}",
+							ct: "{'q' || $ct}",
+							lt: "{'q' || $lt1}",
 							unp: "{$unp ? 1 : 0}",
 							net: "{$net ? 1 : 0}"
 						}

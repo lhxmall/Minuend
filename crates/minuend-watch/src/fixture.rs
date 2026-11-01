@@ -887,14 +887,14 @@ fn row_val(b: &Batch, k: usize, pfx: &str) -> u128 {
 /// far the pool can go.
 pub const BIG: i128 = 1_234_567_891;
 
-/// F3 at 18-19 digits, batch at height 52: the honest borrow, repay and
+/// F3 at 18-19 digits, batch at height 44: the honest borrow, repay and
 /// LP deposit/withdraw claims bounce; one unit off in the low digits of
 /// the loan, the pool cash or the LP shares is a verdict.
 pub fn big_lend_scenarios() -> Vec<Scenario> {
     let mut out = Vec::new();
-    let c = lend_chain_at(BIG, 50);
+    let c = lend_chain_at(BIG, 42);
     let b = c.batch();
-    assert_eq!(b.checkpoint.height, 52);
+    assert_eq!(b.checkpoint.height, 44);
     assert!(
         build_proof(&b, &mut c.replay(), &[], 0).is_none(),
         "honest big lend batch"
@@ -912,7 +912,7 @@ pub fn big_lend_scenarios() -> Vec<Scenario> {
         assert_eq!(p.pred, pred, "{name}");
         Scenario::new(name, &liar, p, true)
     };
-    // Height-bound verdicts first (each re-submits the frozen height 52).
+    // Height-bound verdicts first (each re-submits the frozen height 44).
     let owed = row_val(&b, 1, &loan_pfx());
     out.push(liar_at(
         1,
@@ -968,15 +968,15 @@ pub fn big_lend_scenarios() -> Vec<Scenario> {
     out
 }
 
-/// F4 at 18-19 digits, batch at height 62: the refused withdrawal
+/// F4 at 18-19 digits, batch at height 47: the refused withdrawal
 /// relabelled applied is a verdict; the honest withdrawal and transfer
 /// walks (bal: and loan: rows past 15 digits) bounce.
 pub fn big_health_scenarios() -> Vec<Scenario> {
     let m = BIG as u128;
     let mut out = Vec::new();
-    let c = health_chain_at(BIG, 60);
+    let c = health_chain_at(BIG, 45);
     let b = c.batch();
-    assert_eq!(b.checkpoint.height, 62);
+    assert_eq!(b.checkpoint.height, 47);
     assert!(
         build_proof(&b, &mut c.replay(), &[], 0).is_none(),
         "honest big health batch"
@@ -1108,16 +1108,18 @@ pub fn venue_scenarios() -> Vec<Scenario> {
     out
 }
 
-/// Every risk scenario in E2E order (heights of height-bound claims grow).
+/// Every risk scenario in E2E order (heights of height-bound claims grow;
+/// the rollup keeps at most 50 heights unfinalized, so claims that read
+/// no height go before the first height-bound batch at 22).
 pub fn risk_scenarios() -> Vec<Scenario> {
     let mut all = transfer_scenarios();
     all.extend(supply_scenarios());
+    all.extend(venue_scenarios());
     all.extend(lend_scenarios());
     all.extend(health_scenarios());
     all.extend(end_scenarios());
     all.extend(big_lend_scenarios());
     all.extend(big_health_scenarios());
-    all.extend(venue_scenarios());
     all
 }
 
