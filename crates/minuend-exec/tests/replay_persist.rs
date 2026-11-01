@@ -482,7 +482,7 @@ fn failed_validate_against_does_not_persist_gov_nonce() {
     eng.state.height = 50;
 
     let alice = acct_of(&sk(1));
-    eng.state.perp_balances.insert(alice, 1_000);
+    eng.state.set_perp_balance(alice, 1_000);
     eng.state.perp_supply = 1_000;
     let prev = eng.state.clone();
 

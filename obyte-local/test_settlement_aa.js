@@ -160,9 +160,9 @@ function bounceDetail(res) {
 // filler tree uses FILL_TAKER (flat) + META1. All proofs below are real
 // merkle.getMerkleProof paths — no dummy self-proofs.
 const DEP_ACCT = "a".repeat(64);
-const DEP_PRE = `acct:${DEP_ACCT}:1000000:0:0`;
+const DEP_PRE = `bal:${DEP_ACCT}:0:1000000:0`;
 const FILL_TAKER = "b".repeat(64);
-const FILL_TAKER_PRE = `acct:${FILL_TAKER}:0:0:0`;
+const FILL_TAKER_PRE = `bal:${FILL_TAKER}:0:0:0`;
 const META1 = `meta:1:1:1000:500:5:100:0:100:0:0`;
 const META2 = `meta:2:1:1000:500:5:100:0:100:0:0`;
 const POS2 = `pos:${FILL_TAKER}:2:50000000:90000000`;
@@ -354,7 +354,7 @@ async function main() {
   const acct = DEP_ACCT;
   const opD = "d:" + acct + ":100000";
   const preLeaf = DEP_PRE;
-  const postLeaf = `acct:${acct}:1100000:0:0`;
+  const postLeaf = `bal:${acct}:0:1100000:0`;
   const OPS1 = pad2([opD], "ops1");
   const POST1 = pad2([postLeaf], "post1");
   const POST_WIT1 = merkle.getMerkleRoot(POST1);
@@ -392,7 +392,7 @@ async function main() {
   // H3 pre-tree (genesis leaves + one padding account) is hoisted here because
   // scenario 8's honest h2 submit must ALREADY commit it as wit_root_2:
   // every h3 k=0 predicate anchors pre_wit on wit_root_2.
-  const PAD_ACCT = `acct:${"c".repeat(64)}:5:0:0`;
+  const PAD_ACCT = `bal:${"c".repeat(64)}:0:5:0`;
   const H3_PRE = [DEP_PRE, FILL_TAKER_PRE, META1, META2, POS2, PAD_ACCT].sort();
   const H3_PRE_WIT = merkle.getMerkleRoot(H3_PRE);
   const H3_PRE_IDX = {};
@@ -421,7 +421,7 @@ async function main() {
   // ---- 6. omit: force empty hole (#23) → 'no fraud', height stays live ----
   // The LIAR trace commits here once: scenario 6 cannot freeze, and 7 must
   // not re-submit the same live height ('height taken').
-  const LIAR_POST1 = pad2([`acct:${acct}:1000000:0:0`], "liar1");
+  const LIAR_POST1 = pad2([`bal:${acct}:0:1000000:0`], "liar1");
   const LIAR_WIT1 = merkle.getMerkleRoot(LIAR_POST1);
   const LIAR_TRACE1 = pad2([LIAR_WIT1], "liartrace1");
   const LIAR_TRACE_ROOT1 = merkle.getMerkleRoot(LIAR_TRACE1);
@@ -539,7 +539,7 @@ async function main() {
   const OPS3 = pad2([H3_OP], "ops3");
   const OPS3_ROOT = merkle.getMerkleRoot(OPS3);
   const OPS3_PROOF = merkle.getMerkleProof(OPS3, 0);
-  const POST_H = [`acct:${takerH}:-500:0:0`, META1, `pos:${takerH}:1:100000000:100000000`].sort();
+  const POST_H = [`bal:${takerH}:0:-500:0`, META1, `pos:${takerH}:1:100000000:100000000`].sort();
   const POST_H_WIT = merkle.getMerkleRoot(POST_H);
   const TRACE_H = pad2([POST_H_WIT], "traceh");
   const TRACE_H_ROOT = merkle.getMerkleRoot(TRACE_H);
@@ -578,7 +578,7 @@ async function main() {
   const PKG_OP = "d:" + DEP_ACCT + ":100000";
   const PKG_OPS = pad2([PKG_OP], "pkgops");
   const PKG_OPS_ROOT = merkle.getMerkleRoot(PKG_OPS);
-  const PKG_POST = pad2([`acct:${DEP_ACCT}:1000000:0:0`], "pkgpost");
+  const PKG_POST = pad2([`bal:${DEP_ACCT}:0:1000000:0`], "pkgpost");
   const PKG_WIT = merkle.getMerkleRoot(PKG_POST);
   const PKG_TRACE = pad2([PKG_WIT], "pkgtrace");
   const PKG_TRACE_ROOT = merkle.getMerkleRoot(PKG_TRACE);
@@ -873,22 +873,23 @@ async function main() {
   // Scenario 22 drained the pool to 0 — fund the floor for 24..32.
   await trigger(operator, rollup, { pool: 1 }, POOL_FUND_GROSS);
   // ---- 24. honest GovDeposit batches never freeze (#37-5) -----------------
-  // D: moves PERP (col pinned): the pre-fix AA judged it by collateral
-  // math and verdict-froze the honest height. Post-fix the gov arm
-  // compares the PERP column and bounces 'no fraud'.
-  // Fixture: DEP_ACCT pre (col=1000000, perp=0) → post (col=1000000,
-  // perp=50000) with op D:{acct}:50000, committed at fresh h16.
+  // D: moves PERP = asset 1, a separate bal: row. DEP_ACCT has no asset-1
+  // row in the genesis tree, so the pre leg is a pre_absent proof: the
+  // row key `bal:{acct}:1:` sorts between the ADJACENT genesis members
+  // DEP_PRE (index 0) and FILL_TAKER_PRE (index 1).
+  // Fixture: no PERP row → post bal:{acct}:1:50000:0 with op
+  // D:{acct}:50000, committed at fresh h16.
   // LIAR first (verdict freezes h16), honest second (frozen-branch
   // resubmit, then 'no fraud'): a live height cannot be submitted twice.
   const govAcct = DEP_ACCT;
   const govOp = "D:" + govAcct + ":50000";
   const GOV_OPS = pad2([govOp], "govops");
   const GOV_OPS_ROOT = merkle.getMerkleRoot(GOV_OPS);
-  const GOV_POST = pad2([`acct:${govAcct}:1000000:50000:0`], "govpost");
+  const GOV_POST = pad2([`bal:${govAcct}:1:50000:0`], "govpost");
   const GOV_WIT = merkle.getMerkleRoot(GOV_POST);
   const GOV_TRACE = pad2([GOV_WIT], "govtrace");
   const GOV_TRACE_ROOT = merkle.getMerkleRoot(GOV_TRACE);
-  const GOV_LIAR = pad2([`acct:${govAcct}:1000000:50001:0`], "govliar");
+  const GOV_LIAR = pad2([`bal:${govAcct}:1:50001:0`], "govliar");
   const GOV_LIAR_WIT = merkle.getMerkleRoot(GOV_LIAR);
   const GOV_LIAR_TRACE = pad2([GOV_LIAR_WIT], "govliartrace");
   const GOV_LIAR_TRACE_ROOT = merkle.getMerkleRoot(GOV_LIAR_TRACE);
@@ -923,14 +924,31 @@ async function main() {
     pre_wit: WIT_ROOT,
     post_wit: GOV_WIT,
     post_proof: merkle.getMerkleProof(GOV_TRACE, 0),
-    pre_leaf: DEP_PRE,
+    pre_absent: true,
+    left: GENESIS_LEAVES[GENESIS_LEAVES.indexOf(DEP_PRE)],
+    left_proof: merkle.getMerkleProof(GENESIS_LEAVES, GENESIS_LEAVES.indexOf(DEP_PRE)),
+    right: GENESIS_LEAVES[GENESIS_LEAVES.indexOf(DEP_PRE) + 1],
+    right_proof: merkle.getMerkleProof(GENESIS_LEAVES, GENESIS_LEAVES.indexOf(DEP_PRE) + 1),
     post_leaf: GOV_POST[0],
-    pre_leaf_proof: merkle.getMerkleProof(GENESIS_LEAVES, GENESIS_LEAVES.indexOf(DEP_PRE)),
     post_leaf_proof: merkle.getMerkleProof(GOV_POST, 0),
   };
+  if (GENESIS_LEAVES.indexOf(DEP_PRE) !== 0 || GENESIS_LEAVES[1] !== FILL_TAKER_PRE)
+    throw new Error("gov fixture expects DEP_PRE, FILL_TAKER_PRE adjacent at 0,1");
   // ---- 25. forged gov leg verdicts (#37-5) --------------------------------
   // The LIAR commitment goes first: proven post PERP 50001 (off by one).
   await submitGovAt(GOV_LIAR_TRACE_ROOT);
+  // A non-adjacent "absence" pair (index 0 and 2) proves nothing: the
+  // challenger cannot fake a fresh row to frame an honest leg.
+  await triggerBounce(challenger, dispute, Object.assign({ pred: "deposit", height: 16 }, govHonest, {
+    trace_root: GOV_LIAR_TRACE_ROOT,
+    post_wit: GOV_LIAR_WIT,
+    post_proof: merkle.getMerkleProof(GOV_LIAR_TRACE, 0),
+    post_leaf: GOV_LIAR[0],
+    post_leaf_proof: merkle.getMerkleProof(GOV_LIAR, 0),
+    right: GENESIS_LEAVES[2],
+    right_proof: merkle.getMerkleProof(GENESIS_LEAVES, 2),
+  }), 20000, "no fraud");
+  console.log("25a. non-adjacent absence pair bounces 'no fraud'");
   await triggerVerdict(challenger, dispute, Object.assign({ pred: "deposit", height: 16 }, govHonest, {
     trace_root: GOV_LIAR_TRACE_ROOT,
     post_wit: GOV_LIAR_WIT,
@@ -949,7 +967,7 @@ async function main() {
   await triggerBounce(challenger, dispute, Object.assign({ pred: "deposit", height: 16 }, govHonest), 20000, "no fraud");
   st = await vars(rollup);
   if (Number(st.frozen_16 || 0) !== 0) throw new Error("honest gov deposit froze h16!");
-  console.log("24. honest GovDeposit bounces 'no fraud' — gov arm compares PERP");
+  console.log("24. honest GovDeposit bounces 'no fraud' — gov arm reads the asset-1 row");
   // ---- 26-31: plain submits at h17..h22 (the k=1 fill_math/skip drills
   // that used these heights were removed with the fill predicates) --------
   for (let hh = 17; hh <= 22; hh++) await sendCombinedSubmit(operator, hh, STATE_ROOT, STATE_ROOT);

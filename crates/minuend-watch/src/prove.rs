@@ -118,88 +118,63 @@ fn deposit_proof(
     }
     let acct_hex = parts[1].to_string();
     let amount: i128 = parts[2].parse().ok()?;
-    // #37-5: gov ops (D:/W:) move the PERP column, never collateral —
-    // mirror the dispute AA's split arm, else the watcher would flag
-    // honest gov batches (or miss gov lies aimed at the wrong column).
+    // Gov ops (D:/W:) move asset 1 (PERP), plain d:/w: move asset 0 —
+    // each asset has its own `bal:{acct}:{asset}:{balance}:{W}` leaf, so
+    // the predicate only ever reads the one leaf the op touches (mirrors
+    // the dispute AA arm).
     let is_gov = op.starts_with("D:") || op.starts_with("W:");
-    // Fresh account: no pre leaf — pre col is 0, and the AA takes the
+    let asset = if is_gov { 1 } else { 0 };
+    let key = format!("bal:{acct_hex}:{asset}:");
+    // Fresh row: no pre leaf — pre balance is 0, and the AA takes the
     // pre_absent non-membership geometry over the sorted pre leaves.
-    let pre_hit = pre_leaves
-        .iter()
-        .find(|l| l.starts_with(&format!("acct:{acct_hex}:")))
-        .cloned();
-    let (pre_col, pre_perp, pre_absent_fields): (i128, u128, serde_json::Value) =
-        match pre_hit.clone() {
-            Some(pre_leaf) => {
-                let c: i128 = pre_leaf.split(':').nth(2)?.parse().ok()?;
-                let p: u128 = pre_leaf.split(':').nth(3)?.parse().ok()?;
-                (c, p, serde_json::json!({}))
-            }
-            None => {
-                let mut sorted = pre_leaves.to_vec();
-                sorted.sort();
-                let ghost_key = format!("acct:{acct_hex}:");
-                let pos = sorted
-                    .iter()
-                    .position(|s| s.as_str() > ghost_key.as_str())
-                    .unwrap_or(sorted.len());
-                let mut f = serde_json::json!({"pre_absent": true});
-                let obj = f.as_object_mut()?;
-                if pos > 0 && pos < sorted.len() {
-                    obj.insert("left".into(), sorted[pos - 1].clone().into());
-                    obj.insert("left_proof".into(), {
+    let pre_hit = pre_leaves.iter().find(|l| l.starts_with(&key)).cloned();
+    let (pre_bal, pre_absent_fields): (i128, serde_json::Value) = match pre_hit.clone() {
+        Some(pre_leaf) => {
+            let b: i128 = pre_leaf.split(':').nth(3)?.parse().ok()?;
+            (b, serde_json::json!({}))
+        }
+        None => {
+            let mut sorted = pre_leaves.to_vec();
+            sorted.sort();
+            let pos = sorted
+                .iter()
+                .position(|s| s.as_str() > key.as_str())
+                .unwrap_or(sorted.len());
+            let mut f = serde_json::json!({"pre_absent": true});
+            let obj = f.as_object_mut()?;
+            if pos > 0 && pos < sorted.len() {
+                obj.insert("left".into(), sorted[pos - 1].clone().into());
+                obj.insert("left_proof".into(), {
                     let p = obyte_merkle::proof(&sorted, pos - 1);
                     serde_json::json!({"root": p.root, "siblings": p.siblings, "index": p.index})
                 });
-                    obj.insert("right".into(), sorted[pos].clone().into());
-                    obj.insert("right_proof".into(), {
+                obj.insert("right".into(), sorted[pos].clone().into());
+                obj.insert("right_proof".into(), {
                     let p = obyte_merkle::proof(&sorted, pos);
                     serde_json::json!({"root": p.root, "siblings": p.siblings, "index": p.index})
                 });
-                } else if !sorted.is_empty() {
-                    let i = if pos == 0 { 0 } else { sorted.len() - 1 };
-                    obj.insert("left".into(), sorted[i].clone().into());
-                    obj.insert("left_proof".into(), {
+            } else if !sorted.is_empty() {
+                let i = if pos == 0 { 0 } else { sorted.len() - 1 };
+                obj.insert("left".into(), sorted[i].clone().into());
+                obj.insert("left_proof".into(), {
                     let p = obyte_merkle::proof(&sorted, i);
                     serde_json::json!({"root": p.root, "siblings": p.siblings, "index": p.index})
                 });
-                } else {
-                    return None;
-                }
-                (0, 0, f)
+            } else {
+                return None;
             }
-        };
-    // Gov leg: PERP moves by amount, collateral pinned. Non-gov: the
-    // collateral identity as before.
-    let (expected, gov_col_must_match): (i128, Option<i128>) = if is_gov {
-        let e = if is_deposit {
-            (pre_perp as i128) + amount
-        } else {
-            (pre_perp as i128) - amount
-        };
-        (e, Some(pre_col))
-    } else if is_deposit {
-        (pre_col + amount, None)
+            (0, f)
+        }
+    };
+    let expected = if is_deposit {
+        pre_bal + amount
     } else {
-        (pre_col - amount, None)
+        pre_bal - amount
     };
     let posted_post: Vec<String> = batch.leaf_trace.get(k)?.clone();
-    let liar_leaf = posted_post
-        .iter()
-        .find(|l| l.starts_with(&format!("acct:{acct_hex}:")))?
-        .clone();
-    let liar_col: i128 = liar_leaf.split(':').nth(2)?.parse().ok()?;
-    let liar_perp: i128 = liar_leaf.split(':').nth(3)?.parse().ok()?;
-    let (liar_val, col_pinned) = if is_gov {
-        (liar_perp, Some(liar_col))
-    } else {
-        (liar_col, None)
-    };
-    if liar_val == expected
-        && col_pinned
-            .map(|c| Some(c) == gov_col_must_match)
-            .unwrap_or(true)
-    {
+    let liar_leaf = posted_post.iter().find(|l| l.starts_with(&key))?.clone();
+    let liar_bal: i128 = liar_leaf.split(':').nth(3)?.parse().ok()?;
+    if liar_bal == expected {
         return None; // honest leg — keep scanning
     }
     let mut roots = trace_roots(batch);
@@ -316,12 +291,12 @@ mod tests {
         let prev = minuend_state::ChainState::new();
         let mut eng2 = eng.clone();
         let mut batch = Batch::from_applied(&prev, &mut eng2, &[id]).expect("batch");
-        // Tamper the posted post leaf: col stays 0 despite +100 deposit.
+        // Tamper the posted post leaf: balance stays 0 despite +100 deposit.
         if let Some(leaves) = batch.leaf_trace.get_mut(0) {
             for l in leaves.iter_mut() {
-                if l.starts_with(&format!("acct:{}:", hex::encode(acct.0))) {
+                if l.starts_with(&format!("bal:{}:0:", hex::encode(acct.0))) {
                     let parts: Vec<&str> = l.split(':').collect();
-                    *l = format!("acct:{}:0:{}:{}", parts[1], parts[3], parts[4]);
+                    *l = format!("bal:{}:0:0:{}", parts[1], parts[4]);
                 }
             }
         }

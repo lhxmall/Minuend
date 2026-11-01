@@ -5,8 +5,8 @@ use minuend_state::persist;
 use minuend_state::{ChainState, Proposal};
 use minuend_types::{
     risk_params_ok, valid_obyte_addr, AccountId, ExecStatus, MarketId, MarketParams, ParamKey,
-    Price, Seq, UnitId, Usd, PROPOSAL_DURATION_SEQS, PROPOSAL_MIN_STAKE_PERP, PROPOSAL_QUORUM_DEN,
-    PROPOSAL_QUORUM_NUM,
+    Price, Seq, UnitId, Usd, COLLATERAL_ASSET, PERP_ASSET_ID, PROPOSAL_DURATION_SEQS,
+    PROPOSAL_MIN_STAKE_PERP, PROPOSAL_QUORUM_DEN, PROPOSAL_QUORUM_NUM,
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -486,7 +486,11 @@ impl Engine {
             .map_err(map_acct)?;
         // Cumulative signed-withdrawal ledger committed as `W` in the AA
         // leaf: the vault AA enforces "this claim + prior claims <= W".
-        *self.state.withdrawn_total.entry(account).or_insert(0) += amount;
+        *self
+            .state
+            .withdrawn_total
+            .entry((account, COLLATERAL_ASSET))
+            .or_insert(0) += amount;
         self.state.withdrawals.insert(
             (account, nonce),
             minuend_state::Withdrawal {
@@ -529,18 +533,16 @@ impl Engine {
         }
         let new_bal = self
             .state
-            .perp_balances
-            .get(&account)
-            .copied()
-            .unwrap_or(0)
+            .perp_balance(account)
             .checked_add(amount)
+            .filter(|b| i128::try_from(*b).is_ok())
             .ok_or(RejectReason::Risk)?;
         let new_supply = self
             .state
             .perp_supply
             .checked_add(amount)
             .ok_or(RejectReason::Risk)?;
-        self.state.perp_balances.insert(account, new_bal);
+        self.state.set_perp_balance(account, new_bal);
         self.state.perp_supply = new_supply;
         self.state.seen_aa_units.insert(aa_unit, self.state.height);
         self.state.consumed_deposits.insert(aa_unit);
@@ -575,7 +577,7 @@ impl Engine {
         if self.validating {
             self.replay_gov_nonces.insert(account, nonce);
         }
-        let bal = self.state.perp_balances.get(&account).copied().unwrap_or(0);
+        let bal = self.state.perp_balance(account);
         if bal < amount {
             return Err(RejectReason::Insufficient);
         }
@@ -589,8 +591,15 @@ impl Engine {
         if self.store_dir.is_some() && !self.validating {
             self.pending_gov_wal.push((account, nonce));
         }
-        self.state.perp_balances.insert(account, bal - amount);
+        self.state.set_perp_balance(account, bal - amount);
         self.state.perp_supply -= amount;
+        // Per-asset W: the PERP leaf records what the sidechain has debited
+        // for payout, exactly like the collateral leaf.
+        *self
+            .state
+            .withdrawn_total
+            .entry((account, PERP_ASSET_ID))
+            .or_insert(0) += amount as i128;
         self.state.seen_gov_nonces.insert(account, nonce);
         Ok(())
     }
@@ -628,7 +637,7 @@ impl Engine {
             }
         }
         // Threshold check only — the stake is not locked or escrowed.
-        let bal = self.state.perp_balances.get(&creator).copied().unwrap_or(0);
+        let bal = self.state.perp_balance(creator);
         if bal < PROPOSAL_MIN_STAKE_PERP {
             return Err(RejectReason::Insufficient);
         }
@@ -657,13 +666,7 @@ impl Engine {
                 // the quorum denominator stays fixed. Zero balances are
                 // dropped from the snapshot (they vote 0 anyway — tally
                 // reads use `unwrap_or(0)`), keeping proposal payloads slim.
-                weight_snapshot: self
-                    .state
-                    .perp_balances
-                    .iter()
-                    .filter(|(_, &b)| b != 0)
-                    .map(|(a, &b)| (*a, b))
-                    .collect(),
+                weight_snapshot: self.state.perp_holders(),
             },
         );
         Ok(())
@@ -898,7 +901,7 @@ mod tests {
         let evs = eng.ingest(w).unwrap();
         assert!(evs.iter().any(|e| matches!(e, ExecEvent::Applied { .. })));
         assert_eq!(
-            eng.state.accounts.get(&account).unwrap().collateral,
+            eng.state.accounts.get(&account).unwrap().collateral(),
             9_000 * USD_SCALE as i128
         );
     }
@@ -934,7 +937,7 @@ mod tests {
             }
         )));
         assert_eq!(
-            eng.state.accounts[&a].collateral,
+            eng.state.accounts[&a].collateral(),
             15_000 * USD_SCALE as i128
         );
     }
@@ -1120,7 +1123,7 @@ mod tests {
         let g = genesis_id();
         let d = gov_dep(vec![g], &sk(1), 5_000, 7);
         eng.ingest(d).unwrap();
-        assert_eq!(eng.state.perp_balances[&acct_of(&sk(1))], 5_000);
+        assert_eq!(eng.state.perp_balance(acct_of(&sk(1))), 5_000);
         assert_eq!(eng.state.perp_supply, 5_000);
         // Unbacked PERP deposits bounce like unbacked collateral ones.
         eng.state.deposits_allowed.clear();
@@ -1138,8 +1141,11 @@ mod tests {
             .collect();
         let w = gov_with(vec![g], &sk(1), 2_000, 1);
         eng.ingest(w).unwrap();
-        assert_eq!(eng.state.perp_balances[&acct_of(&sk(1))], 3_000);
+        assert_eq!(eng.state.perp_balance(acct_of(&sk(1))), 3_000);
         assert_eq!(eng.state.perp_supply, 3_000);
+        // Per-asset W: the PERP row records the debit, collateral W untouched.
+        assert_eq!(eng.state.withdrawn(acct_of(&sk(1)), PERP_ASSET_ID), 2_000);
+        assert_eq!(eng.state.withdrawn(acct_of(&sk(1)), COLLATERAL_ASSET), 0);
         // A spent nonce cannot be replayed even with different amounts.
         let replay = gov_with(vec![g], &sk(1), 1_000, 1);
         let evs = eng.ingest(replay).unwrap();
@@ -1160,7 +1166,7 @@ mod tests {
                 ..
             }
         )));
-        assert_eq!(eng.state.perp_balances[&acct_of(&sk(1))], 3_000);
+        assert_eq!(eng.state.perp_balance(acct_of(&sk(1))), 3_000);
     }
 
     #[test]
@@ -1325,7 +1331,7 @@ mod tests {
         // The creator burns her whole balance AFTER proposal creation.
         let burn = gov_with(vec![tip], &sk(1), 2_000, 1);
         eng.ingest(burn).unwrap();
-        assert_eq!(eng.state.perp_balances[&acct_of(&sk(1))], 0);
+        assert_eq!(eng.state.perp_balance(acct_of(&sk(1))), 0);
         // Her ballot still carries the snapshot weight of 2_000 PERP.
         let v = cast_vote(vec![tip], &sk(1), 1, true);
         eng.ingest(v).unwrap();
@@ -1363,7 +1369,7 @@ mod tests {
         eng.ingest(deposit(vec![g], &sk(1), 1_000 * USD_SCALE as i128, 5))
             .unwrap();
         assert_eq!(
-            eng.state.accounts[&acct_of(&sk(1))].collateral,
+            eng.state.accounts[&acct_of(&sk(1))].collateral(),
             1_000 * USD_SCALE as i128
         );
         // The same unit must NOT be reusable as a PERP endorsement: the

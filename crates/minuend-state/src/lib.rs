@@ -1,8 +1,8 @@
 pub use minuend_account::Account;
 use minuend_types::{
-    genesis_params, sha256, AccountId, ExternalSample, FundingSourceKind, Height, MarketId,
-    MarketParams, OracleConfig, Price, ReportSample, Seq, TwapSample, UnitId, Usd, BTC_USD,
-    FUNDING_EXTERNAL_MAX_STALENESS, FUNDING_TWAP_MIN_SAMPLES, FUNDING_TWAP_WINDOW,
+    genesis_params, sha256, AccountId, AssetId, ExternalSample, FundingSourceKind, Height,
+    MarketId, MarketParams, OracleConfig, Price, ReportSample, Seq, TwapSample, UnitId, Usd,
+    BTC_USD, FUNDING_EXTERNAL_MAX_STALENESS, FUNDING_TWAP_MIN_SAMPLES, FUNDING_TWAP_WINDOW,
     INSURANCE_ACCOUNT, INSURANCE_SEED, PRICE_SCALE,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -33,8 +33,6 @@ pub struct ChainState {
     pub oracle_bonds: BTreeMap<AccountId, u128>,
     /// Unclamped median of current reports — the funding-rate index.
     pub last_index: BTreeMap<MarketId, Price>,
-    /// Sidechain-mirrored PERP balances (governance token).
-    pub perp_balances: BTreeMap<AccountId, u128>,
     /// Redeemable circulating PERP = Σ deposits − withdrawals − burns.
     pub perp_supply: u128,
     /// Cumulative PERP burned (market listing fees, future slashes). The
@@ -60,10 +58,10 @@ pub struct ChainState {
     /// The AA-facing tree keys leaves by this address; unbound accounts are
     /// not representable on the AA side and are excluded from it.
     pub aa_addresses: BTreeMap<AccountId, String>,
-    /// Cumulative sidechain-signed withdrawal amount per account (i128 to
-    /// match Usd). Committed inside the binary account leaf as `W` so the
-    /// vault AA can enforce "this claim + prior claims <= W".
-    pub withdrawn_total: BTreeMap<AccountId, i128>,
+    /// Cumulative sidechain-signed withdrawal amount per (account, asset)
+    /// (i128 to match Usd). Committed in that asset's balance leaf as `W`
+    /// so the vault AA can enforce "this claim + prior claims <= W".
+    pub withdrawn_total: BTreeMap<(AccountId, AssetId), i128>,
     /// Last finalized AA root (for salted ordering). Genesis = sha256(b"minuend-mvp-1-genesis").
     pub last_finalized_root: [u8; 32],
     pub last_finalized_height: Height,
@@ -148,11 +146,8 @@ pub struct MerkleProof {
     pub siblings: Vec<([u8; 32], bool)>,
     pub root: [u8; 32],
     pub account: AccountId,
-    pub collateral: Usd,
-    /// Mirrored PERP balance committed by the leaf.
-    pub perp: u128,
-    /// Cumulative withdrawn amount committed by the leaf (the AA-side `W`).
-    pub withdrawn: i128,
+    /// Per-asset `(balance, cumulative withdrawn W)` committed by the leaf.
+    pub balances: BTreeMap<AssetId, (Usd, i128)>,
     /// Realized PnL committed by the leaf; carried so `check_withdraw` can
     /// recompute the exact leaf preimage from the proof alone.
     pub realized_pnl: Usd,
@@ -173,7 +168,7 @@ impl ChainState {
         let mut accounts = BTreeMap::new();
         // Insurance fund seeded at genesis; absorbs bad debt and pays keepers.
         let mut insurance = Account::new(INSURANCE_ACCOUNT);
-        insurance.collateral = INSURANCE_SEED;
+        *insurance.collateral_mut() = INSURANCE_SEED;
         accounts.insert(INSURANCE_ACCOUNT, insurance);
         let mut markets = BTreeMap::new();
         markets.insert(BTC_USD, genesis_params());
@@ -188,7 +183,6 @@ impl ChainState {
             oracle_reports: BTreeMap::new(),
             oracle_bonds: BTreeMap::new(),
             last_index: BTreeMap::new(),
-            perp_balances: BTreeMap::new(),
             perp_supply: 0,
             perp_burned: 0,
             proposals: BTreeMap::new(),
@@ -431,12 +425,11 @@ impl ChainState {
         if self.oracle_unbonding.contains_key(&account) {
             return Err(StateError::Unbonding);
         }
-        let bal = self.perp_balances.get(&account).copied().unwrap_or(0);
+        let bal = self.perp_balance(account);
         if bal < minuend_types::ORACLE_BOND_PERP {
             return Err(StateError::InsufficientPerp);
         }
-        self.perp_balances
-            .insert(account, bal - minuend_types::ORACLE_BOND_PERP);
+        self.set_perp_balance(account, bal - minuend_types::ORACLE_BOND_PERP);
         self.perp_supply = self.perp_supply.saturating_sub(0); // supply unchanged: bond locked, not burned
         self.oracle_bonds
             .insert(account, minuend_types::ORACLE_BOND_PERP);
@@ -526,9 +519,8 @@ impl ChainState {
         if self.perp_supply >= burn {
             self.perp_supply = self.perp_supply.saturating_sub(burn);
         }
-        let challenger_bal = self.perp_balances.get(&challenger).copied().unwrap_or(0);
-        self.perp_balances
-            .insert(challenger, challenger_bal.saturating_add(reward));
+        let challenger_bal = self.perp_balance(challenger);
+        self.set_perp_balance(challenger, challenger_bal.saturating_add(reward));
         self.oracle_slash_nonce = self.oracle_slash_nonce.wrapping_add(1);
         Ok(())
     }
@@ -543,8 +535,8 @@ impl ChainState {
         for acct in to_release {
             self.oracle_unbonding.remove(&acct);
             if let Some(bond) = self.oracle_bonds.remove(&acct) {
-                let bal = self.perp_balances.get(&acct).copied().unwrap_or(0);
-                self.perp_balances.insert(acct, bal.saturating_add(bond));
+                let bal = self.perp_balance(acct);
+                self.set_perp_balance(acct, bal.saturating_add(bond));
                 self.oracle_reports.retain(|(_, o), _| *o != acct);
                 self.oracle_report_history.retain(|(_, o), _| *o != acct);
             }
@@ -701,8 +693,8 @@ impl ChainState {
                 continue;
             }
             if let Some(a) = self.accounts.get_mut(id) {
-                let debit = (*payment).min(a.collateral.max(0));
-                a.collateral -= debit;
+                let debit = (*payment).min(a.collateral().max(0));
+                *a.collateral_mut() -= debit;
                 budget += debit;
             }
         }
@@ -717,7 +709,7 @@ impl ChainState {
             let want = -*payment;
             let credit = want.min(budget);
             if let Some(a) = self.accounts.get_mut(id) {
-                a.collateral += credit;
+                *a.collateral_mut() += credit;
             }
             budget -= credit;
         }
@@ -730,9 +722,7 @@ impl ChainState {
     pub fn leaves(&self) -> Vec<[u8; 32]> {
         let mut leaves = Vec::new();
         for acct in self.accounts.values() {
-            let perp = self.perp_balances.get(&acct.id).copied().unwrap_or(0);
-            let withdrawn = self.withdrawn_total.get(&acct.id).copied().unwrap_or(0);
-            leaves.push(account_leaf(acct, perp, withdrawn));
+            leaves.push(account_leaf(acct, &self.balance_rows(acct)));
         }
         for (m, p) in &self.markets {
             leaves.push(market_leaf(*m, p));
@@ -764,9 +754,8 @@ impl ChainState {
             .get(&id)
             .cloned()
             .unwrap_or_else(|| Account::new(id));
-        let perp = self.perp_balances.get(&id).copied().unwrap_or(0);
-        let withdrawn = self.withdrawn_total.get(&id).copied().unwrap_or(0);
-        let leaf = account_leaf(&acct, perp, withdrawn);
+        let balances = self.balance_rows(&acct);
+        let leaf = account_leaf(&acct, &balances);
         let leaves = self.leaves();
         let (siblings, root) = merkle_proof_for(leaves, leaf);
         MerkleProof {
@@ -774,9 +763,7 @@ impl ChainState {
             siblings,
             root,
             account: id,
-            collateral: acct.collateral,
-            perp,
-            withdrawn,
+            balances,
             realized_pnl: acct.realized_pnl,
             positions: acct
                 .positions
@@ -786,9 +773,58 @@ impl ChainState {
         }
     }
 
-    /// PERP balance of `who` (0 when the account never deposited).
+    /// PERP balance of `who` (0 when the account never held any). PERP is
+    /// asset [`minuend_types::PERP_ASSET_ID`] in the account's balances.
     pub fn perp_balance(&self, who: AccountId) -> u128 {
-        self.perp_balances.get(&who).copied().unwrap_or(0)
+        self.accounts
+            .get(&who)
+            .map(|a| a.balance(minuend_types::PERP_ASSET_ID).max(0) as u128)
+            .unwrap_or(0)
+    }
+
+    /// Overwrite `who`'s PERP balance (creates the account when needed).
+    pub fn set_perp_balance(&mut self, who: AccountId, v: u128) {
+        let v = i128::try_from(v).unwrap_or(i128::MAX);
+        self.account_mut(who)
+            .balances
+            .insert(minuend_types::PERP_ASSET_ID, v);
+    }
+
+    /// Every PERP holder with a non-zero balance, by account id.
+    pub fn perp_holders(&self) -> BTreeMap<AccountId, u128> {
+        self.accounts
+            .iter()
+            .filter_map(|(id, a)| {
+                let b = a.balance(minuend_types::PERP_ASSET_ID);
+                (b > 0).then_some((*id, b as u128))
+            })
+            .collect()
+    }
+
+    /// Cumulative signed withdrawals of `asset` by `who` (the leaf's `W`).
+    pub fn withdrawn(&self, who: AccountId, asset: AssetId) -> i128 {
+        self.withdrawn_total
+            .get(&(who, asset))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// `(asset, balance, W)` rows committed for `acct`: every asset the
+    /// account holds a balance entry for, plus any asset it has withdrawn
+    /// (so `W` stays provable after the balance reaches zero).
+    pub fn balance_rows(&self, acct: &Account) -> BTreeMap<AssetId, (Usd, i128)> {
+        let mut rows: BTreeMap<AssetId, (Usd, i128)> = acct
+            .balances
+            .iter()
+            .map(|(a, b)| (*a, (*b, self.withdrawn(acct.id, *a))))
+            .collect();
+        for ((id, asset), w) in self.withdrawn_total.range((acct.id, AssetId(0))..) {
+            if *id != acct.id {
+                break;
+            }
+            rows.entry(*asset).or_insert((0, *w));
+        }
+        rows
     }
 
     /// Params snapshot for `m`; panics on unknown markets, which cannot
@@ -799,11 +835,18 @@ impl ChainState {
     }
 }
 
-pub fn account_leaf(acct: &Account, perp: u128, withdrawn: i128) -> [u8; 32] {
+pub fn account_leaf(acct: &Account, balances: &BTreeMap<AssetId, (Usd, i128)>) -> [u8; 32] {
     let mut b = Vec::new();
     b.extend_from_slice(b"acct");
     b.extend_from_slice(&acct.id.0);
-    b.extend_from_slice(&acct.collateral.to_le_bytes());
+    // Per-asset (balance, cumulative withdrawn W) rows in asset order: the
+    // vault AA's hex-domain tree commits the same rows as `bal:` leaves.
+    b.extend_from_slice(&(balances.len() as u32).to_le_bytes());
+    for (asset, (bal, w)) in balances {
+        b.extend_from_slice(&asset.0.to_le_bytes());
+        b.extend_from_slice(&bal.to_le_bytes());
+        b.extend_from_slice(&w.to_le_bytes());
+    }
     b.extend_from_slice(&acct.realized_pnl.to_le_bytes());
     b.extend_from_slice(&(acct.positions.len() as u32).to_le_bytes());
     for (m, p) in &acct.positions {
@@ -811,12 +854,6 @@ pub fn account_leaf(acct: &Account, perp: u128, withdrawn: i128) -> [u8; 32] {
         b.extend_from_slice(&p.qty.to_le_bytes());
         b.extend_from_slice(&p.entry_price.to_le_bytes());
     }
-    // Mirrored PERP balance: the vault AA's hex-domain leaf commits the same
-    // triple (address, collateral, perp), so both trees cover PERP claims.
-    b.extend_from_slice(&perp.to_le_bytes());
-    // Cumulative sidechain-signed withdrawals (W): committing it lets the
-    // vault AA enforce "this claim + prior claims <= W" against replay.
-    b.extend_from_slice(&withdrawn.to_le_bytes());
     sha256(&b)
 }
 
@@ -980,12 +1017,7 @@ fn meta_leaf(state: &ChainState) -> [u8; 32] {
             b.extend_from_slice(&w.to_le_bytes());
         }
     }
-    // Mirrored PERP balances and circulating supply.
-    b.extend_from_slice(&(state.perp_balances.len() as u32).to_le_bytes());
-    for (a, bal) in &state.perp_balances {
-        b.extend_from_slice(&a.0);
-        b.extend_from_slice(&bal.to_le_bytes());
-    }
+    // Circulating PERP supply (balances live in the account leaves).
     b.extend_from_slice(&state.perp_supply.to_le_bytes());
     sha256(&b)
 }
@@ -1073,12 +1105,32 @@ fn merkle_proof_for(
 /// ---- AA-facing merkle tree (hex-string domain) ----
 ///
 /// Oscript's `sha256()` hashes the UTF-8 string of its argument, so the vault
-///   leaf  = sha256_hex("acct:" || address || ":" || collateral_decimal
-///                      || ":" || perp_decimal || ":" || withdrawn_decimal)
+///   leaf  = sha256_hex("bal:" || address || ":" || asset_decimal || ":"
+///                      || balance_decimal || ":" || withdrawn_decimal)
 ///   node  = sha256_hex(left_hex || right_hex)
-pub fn aa_account_leaf_str(addr: &str, collateral: Usd, perp: u128, withdrawn: i128) -> String {
-    let s = format!("acct:{addr}:{collateral}:{perp}:{withdrawn}");
-    hex::encode(sha256(s.as_bytes()))
+/// One leaf per (bound address, asset) row of [`ChainState::balance_rows`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AaLeaf {
+    /// Obyte address bound to the account (leaf key, shard key).
+    pub addr: String,
+    pub asset: AssetId,
+    pub balance: Usd,
+    /// Cumulative signed withdrawals of this asset (`W`).
+    pub withdrawn: i128,
+}
+
+impl AaLeaf {
+    /// The leaf preimage the vault AA rebuilds.
+    pub fn preimage(&self) -> String {
+        format!(
+            "bal:{}:{}:{}:{}",
+            self.addr, self.asset.0, self.balance, self.withdrawn
+        )
+    }
+    /// 64-hex leaf hash.
+    pub fn hash(&self) -> String {
+        hex::encode(sha256(self.preimage().as_bytes()))
+    }
 }
 
 fn aa_parent(l: &str, r: &str) -> String {
@@ -1088,13 +1140,9 @@ fn aa_parent(l: &str, r: &str) -> String {
     hex::encode(sha256(buf.as_bytes()))
 }
 
-/// Root of the hex-domain tree over (address, collateral, perp, withdrawn)
-/// quads.
-pub fn aa_root_of(pairs: &[(String, Usd, u128, i128)]) -> String {
-    let mut level: Vec<String> = pairs
-        .iter()
-        .map(|(addr, col, perp, w)| aa_account_leaf_str(addr, *col, *perp, *w))
-        .collect();
+/// Root of the hex-domain tree over balance leaves.
+pub fn aa_root_of(leaves: &[AaLeaf]) -> String {
+    let mut level: Vec<String> = leaves.iter().map(AaLeaf::hash).collect();
     if level.is_empty() {
         return hex::encode(sha256(b"empty"));
     }
@@ -1109,20 +1157,19 @@ pub fn aa_root_of(pairs: &[(String, Usd, u128, i128)]) -> String {
     level[0].clone()
 }
 
-/// Proof path for one address in the hex-domain tree over `pairs`. Returns
-/// `None` when the path would need more than `MAX_AA_TREE_DEPTH` siblings:
-/// the vault AA unrolls exactly 16 reduction steps (and ocore fatally errors
-/// on over-long arrays), so a deeper proof could never be evaluated on-chain.
+/// Proof path for the `(addr, asset)` leaf in the hex-domain tree over
+/// `leaves`. Returns `None` when the leaf is absent or the path would need
+/// more than `MAX_AA_TREE_DEPTH` siblings: the vault AA unrolls exactly 16
+/// reduction steps (and ocore fatally errors on over-long arrays), so a
+/// deeper proof could never be evaluated on-chain.
 pub fn aa_proof_for(
-    pairs: &[(String, Usd, u128, i128)],
+    leaves: &[AaLeaf],
     addr: &str,
+    asset: AssetId,
 ) -> Option<(Vec<(String, bool)>, String)> {
-    let mut level: Vec<String> = pairs
-        .iter()
-        .map(|(a, c, p, w)| aa_account_leaf_str(a, *c, *p, *w))
-        .collect();
-    let entry = pairs.iter().find(|(a, ..)| a == addr)?;
-    let leaf = aa_account_leaf_str(addr, entry.1, entry.2, entry.3);
+    let entry = leaves.iter().find(|l| l.addr == addr && l.asset == asset)?;
+    let leaf = entry.hash();
+    let mut level: Vec<String> = leaves.iter().map(AaLeaf::hash).collect();
     level.sort();
     let mut idx = level.iter().position(|l| *l == leaf)?;
     let mut siblings = Vec::new();
@@ -1142,38 +1189,41 @@ pub fn aa_proof_for(
     Some((siblings, level[0].clone()))
 }
 
-/// Root of the hex-domain tree over the sidechain accounts that are bound to
-/// an Obyte address in `aa_addresses`, keyed by the bound address string.
-/// Unbound accounts are excluded — they cannot prove identity on the AA
-/// side, so their leaves would be claimable by nobody. The withdrawn leg is
-/// the account's cumulative signed withdrawals (0 when never withdrawn).
+/// Root of the hex-domain tree over every AA-bound account's balance rows,
+/// keyed by the bound address string. Unbound accounts are excluded — they
+/// cannot prove identity on the AA side, so their leaves would be
+/// claimable by nobody.
 pub fn aa_root_of_state(state: &ChainState) -> String {
-    aa_root_of(&aa_pairs_of(state))
+    aa_root_of(&aa_leaves_of(state))
 }
 
 pub fn aa_proof_for_account(
     state: &ChainState,
     id: &AccountId,
+    asset: AssetId,
 ) -> Option<(Vec<(String, bool)>, String)> {
     let addr = state.aa_addresses.get(id)?;
-    aa_proof_for(&aa_pairs_of(state), addr)
+    aa_proof_for(&aa_leaves_of(state), addr, asset)
 }
 
-/// Hex-domain tree entries for every AA-bound account, in account-id order.
-fn aa_pairs_of(state: &ChainState) -> Vec<(String, Usd, u128, i128)> {
-    state
-        .accounts
-        .values()
-        .filter_map(|a| {
-            let addr = state.aa_addresses.get(&a.id)?;
-            Some((
-                addr.clone(),
-                a.collateral,
-                state.perp_balances.get(&a.id).copied().unwrap_or(0),
-                state.withdrawn_total.get(&a.id).copied().unwrap_or(0),
-            ))
-        })
-        .collect()
+/// Hex-domain balance leaves for every AA-bound account, in account-id
+/// then asset order.
+pub fn aa_leaves_of(state: &ChainState) -> Vec<AaLeaf> {
+    let mut out = Vec::new();
+    for a in state.accounts.values() {
+        let Some(addr) = state.aa_addresses.get(&a.id) else {
+            continue;
+        };
+        for (asset, (balance, withdrawn)) in state.balance_rows(a) {
+            out.push(AaLeaf {
+                addr: addr.clone(),
+                asset,
+                balance,
+                withdrawn,
+            });
+        }
+    }
+    out
 }
 
 /// ---- Sharded AA forest (doc 10 §5.2, Phase 5.2 wire change) ----
@@ -1200,13 +1250,14 @@ fn aa_empty_shard_root(shard: usize) -> String {
     hex::encode(sha256(format!("empty:{shard}").as_bytes()))
 }
 
-/// Roots of the 16 per-shard hex-domain trees over `pairs`, bucketed by
-/// [`aa_shard_of`]. Each bucket root reuses [`aa_root_of`] verbatim — zero
-/// new crypto. Empty shards get distinct sentinels.
-pub fn aa_sharded_roots_of(pairs: &[(String, Usd, u128, i128)]) -> [String; AA_SHARD_COUNT] {
-    let mut buckets: Vec<Vec<(String, Usd, u128, i128)>> = vec![Vec::new(); AA_SHARD_COUNT];
-    for p in pairs {
-        buckets[aa_shard_of(&p.0) as usize].push(p.clone());
+/// Roots of the 16 per-shard hex-domain trees over `leaves`, bucketed by
+/// [`aa_shard_of`] of the address (all of an address's assets share its
+/// shard). Each bucket root reuses [`aa_root_of`] verbatim — zero new
+/// crypto. Empty shards get distinct sentinels.
+pub fn aa_sharded_roots_of(leaves: &[AaLeaf]) -> [String; AA_SHARD_COUNT] {
+    let mut buckets: Vec<Vec<AaLeaf>> = vec![Vec::new(); AA_SHARD_COUNT];
+    for l in leaves {
+        buckets[aa_shard_of(&l.addr) as usize].push(l.clone());
     }
     std::array::from_fn(|i| {
         if buckets[i].is_empty() {
@@ -1227,10 +1278,10 @@ pub fn aa_forest_hash(shards: &[String; AA_SHARD_COUNT]) -> String {
 /// Sharded roots over every AA-bound account (same binding rules as
 /// [`aa_root_of_state`]: unbound accounts are excluded).
 pub fn aa_sharded_roots_of_state(state: &ChainState) -> [String; AA_SHARD_COUNT] {
-    aa_sharded_roots_of(&aa_pairs_of(state))
+    aa_sharded_roots_of(&aa_leaves_of(state))
 }
 
-/// Proof path for one address within its shard's tree:
+/// Proof path for one `(address, asset)` leaf within its shard's tree:
 /// `(shard, siblings, shard_root)`. Returns `None` when the path would need
 /// more than `MAX_AA_TREE_DEPTH` siblings (the AA unrolls exactly that many
 /// reduction steps per proof). Also returns `None` when the target's shard
@@ -1241,19 +1292,20 @@ pub fn aa_sharded_roots_of_state(state: &ChainState) -> [String; AA_SHARD_COUNT]
 /// `format!("{:0<32}", format!("PAD{pad}"))` pattern).
 #[allow(clippy::type_complexity)]
 pub fn aa_sharded_proof_for(
-    pairs: &[(String, Usd, u128, i128)],
+    leaves: &[AaLeaf],
     addr: &str,
+    asset: AssetId,
 ) -> Option<(u8, Vec<(String, bool)>, String)> {
     let shard = aa_shard_of(addr);
-    let bucket: Vec<_> = pairs
+    let bucket: Vec<_> = leaves
         .iter()
-        .filter(|(a, ..)| aa_shard_of(a) == shard)
+        .filter(|l| aa_shard_of(&l.addr) == shard)
         .cloned()
         .collect();
     if bucket.len() < 2 {
         return None;
     }
-    let (siblings, root) = aa_proof_for(&bucket, addr)?;
+    let (siblings, root) = aa_proof_for(&bucket, addr, asset)?;
     Some((shard, siblings, root))
 }
 
@@ -1263,9 +1315,10 @@ pub fn aa_sharded_proof_for(
 pub fn aa_sharded_proof_for_account(
     state: &ChainState,
     id: &AccountId,
+    asset: AssetId,
 ) -> Option<(u8, Vec<(String, bool)>, String)> {
     let addr = state.aa_addresses.get(id)?;
-    aa_sharded_proof_for(&aa_pairs_of(state), addr)
+    aa_sharded_proof_for(&aa_leaves_of(state), addr, asset)
 }
 /// ---- Rollup witness tree (Obyte-merkle domain, dispute predicates) ----
 ///
@@ -1275,15 +1328,17 @@ pub fn aa_sharded_proof_for_account(
 pub fn wit_leaves(state: &ChainState) -> Vec<String> {
     let mut leaves = Vec::new();
     for (id, acct) in &state.accounts {
-        let perp = state.perp_balances.get(id).copied().unwrap_or(0);
-        let w = state.withdrawn_total.get(id).copied().unwrap_or(0);
-        leaves.push(format!(
-            "acct:{}:{}:{}:{}",
-            hex::encode(id.0),
-            acct.collateral,
-            perp,
-            w
-        ));
+        // One balance leaf per committed asset row:
+        // bal:{acct_hex}:{asset}:{balance}:{W}
+        for (asset, (bal, w)) in state.balance_rows(acct) {
+            leaves.push(format!(
+                "bal:{}:{}:{}:{}",
+                hex::encode(id.0),
+                asset.0,
+                bal,
+                w
+            ));
+        }
         for (market, pos) in &acct.positions {
             leaves.push(format!(
                 "pos:{}:{}:{}:{}",
@@ -1390,7 +1445,7 @@ mod tests {
         s.oracle_bonds.insert(ob, minuend_types::ORACLE_BOND_PERP);
         s.apply_report(oa, BTC_USD, 100_000 * minuend_types::PRICE_SCALE as i64, 1)
             .unwrap();
-        let pre_funding = s.accounts[&long].collateral + s.accounts[&short].collateral;
+        let pre_funding = s.accounts[&long].collateral() + s.accounts[&short].collateral();
 
         // Tick 2: reports {89k, 100k}; median = sorted[(len-1)/2] = 89k
         // (the smaller middle when even). |89k − 100k| = 11k > 10k, so the
@@ -1399,8 +1454,8 @@ mod tests {
         s.apply_report(ob, BTC_USD, 89_000 * minuend_types::PRICE_SCALE as i64, 2)
             .unwrap();
 
-        let long_bal = s.accounts[&long].collateral;
-        let short_bal = s.accounts[&short].collateral;
+        let long_bal = s.accounts[&long].collateral();
+        let short_bal = s.accounts[&short].collateral();
         // Long paid, short received (premium > 0).
         assert!(long_bal < short_bal, "long must fund short in premium");
         // Peer-to-peer funding must conserve collateral (sub-unit dust at
@@ -1414,13 +1469,18 @@ mod tests {
     fn aa_proof_for_refuses_over_deep_trees() {
         // 2^16 leaves need exactly MAX_AA_TREE_DEPTH siblings; one more leaf
         // pushes past the AA's fixed 16-step reduce and must yield None.
-        let mk = |n: usize| -> Vec<(String, Usd, u128, i128)> {
+        let mk = |n: usize| -> Vec<AaLeaf> {
             (0..n)
-                .map(|i| (format!("A{i:031}"), 1, 0u128, 0i128))
+                .map(|i| AaLeaf {
+                    addr: format!("A{i:031}"),
+                    asset: AssetId(0),
+                    balance: 1,
+                    withdrawn: 0,
+                })
                 .collect()
         };
         let too_deep = mk((1 << minuend_types::MAX_AA_TREE_DEPTH) + 1);
-        assert!(aa_proof_for(&too_deep, &format!("A{:031}", 1)).is_none());
+        assert!(aa_proof_for(&too_deep, &format!("A{:031}", 1), AssetId(0)).is_none());
     }
 
     #[test]
@@ -1506,6 +1566,39 @@ mod tests {
         );
     }
     #[test]
+    fn balance_leaves_are_per_asset_and_keep_w_after_zero() {
+        let mut s = ChainState::new();
+        let id = AccountId([3; 32]);
+        let perp = minuend_types::PERP_ASSET_ID;
+        s.account_mut(id).credit(500).unwrap();
+        s.set_perp_balance(id, 40);
+        s.aa_addresses.insert(id, "A".repeat(32));
+        let hexid = hex::encode(id.0);
+        let leaves = wit_leaves(&s);
+        assert!(leaves.contains(&format!("bal:{hexid}:0:500:0")));
+        assert!(leaves.contains(&format!("bal:{hexid}:1:40:0")));
+        // Withdraw all PERP: the balance row stays (0) and W is recorded.
+        s.set_perp_balance(id, 0);
+        s.withdrawn_total.insert((id, perp), 40);
+        let leaves = wit_leaves(&s);
+        assert!(leaves.contains(&format!("bal:{hexid}:1:0:40")));
+        // A W-only row (balance entry gone) is still committed.
+        s.account_mut(id).balances.remove(&perp);
+        assert!(wit_leaves(&s).contains(&format!("bal:{hexid}:1:0:40")));
+        // The AA tree carries the same rows under the bound address.
+        let aa = aa_leaves_of(&s);
+        assert_eq!(aa.len(), 2);
+        assert!(aa
+            .iter()
+            .any(|l| l.asset == perp && l.balance == 0 && l.withdrawn == 40));
+        assert_eq!(aa[0].preimage(), format!("bal:{}:0:500:0", "A".repeat(32)));
+        // The binary state leaf commits every row: changing W moves the root.
+        let r0 = s.state_root();
+        s.withdrawn_total.insert((id, perp), 41);
+        assert_ne!(s.state_root(), r0);
+    }
+
+    #[test]
     fn aa_shard_of_is_deterministic_and_bounded() {
         for i in 0..200u32 {
             let addr = format!("ADDR{i}");
@@ -1533,18 +1626,27 @@ mod tests {
     fn sharded_proof_folds_to_forest_slice() {
         // Replicate the AA fold: proof within a shard's tree must land on
         // exactly the shard's 64-hex slice of the concatenated forest.
-        let pairs: Vec<(String, Usd, u128, i128)> = (0..40u32)
-            .map(|i| (format!("OBADDR{i}X"), 100 + i as Usd, 0, 0))
+        // Two assets per address: both rows land in the address's shard.
+        let pairs: Vec<AaLeaf> = (0..40u32)
+            .flat_map(|i| {
+                [0u32, 1].map(|a| AaLeaf {
+                    addr: format!("OBADDR{i}X"),
+                    asset: AssetId(a),
+                    balance: 100 + i as Usd,
+                    withdrawn: i128::from(a),
+                })
+            })
             .collect();
         let forest_roots = aa_sharded_roots_of(&pairs);
         let covered: std::collections::HashSet<u8> =
-            pairs.iter().map(|(a, ..)| aa_shard_of(a)).collect();
+            pairs.iter().map(|l| aa_shard_of(&l.addr)).collect();
         assert!(covered.len() > 1, "fixture must span several shards");
-        for (addr, col, perp, w) in &pairs {
-            let (shard, siblings, root) = aa_sharded_proof_for(&pairs, addr).unwrap();
+        for l in &pairs {
+            let (shard, siblings, root) = aa_sharded_proof_for(&pairs, &l.addr, l.asset).unwrap();
             assert_eq!(root, forest_roots[shard as usize]);
             assert!(siblings.len() <= minuend_types::MAX_AA_TREE_DEPTH);
-            let mut acc = hex::encode(sha256(format!("acct:{addr}:{col}:{perp}:{w}").as_bytes()));
+            let (addr, asset, bal, w) = (&l.addr, l.asset.0, l.balance, l.withdrawn);
+            let mut acc = hex::encode(sha256(format!("bal:{addr}:{asset}:{bal}:{w}").as_bytes()));
             for (sib, right) in &siblings {
                 let buf = if *right {
                     format!("{acc}{sib}")

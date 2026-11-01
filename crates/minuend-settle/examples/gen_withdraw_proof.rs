@@ -1,13 +1,13 @@
 //! Generates a vault-AA withdrawal claim (JSON) for a target account.
 //!
-//! Output JSON shape consumed by obyte-local/test_settlement_aa.js (Phase 5.2
-//! sharded forest wire format):
+//! Output JSON shape (Phase 5.2 sharded forest wire format, one balance
+//! leaf per asset):
 //! {
 //!   "height": <finalized height>,
-//!   "leaf_account": "<hex account id>",
-//!   "collateral": "<decimal collateral string>",
-//!   "perp": "<decimal PERP balance string>",
-//!   "withdrawn": "<decimal cumulative-withdrawn string>",
+//!   "leaf_account": "<obyte address>",
+//!   "asset": <sidechain asset id>,
+//!   "balance": "<decimal balance string>",
+//!   "withdrawn": "<decimal cumulative-withdrawn string for this asset>",
 //!   "shard": <shard index 0..15 of leaf_account>,
 //!   "aa_root": "<64-hex forest hash over the concatenated shard roots>",
 //!   "aa_forest": "<1024-hex concat of the 16 shard roots>",
@@ -19,12 +19,14 @@
 //!
 //! NOTE on bucket padding: ocore fatals on EMPTY arrays in trigger data, so a
 //! singleton shard bucket (whose proof would be `[]`) must never reach the
-//! chain. We keep every emitted claim's shard bucket at >=2 accounts by
+//! chain. We keep every emitted claim's shard bucket at >=2 leaves by
 //! appending deterministic decoy peers until one lands in the target's shard
 //! (chosen over re-bucketing because the AA trusts the claimed `shard` tag;
 //! decoys are inert leaves that nobody can prove ownership of).
 //!
-//! Usage: cargo run -p minuend-settle --example gen_withdraw_proof -- <obyte_address> [collateral] [perp] [withdrawn]
+//! Usage: cargo run -p minuend-settle --example gen_withdraw_proof -- <obyte_address> [balance] [asset] [withdrawn]
+use minuend_state::AaLeaf;
+use minuend_types::AssetId;
 use std::path::PathBuf;
 
 fn main() {
@@ -32,15 +34,17 @@ fn main() {
     // so the claim tree is keyed by the withdrawal address itself.
     let addr = std::env::args()
         .nth(1)
-        .expect("usage: gen_withdraw_proof <obyte_address> [collateral] [perp] [withdrawn]");
-    let collateral: i128 = std::env::args()
+        .expect("usage: gen_withdraw_proof <obyte_address> [balance] [asset] [withdrawn]");
+    let balance: i128 = std::env::args()
         .nth(2)
         .and_then(|s| s.parse().ok())
         .unwrap_or(1_000 * 1_000_000);
-    let perp: u128 = std::env::args()
-        .nth(3)
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
+    let asset = AssetId(
+        std::env::args()
+            .nth(3)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0),
+    );
     // Cumulative sidechain-signed withdrawals (W): the AA enforces
     // "this claim + prior claims <= W" against replay.
     let withdrawn: i128 = std::env::args()
@@ -51,14 +55,21 @@ fn main() {
     // The AA verifies leaf_account == trigger.address (an Obyte address string),
     // so the claim tree is keyed by the withdrawal address itself.
     let shard = minuend_state::aa_shard_of(&addr);
+    let leaf = |addr: String, asset: AssetId, balance: i128, withdrawn: i128| AaLeaf {
+        addr,
+        asset,
+        balance,
+        withdrawn,
+    };
     let mut pairs = vec![
-        (addr.clone(), collateral, perp, withdrawn),
-        (
+        leaf(addr.clone(), asset, balance, withdrawn),
+        // decoy peer
+        leaf(
             "5B7BJSCMFQYUOLDLJHROMOKC5QCLPZLK3UEE4O25".to_string(),
-            500i128,
-            0u128,
-            0i128,
-        ), // decoy peer
+            AssetId(0),
+            500,
+            0,
+        ),
     ];
     // Keep the target's shard bucket >=2 accounts: a singleton bucket would
     // need an EMPTY proof array and ocore fatally rejects empty arrays in
@@ -67,13 +78,18 @@ fn main() {
     let mut pad = 0u32;
     while !pairs
         .iter()
-        .any(|(a, ..)| a != &addr && minuend_state::aa_shard_of(a) == shard)
+        .any(|l| l.addr != addr && minuend_state::aa_shard_of(&l.addr) == shard)
     {
         pad += 1;
-        pairs.push((format!("{:0<32}", format!("PAD{}", pad)), 500, 0, 0));
+        pairs.push(leaf(
+            format!("{:0<32}", format!("PAD{}", pad)),
+            AssetId(0),
+            500,
+            0,
+        ));
     }
 
-    let (shard, siblings, shard_root) = minuend_state::aa_sharded_proof_for(&pairs, &addr)
+    let (shard, siblings, shard_root) = minuend_state::aa_sharded_proof_for(&pairs, &addr, asset)
         .unwrap_or_else(|| {
             panic!(
                 "no sharded proof for {addr}: register PAD decoy bindings for its shard first \
@@ -90,8 +106,8 @@ fn main() {
     let proof_json = serde_json::json!({
         "height": 1,
         "leaf_account": addr,
-        "collateral": collateral.to_string(),
-        "perp": perp.to_string(),
+        "asset": asset.0,
+        "balance": balance.to_string(),
         "withdrawn": withdrawn.to_string(),
         "shard": shard,
         "aa_root": minuend_state::aa_forest_hash(&roots),

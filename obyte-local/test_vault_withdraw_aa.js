@@ -21,7 +21,7 @@
 //       replay F3 leaf (amount 1) → bounces 'bad claim amount'
 //
 // The forests are built in JS with the SAME fold the vault AA runs
-// (leaf = sha256('acct:a:c:p:w'), node = sha256_hex(left||right), odd
+// (leaf = sha256('bal:a:asset:b:w'), node = sha256_hex(left||right), odd
 // levels duplicate the last element; empty shards commit sha256("empty:i")).
 // A decoy peer keeps every touched bucket at >= 2 members (ocore bans
 // empty arrays in trigger data).
@@ -151,11 +151,13 @@ function bounceDetail(res) {
 
 // --- hex-domain sharded forest (mirrors minuend_state aa_* fns) ---
 const wdShard = (addr) => parseInt(sha256Hex(addr).slice(0, 2), 16) & 15;
-const hexLeafOf = (addr, col, perp, w) => sha256Hex(`acct:${addr}:${col}:${perp}:${w}`);
+// Rows are [addr, balance, asset, W]; leaf = sha256('bal:addr:asset:balance:W').
+const hexLeafOf = (addr, bal, asset, w) => sha256Hex(`bal:${addr}:${asset}:${bal}:${w}`);
 const foldLR = (l, r) => sha256Hex(l + r);
 function shardRoot(bucket, addr) {
   let level = bucket.map(([a, c, p, w]) => hexLeafOf(a, c, p, w)).sort();
-  const leaf = hexLeafOf(addr, ...bucket.find(([a]) => a === addr).slice(1));
+  // The vault pays asset 0: prove the address's asset-0 row.
+  const leaf = hexLeafOf(addr, ...bucket.find(([a, , asset]) => a === addr && asset === 0).slice(1));
   let idx = level.indexOf(leaf);
   const sibs = [];
   while (level.length > 1) {
@@ -244,7 +246,7 @@ async function main() {
       toAddress: vault, amount: 20000,
       data: {
         withdraw: 1, amount, withdrawn, leaf_account: wdAcct,
-        collateral: String(col), perp: "0", shard: forest.shard, proof: forest.sibs,
+        balance: String(col), shard: forest.shard, proof: forest.sibs,
       },
     });
     if (r.error) throw new Error("withdraw trigger failed: " + r.error);
@@ -263,18 +265,27 @@ async function main() {
   await finalize(1);
   await triggerBounce(operator, vault, {
     withdraw: 1, amount: 700000, withdrawn: 0, leaf_account: wdAcct,
-    collateral: "1000000", perp: "0", shard: f1.shard, proof: f1.sibs,
+    balance: "1000000", shard: f1.shard, proof: f1.sibs,
   }, 20000, "bad claim amount");
   console.log("  h1: zero-W claim refused");
 
   // h2: (col=300000, W=700000) — the issue's shape pays its pending 700k.
-  const f2 = await submitForest(2, [[wdAcct, 300000, 0, 700000], [DECOY, 500, 0, 0]]);
+  // The withdrawer also holds an asset-1 (PERP) row in the same shard: the
+  // asset-0 proof must fold past it, and the asset-1 row cannot pay base.
+  const f2 = await submitForest(2, [[wdAcct, 300000, 0, 700000], [wdAcct, 50, 1, 700000], [DECOY, 500, 0, 0]]);
   await finalize(2);
+  // Claiming with the asset-1 row's numbers: the vault rebuilds an asset-0
+  // leaf from them, which is not in the forest.
+  await triggerBounce(operator, vault, {
+    withdraw: 1, amount: 700000, withdrawn: 700000, leaf_account: wdAcct,
+    balance: "50", shard: f2.shard, proof: f2.sibs,
+  }, 20000, "bad merkle root");
+  console.log("  h2: asset-1 row cannot pay base");
   await withdrawOk(f2, 700000, 700000, 300000, 700000);
   console.log("  h2: issue shape (col=300k, W=700k) pays — no brick");
   await triggerBounce(operator, vault, {
     withdraw: 1, amount: 0, withdrawn: 0, leaf_account: wdAcct,
-    collateral: "1000000", perp: "0", shard: f1.shard, proof: f1.sibs,
+    balance: "1000000", shard: f1.shard, proof: f1.sibs,
   }, 20000, "bad claim amount");
   console.log("  h2: stale-leaf replay bounces (watermark)");
 
@@ -285,7 +296,7 @@ async function main() {
   console.log("  h3: residual pays, deposit fully drained");
   await triggerBounce(operator, vault, {
     withdraw: 1, amount: 1, withdrawn: 1000000, leaf_account: wdAcct,
-    collateral: "0", perp: "0", shard: f3.shard, proof: f3.sibs,
+    balance: "0", shard: f3.shard, proof: f3.sibs,
   }, 20000, "bad claim amount");
   console.log("  h3: post-drain replay bounces");
 

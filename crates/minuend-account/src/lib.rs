@@ -1,6 +1,6 @@
 use minuend_types::{
-    bps, notional_usd, signed_notional_usd, AccountId, MarketId, MarketParams, Price, Usd,
-    IM_RATE_BPS, LIQ_RATIO_BPS, MM_RATE_BPS, REDUCE_ONLY_RATIO_BPS,
+    bps, notional_usd, signed_notional_usd, AccountId, AssetId, MarketId, MarketParams, Price, Usd,
+    COLLATERAL_ASSET, IM_RATE_BPS, LIQ_RATIO_BPS, MM_RATE_BPS, REDUCE_ONLY_RATIO_BPS,
 };
 use std::collections::BTreeMap;
 
@@ -14,7 +14,10 @@ pub struct Position {
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Account {
     pub id: AccountId,
-    pub collateral: Usd,
+    /// Per-asset balances in each asset's ledger units. Asset 0
+    /// ([`COLLATERAL_ASSET`]) is the old single `collateral` and is always
+    /// present (signed: funding/bad debt can drive it below zero).
+    pub balances: BTreeMap<AssetId, Usd>,
     pub realized_pnl: Usd,
     /// Open positions. The order book that created them is gone (unified
     /// account phase 1); the structure stays until venue reports (E2)
@@ -46,12 +49,54 @@ pub enum AccountError {
 
 impl Account {
     pub fn new(id: AccountId) -> Self {
+        let mut balances = BTreeMap::new();
+        balances.insert(COLLATERAL_ASSET, 0);
         Self {
             id,
-            collateral: 0,
+            balances,
             realized_pnl: 0,
             positions: BTreeMap::new(),
         }
+    }
+
+    /// Balance of `asset` (0 when the account never held it).
+    pub fn balance(&self, asset: AssetId) -> Usd {
+        self.balances.get(&asset).copied().unwrap_or(0)
+    }
+
+    /// Asset-0 balance (the old `collateral`).
+    pub fn collateral(&self) -> Usd {
+        self.balance(COLLATERAL_ASSET)
+    }
+
+    /// Mutable asset-0 balance.
+    pub fn collateral_mut(&mut self) -> &mut Usd {
+        self.balances.entry(COLLATERAL_ASSET).or_insert(0)
+    }
+
+    /// Add `amount` (>= 0) of `asset`.
+    pub fn credit_asset(&mut self, asset: AssetId, amount: Usd) -> Result<(), AccountError> {
+        if amount < 0 {
+            return Err(AccountError::NonPositive);
+        }
+        let bal = self.balances.entry(asset).or_insert(0);
+        *bal = bal.checked_add(amount).ok_or(AccountError::Overflow)?;
+        Ok(())
+    }
+
+    /// Remove `amount` (> 0) of a non-collateral `asset`; never goes below
+    /// zero. Collateral withdrawals go through [`Account::debit`], which
+    /// also runs the margin check.
+    pub fn debit_asset(&mut self, asset: AssetId, amount: Usd) -> Result<(), AccountError> {
+        if amount <= 0 {
+            return Err(AccountError::NonPositive);
+        }
+        let bal = self.balances.entry(asset).or_insert(0);
+        if *bal < amount {
+            return Err(AccountError::Insufficient);
+        }
+        *bal -= amount;
+        Ok(())
     }
 
     pub fn snapshot(
@@ -81,7 +126,7 @@ impl Account {
         }
         // Realized PnL settles into `collateral` at close time, so equity is
         // collateral + unrealized. realized_pnl is a cumulative stat only.
-        let equity = self.collateral + upnl;
+        let equity = self.collateral() + upnl;
         let margin_ratio_bps = if mm == 0 {
             None
         } else if equity < 0 {
@@ -103,14 +148,7 @@ impl Account {
     }
 
     pub fn credit(&mut self, amount: Usd) -> Result<(), AccountError> {
-        if amount < 0 {
-            return Err(AccountError::NonPositive);
-        }
-        self.collateral = self
-            .collateral
-            .checked_add(amount)
-            .ok_or(AccountError::Overflow)?;
-        Ok(())
+        self.credit_asset(COLLATERAL_ASSET, amount)
     }
 
     pub fn debit(
@@ -122,13 +160,13 @@ impl Account {
         if amount <= 0 {
             return Err(AccountError::NonPositive);
         }
-        if self.collateral < amount {
+        if self.collateral() < amount {
             return Err(AccountError::Insufficient);
         }
-        self.collateral -= amount;
+        *self.collateral_mut() -= amount;
         let snap = self.snapshot(marks, params);
         if snap.reduce_only {
-            self.collateral += amount;
+            *self.collateral_mut() += amount;
             return Err(AccountError::Insufficient);
         }
         Ok(())
@@ -211,11 +249,11 @@ mod tests {
         let mark = 2_000 * PRICE_SCALE as i64;
         let mm = a.snapshot(&marks(mark), &BTreeMap::new()).mm;
         assert_eq!(mm, 100 * USD_SCALE as i128);
-        a.collateral = 105 * USD_SCALE as i128;
+        *a.collateral_mut() = 105 * USD_SCALE as i128;
         assert!(a.snapshot(&marks(mark), &BTreeMap::new()).liquidatable);
-        a.collateral = 104 * USD_SCALE as i128;
+        *a.collateral_mut() = 104 * USD_SCALE as i128;
         assert!(a.snapshot(&marks(mark), &BTreeMap::new()).liquidatable);
-        a.collateral = 106 * USD_SCALE as i128;
+        *a.collateral_mut() = 106 * USD_SCALE as i128;
         assert!(!a.snapshot(&marks(mark), &BTreeMap::new()).liquidatable);
     }
 
@@ -239,8 +277,24 @@ mod tests {
             &BTreeMap::new(),
         )
         .unwrap();
-        assert_eq!(a.collateral, 0);
+        assert_eq!(a.collateral(), 0);
         assert!(a.debit(1, &BTreeMap::new(), &BTreeMap::new()).is_err());
+    }
+
+    #[test]
+    fn per_asset_balances_are_independent() {
+        let mut a = Account::new(AccountId([1; 32]));
+        assert_eq!(a.balances.len(), 1, "asset 0 always present");
+        let perp = minuend_types::PERP_ASSET_ID;
+        a.credit_asset(perp, 50).unwrap();
+        a.credit(7).unwrap();
+        assert_eq!(a.balance(perp), 50);
+        assert_eq!(a.collateral(), 7);
+        assert!(a.debit_asset(perp, 51).is_err());
+        a.debit_asset(perp, 50).unwrap();
+        assert_eq!(a.balance(perp), 0);
+        assert_eq!(a.collateral(), 7);
+        assert!(a.credit_asset(perp, -1).is_err());
     }
 
     #[test]

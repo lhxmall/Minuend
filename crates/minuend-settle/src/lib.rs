@@ -142,9 +142,9 @@ pub struct PostedBatch {
 #[derive(Clone, Debug)]
 pub struct WithdrawClaim {
     pub account: AccountId,
+    /// Asset being withdrawn (one claim per asset).
+    pub asset: minuend_types::AssetId,
     pub amount: Usd,
-    /// PERP withdrawal amount; 0 = collateral-only claim.
-    pub perp: u128,
     pub proof: MerkleProof,
 }
 
@@ -164,10 +164,8 @@ pub enum SettleError {
     Replay,
     #[error("bad merkle")]
     BadMerkle,
-    #[error("amount exceeds collateral")]
-    AmountExceedsCollateral,
-    #[error("perp exceeds proof")]
-    AmountExceedsPerp,
+    #[error("amount exceeds balance")]
+    AmountExceedsBalance,
     #[error("deposit anchor missing")]
     DepositAnchorMissing,
     #[error("deposit content mismatch")]
@@ -264,7 +262,10 @@ impl Batch {
             .zip(unit_hexes.iter())
             .map(|(u, h)| ops_element(h, &u.op))
             .collect();
-        let wit_leaves = minuend_state::wit_leaves(&engine.state);
+        // Leaf count of `wit_root` (the tree after the last unit, before the
+        // batch-commit prunes below): non-membership proofs against
+        // wit_root_<h> need exactly that tree's size.
+        let wit_count = *engine.wit_count_trace.last().ok_or(SettleError::Replay)?;
         let trace_root = obyte_merkle::root(&trace);
         let units_root = obyte_merkle::root(&unit_hexes);
         let units_set_root = obyte_merkle::root(&units_set_sorted);
@@ -321,7 +322,7 @@ impl Batch {
                 ops_root,
                 counts_root,
                 unit_count: applied.len() as u32,
-                wit_count: wit_leaves.len() as u32,
+                wit_count,
                 validity_proof_hash: None,
                 perp_burned: Some(engine.state.perp_burned),
             },
@@ -627,7 +628,7 @@ impl Batch {
         }
         // Witness arbor: leaf count matches, and the DA arrays carried for
         // watchers hash back to the committed roots.
-        if minuend_state::wit_leaves(&replay.state).len() as u32 != self.checkpoint.wit_count
+        if replay.wit_count_trace.last().copied() != Some(self.checkpoint.wit_count)
             || obyte_merkle::root(&self.trace) != self.checkpoint.trace_root
             || obyte_merkle::root(&self.ops) != self.checkpoint.ops_root
             || obyte_merkle::root(&self.counts) != self.checkpoint.counts_root
@@ -1029,7 +1030,12 @@ pub fn check_withdraw(claim: &WithdrawClaim, finalized_root: [u8; 32]) -> Result
     // to proof.leaf. Without this, a forged-but-internally-consistent proof
     // (e.g. inflated collateral with matching siblings) would verify.
     let mut acct = minuend_account::Account::new(claim.proof.account);
-    acct.collateral = claim.proof.collateral;
+    acct.balances = claim
+        .proof
+        .balances
+        .iter()
+        .map(|(a, (bal, _))| (*a, *bal))
+        .collect();
     acct.realized_pnl = claim.proof.realized_pnl;
     acct.positions = claim
         .proof
@@ -1046,20 +1052,19 @@ pub fn check_withdraw(claim: &WithdrawClaim, finalized_root: [u8; 32]) -> Result
             )
         })
         .collect();
-    let leaf = minuend_state::account_leaf(&acct, claim.proof.perp, claim.proof.withdrawn);
+    let leaf = minuend_state::account_leaf(&acct, &claim.proof.balances);
     if leaf != claim.proof.leaf {
         return Err(SettleError::BadMerkle);
     }
-    if claim.amount > claim.proof.collateral {
-        return Err(SettleError::AmountExceedsCollateral);
-    }
-    if claim.amount <= 0 {
-        return Err(SettleError::AmountExceedsCollateral);
-    }
-    // PERP claims are bounded by the proof's declared balance; perp == 0 is a
-    // valid collateral-only claim.
-    if claim.perp > claim.proof.perp {
-        return Err(SettleError::AmountExceedsPerp);
+    // Claims are bounded by the proven balance of the claimed asset.
+    let bal = claim
+        .proof
+        .balances
+        .get(&claim.asset)
+        .map(|(b, _)| *b)
+        .unwrap_or(0);
+    if claim.amount <= 0 || claim.amount > bal {
+        return Err(SettleError::AmountExceedsBalance);
     }
     Ok(())
 }
@@ -1069,7 +1074,7 @@ mod tests {
     use super::*;
     use ed25519_dalek::SigningKey;
     use minuend_dag::{genesis_id, sign_unit, unit_id, Op};
-    use minuend_types::{account_id_from_pubkey, ExecStatus, BTC_USD, USD_SCALE};
+    use minuend_types::{account_id_from_pubkey, ExecStatus, BTC_USD, COLLATERAL_ASSET, USD_SCALE};
     use std::collections::HashSet;
 
     fn sk(n: u8) -> [u8; 32] {
@@ -1304,24 +1309,32 @@ mod tests {
         let root = eng.state.state_root();
         let claim = WithdrawClaim {
             account: alice,
+            asset: COLLATERAL_ASSET,
             amount: 1,
-            perp: 0,
             proof: proof.clone(),
         };
         check_withdraw(&claim, root).unwrap();
         let mut bad = claim;
-        bad.amount = proof.collateral + 1;
+        bad.amount = proof.balances[&COLLATERAL_ASSET].0 + 1;
         assert_eq!(
             check_withdraw(&bad, root),
-            Err(SettleError::AmountExceedsCollateral)
+            Err(SettleError::AmountExceedsBalance)
+        );
+        // An asset the account never held proves a zero balance.
+        let mut perp_claim = bad.clone();
+        perp_claim.asset = minuend_types::PERP_ASSET_ID;
+        perp_claim.amount = 1;
+        assert_eq!(
+            check_withdraw(&perp_claim, root),
+            Err(SettleError::AmountExceedsBalance)
         );
         let other = acct_of(&sk(9));
         let p2 = eng.state.account_proof(other);
         assert_ne!(p2.leaf, proof.leaf);
         let fail = WithdrawClaim {
             account: other,
+            asset: COLLATERAL_ASSET,
             amount: 1,
-            perp: 0,
             proof: proof.clone(),
         };
         assert!(check_withdraw(&fail, root).is_err());
@@ -1382,11 +1395,11 @@ mod tests {
         let alice = acct_of(&sk(1));
         let bob = acct_of(&sk(2));
         assert_eq!(
-            eng.state.accounts.get(&alice).unwrap().collateral,
+            eng.state.accounts.get(&alice).unwrap().collateral(),
             8_000 * USD_SCALE as i128
         );
         assert_eq!(
-            eng.state.accounts.get(&bob).unwrap().collateral,
+            eng.state.accounts.get(&bob).unwrap().collateral(),
             9_000 * USD_SCALE as i128
         );
         let applied_n = eng
@@ -1451,7 +1464,7 @@ mod tests {
                 ..
             }
         )));
-        assert_eq!(eng.state.perp_balances.get(&alice), None);
+        assert_eq!(eng.state.perp_balance(alice), 0);
     }
 
     #[test]
@@ -1496,23 +1509,33 @@ mod tests {
     }
 
     #[test]
-    fn aa_root_quad_matches_hand_computed() {
-        let pairs: Vec<(String, Usd, u128, i128)> = vec![
-            ("ADDRB".to_string(), 700, 30, 5),
-            ("ADDRA".to_string(), 500, 20, 0),
-        ];
+    fn aa_root_balance_leaves_match_hand_computed() {
+        use minuend_state::AaLeaf;
+        let leaf = |addr: &str, asset: u32, bal: Usd, w: i128| AaLeaf {
+            addr: addr.to_string(),
+            asset: minuend_types::AssetId(asset),
+            balance: bal,
+            withdrawn: w,
+        };
+        let pairs = vec![leaf("ADDRB", 0, 700, 5), leaf("ADDRA", 1, 20, 0)];
         let root = minuend_state::aa_root_of(&pairs);
         // Hand-compute over the same tree the AA reconstructs in Oscript:
-        // leaf = sha256_hex("acct:" || addr || ":" || col || ":" || perp
+        // leaf = sha256_hex("bal:" || addr || ":" || asset || ":" || balance
         //                    || ":" || withdrawn),
         // leaves sorted, parent = sha256_hex(left || right).
-        let mut leaves: Vec<String> = pairs
-            .iter()
-            .map(|(a, c, p, w)| hex::encode(sha256(format!("acct:{a}:{c}:{p}:{w}").as_bytes())))
-            .collect();
+        let mut leaves: Vec<String> = [
+            "bal:ADDRB:0:700:5".to_string(),
+            "bal:ADDRA:1:20:0".to_string(),
+        ]
+        .iter()
+        .map(|s| hex::encode(sha256(s.as_bytes())))
+        .collect();
         leaves.sort();
         let expected = hex::encode(sha256(format!("{}{}", leaves[0], leaves[1]).as_bytes()));
         assert_eq!(root, expected);
+        // Golden vector (pinned): any drift in the leaf preimage format
+        // breaks the vault AA's recomputation, so the bytes are frozen here.
+        assert_eq!(pairs[0].hash(), hex::encode(sha256(b"bal:ADDRB:0:700:5")));
     }
 
     #[test]
@@ -1552,8 +1575,8 @@ mod tests {
         let proof = eng.state.account_proof(alice);
         let claim = WithdrawClaim {
             account: alice,
+            asset: COLLATERAL_ASSET,
             amount: 1,
-            perp: 0,
             proof,
         };
         check_withdraw(&claim, claim.proof.root).unwrap();
@@ -1561,11 +1584,11 @@ mod tests {
         let (eng2, _, _, _, _) = seed_batch();
         let alice2 = acct_of(&sk(1));
         let mut bad_proof = eng2.state.account_proof(alice2);
-        bad_proof.collateral += 1; // forge one extra USD of collateral
+        bad_proof.balances.get_mut(&COLLATERAL_ASSET).unwrap().0 += 1; // forge one extra USD of collateral
         let forged = WithdrawClaim {
             account: alice2,
+            asset: COLLATERAL_ASSET,
             amount: 1,
-            perp: 0,
             proof: bad_proof,
         };
         assert_eq!(
@@ -1792,7 +1815,7 @@ mod tests {
             )),
             "second credit must hit the nullifier: {evs:?}"
         );
-        assert_eq!(eng.state.accounts[&alice].collateral, 5_000_000);
+        assert_eq!(eng.state.accounts[&alice].collateral(), 5_000_000);
         // A batch that assumed the second credit cannot validate: the
         // watcher's replay refuses the re-credit before any root compare.
         batch.units.push(d2);
@@ -2097,12 +2120,7 @@ mod tests {
             eng.state.oracle_reports.is_empty() && eng.state.oracle_report_history.is_empty(),
             "reporter history survived the bond release"
         );
-        let bal = eng
-            .state
-            .perp_balances
-            .get(&acct_of(&sk(9)))
-            .copied()
-            .unwrap_or(0);
+        let bal = eng.state.perp_balance(acct_of(&sk(9)));
         assert_eq!(bal, 5_000, "returned bond missing from the balance");
 
         // Replay side must land on the identical state (the prune is mirrored).
@@ -2110,10 +2128,7 @@ mod tests {
         batch_b.validate_against(prev_root_b, &mut rp).unwrap();
         assert_eq!(rp.state.state_root(), eng.state.state_root());
         assert!(rp.state.oracle_bonds.is_empty());
-        assert_eq!(
-            rp.state.perp_balances.get(&acct_of(&sk(9))).copied(),
-            Some(5_000)
-        );
+        assert_eq!(rp.state.perp_balance(acct_of(&sk(9))), 5_000);
         let _ = batch_a;
     }
 

@@ -456,14 +456,14 @@ mod tests {
                 .verifying_key()
                 .to_bytes(),
         ));
-        a.collateral = 10_000 * USD_SCALE as i128;
+        *a.collateral_mut() = 10_000 * USD_SCALE as i128;
         eng.state.accounts.insert(a.id, a);
         let mut b = minuend_state::Account::new(account_id_from_pubkey(
             &SigningKey::from_bytes(&[2u8; 32])
                 .verifying_key()
                 .to_bytes(),
         ));
-        b.collateral = 10_000 * USD_SCALE as i128;
+        *b.collateral_mut() = 10_000 * USD_SCALE as i128;
         eng.state.accounts.insert(b.id, b);
         eng
     }
