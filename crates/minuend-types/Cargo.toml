@@ -10,3 +10,6 @@ serde = { workspace = true }
 thiserror = { workspace = true }
 hex = { workspace = true }
 sha2 = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

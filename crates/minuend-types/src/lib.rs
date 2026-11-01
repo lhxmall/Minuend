@@ -1,8 +1,13 @@
 mod amount;
+mod asset;
 mod ids;
 mod order;
 
 pub use amount::{bps, i128_to_le16, notional_usd, sha256, signed_notional_usd};
+pub use asset::{
+    genesis_assets, symbol16, AssetId, AssetInfo, AssetOrigin, COLLATERAL_ASSET, FULL_HAIRCUT_BPS,
+    PERP_ASSET_ID, SYSTEM_ISSUER,
+};
 pub use ids::{account_id_from_pubkey, AccountId, UnitId};
 pub use order::ExecStatus;
 
@@ -194,9 +199,11 @@ pub const INSURANCE_SEED: Usd = 10_000 * USD_SCALE as Usd;
 // The real Obyte asset id is unknown until issuance. Everything below keys off
 // `PERP_ASSET`; at issuance time the deploy flow writes the actual id into
 // this constant and substitutes `PERP_ASSET_PLACEHOLDER` inside the vault AA.
-pub type AssetId = [u8; 32];
+/// Raw 32-byte Obyte asset id (as carried by deposit evidence). Distinct
+/// from the sidechain's own [`AssetId`] registry key.
+pub type ObyteAssetId = [u8; 32];
 /// Placeholder until the PERP asset is issued; replaced by the deploy flow.
-pub const PERP_ASSET: AssetId = [0u8; 32];
+pub const PERP_ASSET: ObyteAssetId = [0u8; 32];
 /// Literal marker embedded in `.aa` sources / deploy scripts, swapped for the
 /// real asset id string when PERP is issued.
 pub const PERP_ASSET_PLACEHOLDER: &str = "PERP_ASSET_ID_HERE";
