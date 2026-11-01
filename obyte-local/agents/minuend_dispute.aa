@@ -32,6 +32,36 @@
 	// update both arms when the genesis witness leaves change):
 	// 9O3Q8XIbeCtG/w9STgGEjZ/VtU2f2Ed2ZIcRjr59pKA=
 	bounce_fees: { base: 10000 },
+	getters: "{
+		// Exact decimal-string math for the deposit/withdraw arm (the same
+		// $dig/$num/$add/$sub/$lt as minuend_dispute_risk.aa): Oscript
+		// numbers keep 15 significant digits, so balances above that were
+		// compared inexactly (an off-by-one post balance passed).
+		// Non-negative canonical integers, <= 26 digits, two 13-digit chunks.
+		$dig = ($s) => typeof($s) == 'string' AND length($s) >= 1
+			AND ($s == '0' OR !starts_with($s, '0'))
+			AND index_of($s, '.') < 0 AND index_of($s, 'e') < 0 AND index_of($s, 'E') < 0
+			AND index_of($s, '-') < 0 AND index_of($s, '+') < 0;
+		$num = ($s) => $dig($s) AND length($s) <= 26;
+		$hi = ($a) => length($a) > 13 ? 0 + substring($a, 0, length($a) - 13) : 0;
+		$lo = ($a) => 0 + substring($a, length($a) > 13 ? length($a) - 13 : 0);
+		$fmt = ($x, $y) => {
+			$p = '0000000000000' || $y;
+			return $x > 0 ? $x || substring($p, length($p) - 13) : $y || '';
+		};
+		$add = ($a, $b) => {
+			$l = $lo($a) + $lo($b);
+			$c = $l >= 10000000000000 ? 1 : 0;
+			return $fmt($hi($a) + $hi($b) + $c, $l - $c * 10000000000000);
+		};
+		// $a >= $b required ($lt first).
+		$sub = ($a, $b) => {
+			$l = $lo($a) - $lo($b);
+			$c = $l < 0 ? 1 : 0;
+			return $fmt($hi($a) - $hi($b) - $c, $l + $c * 10000000000000);
+		};
+		$lt = ($a, $b) => length($a) < length($b) OR (length($a) == length($b) AND $a < $b);
+	}",
 	messages: {
 		cases: [
 			{
@@ -72,8 +102,11 @@
 				]
 			},
 			{
-				// P-deposit / P-withdraw (any asset): the proven post balance
-				// of the op's asset disagrees with op math.
+				// P-deposit / P-withdraw (any asset): the proven post row
+				// {balance}:{W} of the op's asset disagrees with op math,
+				// computed exactly on decimal strings (<= 26 digits; longer
+				// inputs bounce 'out of range'). Mirror: minuend-watch
+				// prove.rs deposit_is_fraud.
 				if: "{trigger.data.pred == 'deposit' OR trigger.data.pred == 'withdraw'}",
 				init: "{
 					$h = trigger.data.height;
@@ -153,13 +186,15 @@
 						OR trigger.data.post_leaf_proof.root != $post_wit)
 						bounce('bad leaf proof');
 					if (!starts_with($post_leaf, $pfx)) bounce('bad leaf');
-					$tail1 = substring($post_leaf, $plen, length($post_leaf));
-					$bal1 = substring($tail1, 0, index_of($tail1, ':'));
+					// post row: {balance}:{W} after the prefix (strings, never
+					// parsed: compared with the exact expected decimals).
+					$tail1 = substring($post_leaf, $plen);
+					$i1 = index_of($tail1, ':');
+					$bal1 = $i1 < 0 ? '' : substring($tail1, 0, $i1);
+					$w1 = $i1 < 0 ? '' : substring($tail1, $i1 + 1);
 					// Pre leg: either the balance leaf proves member (old
 					// row), or pre_absent non-membership proves a fresh row
-					// (pre balance = 0). Oscript locals are single-
-					// assignment, so each branch runs its own final math
-					// check and falls through to the shared fee gate.
+					// (pre balance = 0, W = 0).
 					if (trigger.data.pre_absent){
 						// The row key prefix sorts just below every real
 						// leaf of that row: two ADJACENT members around it
@@ -181,17 +216,32 @@
 							AND trigger.data.left_proof.index == (var[$rollup]['wit_count_' || ($h - 1)] otherwise 0) - 1
 							AND $pfx > trigger.data.left;
 						if (!$hit1 AND !$hit2 AND !$hit3) bounce('no fraud');
-						if ($deposit ? (0 + $amount == $bal1) : (0 - $amount == $bal1))
-							bounce('no fraud');
 					} else {
 						if (typeof($pre_leaf) == 'boolean'
 							OR !is_valid_merkle_proof($pre_leaf, trigger.data.pre_leaf_proof)
 							OR trigger.data.pre_leaf_proof.root != $pre_wit)
 							bounce('bad leaf proof');
 						if (!starts_with($pre_leaf, $pfx)) bounce('bad leaf');
-						$tail0 = substring($pre_leaf, $plen, length($pre_leaf));
-						$bal0 = substring($tail0, 0, index_of($tail0, ':'));
-						if ($deposit ? ($bal0 + $amount == $bal1) : ($bal0 - $amount == $bal1))
+					}
+					$tail0 = trigger.data.pre_absent ? '0:0' : substring($pre_leaf, $plen);
+					$i0 = index_of($tail0, ':');
+					if ($i0 < 1) bounce('out of range');
+					$bal0 = substring($tail0, 0, $i0);
+					$w0 = substring($tail0, $i0 + 1);
+					// A pre balance may be negative (health allows a priced
+					// debt); W and the op amount never are.
+					$neg = starts_with($bal0, '-');
+					$mag = $neg ? substring($bal0, 1) : $bal0;
+					if (!$num($amount) OR !$num($w0) OR !$num($mag)) bounce('out of range');
+					// Deposit: balance + amount, W unchanged. Withdraw: the
+					// row held amount, balance - amount, W + amount (the
+					// vault pays against W). Amounts are > 0.
+					if ($deposit){
+						$exp = $neg ? ($lt($amount, $mag) ? '-' || $sub($mag, $amount) : $sub($amount, $mag)) : $add($bal0, $amount);
+						if ($amount != '0' AND $bal1 == $exp AND $w1 == $w0)
+							bounce('no fraud');
+					} else {
+						if ($amount != '0' AND !$neg AND !$lt($bal0, $amount) AND $bal1 == $sub($bal0, $amount) AND $w1 == $add($w0, $amount))
 							bounce('no fraud');
 					}
 					if (trigger.output[[asset=base]] < 20000) bounce('need fee');

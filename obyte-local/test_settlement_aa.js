@@ -30,6 +30,10 @@
 //  15. re-submit + finalize after fraud works
 //  16. pipeline h4+h5 with no inter-finalize, then finalize in order
 //  17. pool claim: 'pool busy' while live, full claim when idle
+//  ... (18-34 inline below)
+//  35-40. deposit/withdraw on an 18-digit row: exact string math (honest
+//      +1/-1 bounce, off-by-one and a W left behind are verdicts, a
+//      27-digit amount is 'out of range')
 
 // Windows: aa-testkit's runChild replaces the child env wholesale and never
 // sets APPDATA, which ocore's desktop_app reads on win32 — the genesis node
@@ -1053,6 +1057,98 @@ async function main() {
   st = await vars(rollup);
   if (Number(st.frozen_26) !== 2) throw new Error("reject verdict did not freeze h26: " + st.frozen_26);
   console.log("34. R: unit that moved the wit tree → reject verdict, h26 frozen");
+  // ---- 35-40. deposit/withdraw math beyond Oscript's 15 digits -----------
+  // An 18-digit row: the old arm compared floats, so a post balance off by
+  // one passed as honest. Every height from h26 commits BIG_ROOT as its
+  // wit_root, so each k==0 claim at h27+ proves its pre row there.
+  const BIG_ACCT = "d".repeat(64);
+  const BIG_PRE = `bal:${BIG_ACCT}:0:123456789012345678:5`;
+  const BIG_LEAVES = [BIG_PRE, DEP_PRE].sort();
+  const BIG_ROOT = merkle.getMerkleRoot(BIG_LEAVES);
+  async function submitBigAt(hh, opsArr, traceArr) {
+    const sd = submitData(hh, STATE_ROOT, STATE_ROOT);
+    sd.ops_root = merkle.getMerkleRoot(opsArr);
+    sd.trace_root = merkle.getMerkleRoot(traceArr);
+    sd.wit_root = BIG_ROOT;
+    sd.wit_count = BIG_LEAVES.length;
+    const header = headerFromSubmit(sd, opsArr[0]);
+    const r = await operator.sendMulti({
+      messages: [tempDataMsg(header), { app: "data", payload: sd }],
+      base_outputs: [{ address: rollup, amount: SUBMIT_FEE }],
+    });
+    if (r.error) throw new Error(`h${hh} big submit failed: ` + r.error);
+    await network.witnessUntilStable(r.unit);
+    const res = await network.getAaResponseToUnit(r.unit).catch(() => null);
+    if (res && res.response && res.response.bounced)
+      throw new Error(`h${hh} big submit bounced: ` + bounceDetail(res));
+  }
+  // Submit op at hh with the post row postLeaf; returns the claim.
+  async function bigAt(hh, op, postLeaf, tag) {
+    const ops = pad2([op], "bops" + tag);
+    const post = pad2([postLeaf], "bpost" + tag);
+    const trace = pad2([merkle.getMerkleRoot(post)], "btrace" + tag);
+    await submitBigAt(hh, ops, trace);
+    return {
+      rollup: ROLLUP_ADDR,
+      height: hh,
+      k: 0,
+      op,
+      ops_proof: merkle.getMerkleProof(ops, 0),
+      trace_root: merkle.getMerkleRoot(trace),
+      ops_root: merkle.getMerkleRoot(ops),
+      units_root: UNITS_ROOT,
+      units_set_root: UNITS_SET_ROOT,
+      pre_wit: BIG_ROOT,
+      pre_leaf: BIG_PRE,
+      pre_leaf_proof: merkle.getMerkleProof(BIG_LEAVES, BIG_LEAVES.indexOf(BIG_PRE)),
+      post_wit: trace[0],
+      post_proof: merkle.getMerkleProof(trace, 0),
+      post_leaf: postLeaf,
+      post_leaf_proof: merkle.getMerkleProof(post, 0),
+    };
+  }
+  async function expectFrozen(hh, what) {
+    st = await vars(rollup);
+    if (Number(st["frozen_" + hh]) !== 2) {
+      failures++;
+      console.error(`FAIL: ${what}: h${hh} not frozen (${st["frozen_" + hh]})`);
+    }
+  }
+  async function expectLive(hh, what) {
+    st = await vars(rollup);
+    if (Number(st["frozen_" + hh] || 0) !== 0) {
+      failures++;
+      console.error(`FAIL: ${what}: h${hh} frozen`);
+    }
+  }
+  // h26 (frozen by 34) re-submits as the anchor that commits BIG_ROOT.
+  await submitBigAt(26, R_OPS, R_HONEST);
+  const bigDep = "d:" + BIG_ACCT + ":0:1";
+  let c = await bigAt(27, bigDep, `bal:${BIG_ACCT}:0:123456789012345679:5`, "35");
+  await triggerBounce(challenger, dispute, Object.assign({ pred: "deposit" }, c), 20000, "no fraud");
+  await expectLive(27, "honest big deposit");
+  console.log("35. honest +1 deposit on an 18-digit row bounces 'no fraud'");
+  c = await bigAt(28, bigDep, BIG_PRE, "36");
+  await triggerVerdict(challenger, dispute, Object.assign({ pred: "deposit" }, c), 20000, "big deposit liar");
+  await expectFrozen(28, "big deposit liar");
+  console.log("36. 18-digit row unchanged after +1 deposit → verdict, h28 frozen");
+  const bigWd = "w:" + BIG_ACCT + ":0:1:1";
+  c = await bigAt(28, bigWd, `bal:${BIG_ACCT}:0:123456789012345677:6`, "37");
+  await triggerBounce(challenger, dispute, Object.assign({ pred: "withdraw" }, c), 20000, "no fraud");
+  await expectLive(28, "honest big withdraw");
+  console.log("37. honest -1 withdraw (W 5→6) on an 18-digit row bounces 'no fraud'");
+  c = await bigAt(29, bigWd, `bal:${BIG_ACCT}:0:123456789012345676:6`, "38");
+  await triggerVerdict(challenger, dispute, Object.assign({ pred: "withdraw" }, c), 20000, "big withdraw liar");
+  await expectFrozen(29, "big withdraw liar");
+  console.log("38. 18-digit withdraw off by one → verdict, h29 frozen");
+  c = await bigAt(29, bigWd, `bal:${BIG_ACCT}:0:123456789012345677:5`, "39");
+  await triggerVerdict(challenger, dispute, Object.assign({ pred: "withdraw" }, c), 20000, "withdraw W liar");
+  await expectFrozen(29, "withdraw W liar");
+  console.log("39. withdraw that leaves W behind → verdict, h29 frozen");
+  c = await bigAt(29, "w:" + BIG_ACCT + ":0:" + "1".repeat(27) + ":2", `bal:${BIG_ACCT}:0:0:5`, "40");
+  await triggerBounce(challenger, dispute, Object.assign({ pred: "withdraw" }, c), 20000, "out of range");
+  await expectLive(29, "27-digit amount");
+  console.log("40. 27-digit amount bounces 'out of range' (no verdict either way)");
   // Scenario 23 (vault W-watermark drill, #37-11) lives in the standalone
   // test_vault_withdraw_aa.js: its own short chain (h1..h3 with REAL
   // forests) keeps this suite inside the 20-minute CI job.

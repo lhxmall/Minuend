@@ -127,6 +127,35 @@ pub(crate) fn pre_wit_fields(batch: &Batch, k: usize, pre_leaves: &[String]) -> 
     }
 }
 
+/// The dispute AA's deposit/withdraw rule on one asset row, exactly as
+/// the AA applies it to decimal strings. `pre` and `post` are the row
+/// tails `{balance}:{W}` ("0:0" for an absent pre row). A deposit adds
+/// the amount and keeps W; a withdrawal needs a row that covers it (never
+/// negative), subtracts the amount and adds it to W. `None` when an
+/// input is out of the AA's range (no verdict either way): the amount, W
+/// or the balance magnitude non-canonical or above [`MAX_AA_DIGITS`]
+/// digits.
+///
+/// [`MAX_AA_DIGITS`]: crate::prove_risk::MAX_AA_DIGITS
+pub fn deposit_is_fraud(pre: &str, amount: &str, post: &str, is_deposit: bool) -> Option<bool> {
+    use crate::prove_risk::aa_num;
+    let (b0, w0) = pre.split_once(':')?;
+    if b0.is_empty() {
+        return None;
+    }
+    let neg = b0.starts_with('-');
+    let mag = aa_num(if neg { &b0[1..] } else { b0 })? as i128;
+    let bal0 = if neg { -mag } else { mag };
+    let (a, w0) = (aa_num(amount)? as i128, aa_num(w0)? as i128);
+    // A malformed post row (no W field) can never equal the expectation.
+    let (b1, w1) = post.split_once(':').unwrap_or(("", ""));
+    Some(if is_deposit {
+        a == 0 || b1 != (bal0 + a).to_string() || w1 != w0.to_string()
+    } else {
+        a == 0 || bal0 < a || b1 != (bal0 - a).to_string() || w1 != (w0 + a).to_string()
+    })
+}
+
 fn deposit_proof(
     batch: &Batch,
     k: usize,
@@ -141,7 +170,7 @@ fn deposit_proof(
     }
     let acct_hex = parts[1].to_string();
     let asset: u32 = parts[2].parse().ok()?;
-    let amount: i128 = parts[3].parse().ok()?;
+    let amount = parts[3];
     // Each asset has its own `bal:{acct}:{asset}:{balance}:{W}` leaf, so
     // the predicate only ever reads the one leaf the op touches (mirrors
     // the dispute AA arm).
@@ -149,11 +178,8 @@ fn deposit_proof(
     // Fresh row: no pre leaf — pre balance is 0, and the AA takes the
     // pre_absent non-membership geometry over the sorted pre leaves.
     let pre_hit = pre_leaves.iter().find(|l| l.starts_with(&key)).cloned();
-    let (pre_bal, pre_absent_fields): (i128, serde_json::Value) = match pre_hit.clone() {
-        Some(pre_leaf) => {
-            let b: i128 = pre_leaf.split(':').nth(3)?.parse().ok()?;
-            (b, serde_json::json!({}))
-        }
+    let (pre_row, pre_absent_fields): (String, serde_json::Value) = match pre_hit.clone() {
+        Some(pre_leaf) => (pre_leaf[key.len()..].to_string(), serde_json::json!({})),
         None => {
             let mut sorted = pre_leaves.to_vec();
             sorted.sort();
@@ -184,19 +210,13 @@ fn deposit_proof(
             } else {
                 return None;
             }
-            (0, f)
+            ("0:0".to_string(), f)
         }
-    };
-    let expected = if is_deposit {
-        pre_bal + amount
-    } else {
-        pre_bal - amount
     };
     let posted_post: Vec<String> = batch.leaf_trace.get(k)?.clone();
     let liar_leaf = posted_post.iter().find(|l| l.starts_with(&key))?.clone();
-    let liar_bal: i128 = liar_leaf.split(':').nth(3)?.parse().ok()?;
-    if liar_bal == expected {
-        return None; // honest leg — keep scanning
+    if !deposit_is_fraud(&pre_row, amount, &liar_leaf[key.len()..], is_deposit)? {
+        return None; // honest leg (or out of the AA's range) — keep scanning
     }
     let mut roots = trace_roots(batch);
     let pre_fields = pre_wit_fields(batch, k, pre_leaves);
@@ -287,6 +307,73 @@ mod tests {
     }
     fn test_addr() -> String {
         "A".repeat(32)
+    }
+
+    /// Exact string math above Oscript's 15 significant digits: the old
+    /// arm compared floats, so an off-by-one post balance of an 18-digit
+    /// row passed as honest.
+    #[test]
+    fn deposit_rule_is_exact_beyond_15_digits() {
+        let big = "123456789012345678";
+        assert_eq!(
+            deposit_is_fraud(&format!("{big}:5"), "1", "123456789012345679:5", true),
+            Some(false)
+        );
+        assert_eq!(
+            deposit_is_fraud(&format!("{big}:5"), "1", &format!("{big}:5"), true),
+            Some(true)
+        );
+        // Carry across the 13-digit chunk boundary.
+        assert_eq!(
+            deposit_is_fraud("9999999999999:0", "1", "10000000000000:0", true),
+            Some(false)
+        );
+        assert_eq!(
+            deposit_is_fraud(&format!("{big}:5"), "1", "123456789012345677:6", false),
+            Some(false)
+        );
+        assert_eq!(
+            deposit_is_fraud(&format!("{big}:5"), "1", "123456789012345676:6", false),
+            Some(true)
+        );
+        // 26 digits is the AA's range; 27 is out of it (no verdict).
+        let d26 = "9".repeat(26);
+        assert_eq!(
+            deposit_is_fraud(&format!("{d26}:0"), &d26, &format!("0:{d26}"), false),
+            Some(false)
+        );
+        assert_eq!(
+            deposit_is_fraud(&format!("1{d26}:0"), "1", "x:0", true),
+            None
+        );
+        assert_eq!(deposit_is_fraud("5:0", "01", "6:0", true), None);
+    }
+
+    /// W is judged too: a withdrawal that leaves W behind lets the vault
+    /// pay less than the debit (or a deposit that bumps W lets it pay
+    /// more); a withdrawal from a row that could not cover it, a zero
+    /// amount and a negative row are never honest.
+    #[test]
+    fn deposit_rule_checks_w_and_cover() {
+        assert_eq!(deposit_is_fraud("100:7", "40", "60:7", false), Some(true));
+        assert_eq!(deposit_is_fraud("100:7", "40", "60:47", false), Some(false));
+        assert_eq!(deposit_is_fraud("100:7", "40", "140:8", true), Some(true));
+        assert_eq!(deposit_is_fraud("0:0", "40", "-40:40", false), Some(true));
+        assert_eq!(deposit_is_fraud("100:0", "0", "100:0", true), Some(true));
+        assert_eq!(
+            deposit_is_fraud("-500:0", "200", "-300:0", true),
+            Some(false)
+        );
+        assert_eq!(
+            deposit_is_fraud("-500:0", "700", "200:0", true),
+            Some(false)
+        );
+        assert_eq!(deposit_is_fraud("-500:0", "500", "0:0", true), Some(false));
+        assert_eq!(
+            deposit_is_fraud("-500:0", "100", "-400:1", false),
+            Some(true)
+        );
+        assert_eq!(deposit_is_fraud("100:0", "1", "101", true), Some(true));
     }
 
     #[test]
