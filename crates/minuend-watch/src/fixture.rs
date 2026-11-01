@@ -842,31 +842,49 @@ pub fn end_scenarios() -> Vec<Scenario> {
     let trg = prove_risk::row_leaf(&b.end_leaves, "trg:").unwrap().0;
     let g: Vec<&str> = trg.split(':').collect();
     assert!(g[4] != "0", "the honest pass netted: {trg}");
-    // The liar skips the netting but reports a full scan.
-    let mut st = c.eng.state.clone();
-    st.height = b.checkpoint.height;
-    let n = st.at_risk_accounts().len() as u32;
-    st.trigger_stats = minuend_state::TriggerStats {
+    // The liar skips the netting; one reports a full scan, the other
+    // claims the pass was capped (nothing checked, 64 liquidations). The
+    // pass nets every borrower, so neither count can hide it.
+    let liar_with = |stats: minuend_state::TriggerStats| {
+        let mut st = c.eng.state.clone();
+        st.height = b.checkpoint.height;
+        st.trigger_stats = stats;
+        st.trigger_cursor = st.at_risk_accounts().last().copied();
+        let mut liar = b.clone();
+        liar.end_leaves = minuend_state::wit_leaves(&st);
+        liar.checkpoint.wit_root = obyte_merkle::root(&liar.end_leaves);
+        liar.checkpoint.wit_count = liar.end_leaves.len() as u32;
+        let p = proven(&c, &liar);
+        assert_eq!(p.pred, "health");
+        let (_, w) = end_claim(&liar.end_leaves, 42, &acct).unwrap();
+        assert_eq!(end_is_fraud(&liar.end_leaves, &w), Some(true));
+        (liar, p)
+    };
+    let n = c.eng.state.at_risk_accounts().len() as u32;
+    let (full, pf) = liar_with(minuend_state::TriggerStats {
         at_risk: n,
         checked: n,
         liquidations: 0,
         fired: 0,
-    };
-    st.trigger_cursor = st.at_risk_accounts().last().copied();
-    let mut liar = b.clone();
-    liar.end_leaves = minuend_state::wit_leaves(&st);
-    liar.checkpoint.wit_root = obyte_merkle::root(&liar.end_leaves);
-    liar.checkpoint.wit_count = liar.end_leaves.len() as u32;
-    let p = proven(&c, &liar);
-    assert_eq!(p.pred, "health");
-    let (_, w) = end_claim(&liar.end_leaves, 42, &acct).unwrap();
-    assert_eq!(end_is_fraud(&liar.end_leaves, &w), Some(true));
+    });
+    let (capped, pc) = liar_with(minuend_state::TriggerStats {
+        at_risk: n + 300,
+        checked: 0,
+        liquidations: 64,
+        fired: 0,
+    });
     let honest = end_claim(&b.end_leaves, 42, &acct).unwrap().0;
     vec![
         Scenario::new(
             "F5 unhealthy nettable loan left by the pass",
-            &liar,
-            p,
+            &full,
+            pf,
+            true,
+        ),
+        Scenario::new(
+            "F5 skipped netting behind a capped-pass report",
+            &capped,
+            pc,
             true,
         ),
         Scenario::new("F5 honest netted account walk", &b, honest, false),
@@ -1266,11 +1284,6 @@ pub fn aa_health(d: &Value, h: u64) -> Option<bool> {
     };
     let (wit, acct) = if end {
         let wit = o["end_wit"].as_str()?.to_string();
-        let t = aa_get(&o["trg"], "trg:", &wit)?;
-        let g: Vec<&str> = t.split(':').collect();
-        if t.is_empty() || g.get(2)? != g.get(3)? || g.get(4)?.parse::<u64>().ok()? >= 64 {
-            return Some(false);
-        }
         (wit, o["acct"].as_str()?.to_string())
     } else {
         aa_header(o)?;

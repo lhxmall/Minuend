@@ -132,9 +132,10 @@ healthy.
   executor reports fills plus the venue account's equity and maintenance
   margin. A report must cite a live intent, stay within the unfilled
   quantity and respect the limit.
-- **Triggers**: each end of height scans the at-risk set (up to 256 accounts
-  per height, rotating) and nets unhealthy accounts' loans against their own
-  balances (≤64 liquidations). Users can register up to 4 triggers (repay or
+- **Triggers**: each end of height nets every unhealthy borrower's loans
+  against its own balances (all borrowers, every height, so F5 needs no
+  reported counts) and fires user triggers for up to 256 at-risk accounts
+  (rotating). Users can register up to 4 triggers (repay or
   reduce a venue position when the health ratio drops below a threshold).
 - **Liquidate**: anyone may liquidate an unhealthy account; netting first
   (1% reward), else the liquidator repays and takes collateral at oracle

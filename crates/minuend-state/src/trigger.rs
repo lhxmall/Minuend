@@ -7,32 +7,32 @@
 //! end-of-height prunes and bond releases, and its result is inside the
 //! committed post-hook wit_root.
 //!
-//! Determinism and a per-height work cap:
+//! Determinism and per-height work:
 //! * the at-risk set is every account with a loan or a venue account, in
 //!   account-id order (BTreeMap keys, no hashing order anywhere);
-//! * at most [`MAX_TRIGGER_CHECKS`] accounts are health-checked per
-//!   height, starting right after `trigger_cursor` and wrapping, so a
-//!   large set is covered round-robin over several heights;
-//! * at most [`MAX_AUTO_LIQUIDATIONS`] liquidation steps run per height.
+//! * user triggers: at most [`MAX_TRIGGER_CHECKS`] accounts per height,
+//!   starting right after `trigger_cursor` and wrapping, so a large set is
+//!   covered round-robin over several heights; their crossed triggers fire
+//!   (id order) and are removed (one-shot);
+//! * netting: EVERY account with a loan, every height, in id order: while
+//!   it is liquidatable, each loan is netted against the account's own
+//!   balance of the loan asset (`apply_liquidate(None, ..)`, no reward).
+//!   The work is bounded by the borrowers (each needs a pool manager's
+//!   credit line and must stay healthy when it borrows) times
+//!   [`crate::lending::MAX_LOANS_PER_ACCOUNT`].
 //!
-//! For each checked account, in this order:
-//! 1. its own triggers whose health ratio threshold is crossed fire (id
-//!    order) and are removed (one-shot);
-//! 2. if it is still liquidatable, every loan is netted against the
-//!    account's own balance of the loan asset (`apply_liquidate(None, ..)`,
-//!    no reward) until it is healthy or nothing more can be netted.
-//!
-//! `trigger_stats` (witness leaf `trg:`) records what the last pass did, so
-//! the F5 predicate ("should have liquidated but did not") can tell a full
-//! scan with spare liquidation budget from a capped one.
+//! Netting has no cap and no window on purpose: the F5 predicate ("should
+//! have liquidated but did not") then needs no operator-reported count.
+//! After an honest pass no account in the end-of-height tree is unhealthy
+//! while it holds a positive balance of an asset it owes, so such an
+//! account is fraud on its own. `trigger_stats` (witness leaf `trg:`) is
+//! informational: nothing judges by it.
 
 use crate::{ChainState, Intent, StateError};
 use minuend_types::{AccountId, AssetId, Height, Price};
 
-/// Accounts health-checked per height.
+/// Accounts whose user triggers are checked per height.
 pub const MAX_TRIGGER_CHECKS: usize = 256;
-/// Liquidation steps (one loan netted once) per height.
-pub const MAX_AUTO_LIQUIDATIONS: usize = 64;
 /// User triggers per account.
 pub const MAX_TRIGGERS_PER_ACCOUNT: usize = 4;
 /// Highest threshold a trigger may use (ratio 5.0).
@@ -92,9 +92,9 @@ pub struct Trigger {
 pub struct TriggerStats {
     /// Accounts in the at-risk set.
     pub at_risk: u32,
-    /// Accounts health-checked this pass.
+    /// Accounts whose user triggers were checked this pass.
     pub checked: u32,
-    /// Liquidation steps executed.
+    /// Liquidation steps executed (every borrower is netted each pass).
     pub liquidations: u32,
     /// User triggers fired.
     pub fired: u32,
@@ -191,6 +191,11 @@ impl ChainState {
         };
         for who in &window {
             stats.fired += self.fire_user_triggers(*who, height);
+        }
+        // Netting: every borrower, after the user triggers had their say.
+        let mut borrowers: Vec<AccountId> = self.loans.keys().map(|(a, _)| *a).collect();
+        borrowers.dedup();
+        for who in &borrowers {
             let loans: Vec<AssetId> = self
                 .loans
                 .range((*who, AssetId(0))..)
@@ -198,8 +203,7 @@ impl ChainState {
                 .map(|((_, asset), _)| *asset)
                 .collect();
             for asset in loans {
-                if stats.liquidations as usize >= MAX_AUTO_LIQUIDATIONS || !self.liquidatable(*who)
-                {
+                if !self.liquidatable(*who) {
                     break;
                 }
                 if self
@@ -467,6 +471,35 @@ mod tests {
             st.trigger_cursor,
             Some(all[MAX_TRIGGER_CHECKS - 1 + MAX_TRIGGER_CHECKS - n])
         );
+    }
+
+    /// F5 needs no reported counts: past both old caps (256 checks, 64
+    /// netting steps) every unhealthy borrower is still netted in the
+    /// same pass, so none is left unhealthy with a balance of what it owes.
+    #[test]
+    fn every_borrower_is_netted_each_pass() {
+        let mut st = setup();
+        let n = MAX_TRIGGER_CHECKS + 40;
+        st.account_mut(lp()).credit(usd(10_000)).unwrap();
+        st.apply_pool_deposit(lp(), A0, usd(10_000)).unwrap();
+        st.assets.get_mut(&A0).unwrap().haircut_bps = 0;
+        let mut who = Vec::new();
+        for i in 0..n {
+            let mut id = [9u8; 32];
+            id[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            let a = AccountId(id);
+            st.apply_set_credit_limit(lp(), A0, a, u128::MAX).unwrap();
+            st.account_mut(a).credit(usd(10)).unwrap();
+            st.apply_borrow(a, A0, usd(10)).unwrap();
+            who.push(a);
+        }
+        st.assets.get_mut(&A0).unwrap().haircut_bps = 6_000; // 20 × 0.4 < 10
+        st.run_triggers(1);
+        assert_eq!(st.trigger_stats.checked as usize, MAX_TRIGGER_CHECKS);
+        assert!(st.trigger_stats.liquidations as usize > n);
+        for a in who.iter().chain([bob()].iter()) {
+            assert!(!st.loans.contains_key(&(*a, A0)), "{a:?} still owes");
+        }
     }
 
     #[test]

@@ -15,9 +15,10 @@
 	//     mode 'op' (F4): the applied op at k (w: b: t: pd: eb:) — header
 	//       as every risk AA ($head); the account is the op's (t: sender);
 	//       the tree is the post wit at k; interest settles at h - 1.
-	//     mode 'end' (F5): acct, trg (trg:{cursor}:{at_risk}:{checked}:
-	//       {liquidations}:{fired} with checked == at_risk and fewer than
-	//       64 liquidations); the tree is wit_root_h; interest at h.
+	//     mode 'end' (F5): acct; the tree is wit_root_h; interest at h.
+	//       The end-of-height pass nets every borrower every height, so
+	//       no reported count (trg:) is read: an account the pass left
+	//       unhealthy with a loan it could net is fraud on its own.
 	//     left: the leaf just below the account's bal: block.
 	//   The blocks bal:{acct}:, loan:{acct}:, ven:{acct}: are walked in
 	//   that order from index n (stored) one leaf at a time:
@@ -191,12 +192,6 @@
 						: ((starts_with($op, 'w:') OR starts_with($op, 'b:') OR starts_with($op, 't:')) ? substring($op, 2, 64)
 						: ((starts_with($op, 'pd:') OR starts_with($op, 'eb:')) ? substring($op, 3, 64) : ''));
 					if (typeof($acct) != 'string' OR length($acct) != 64) bounce('no fraud');
-					if ($end){
-						$t = $get($d.trg, 'trg:', $wit);
-						if (!$t) bounce('bad leaf proof');
-						$g = split($t, ':');
-						if ($g[2] != $g[3] OR 0 + $g[4] >= 64) bounce('no fraud');
-					}
 					if (!$in($d.left, $d.left_proof, $wit) OR $d.left >= ('bal:' || $acct || ':')) bounce('bad left');
 				}",
 				messages: [

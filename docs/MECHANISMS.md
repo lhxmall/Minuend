@@ -255,9 +255,12 @@ health = Σ_{bal>0} bal × px × weight / 10_000      （weight = 抵押标志 ?
   `LIQ_REWARD_BPS`（1%）；否则清算人代还，按预言机价拿等值抵押品加
   `LIQ_BONUS_BPS`（5%）；清算人自己也必须健康。
 - 高度结束钩子 `run_triggers`：有借款或场所账户的账户在风险集合里；每
-  高度最多查 `MAX_TRIGGER_CHECKS` = 256 个（轮转游标），最多
-  `MAX_AUTO_LIQUIDATIONS` = 64 次净额清算；统计写在
-  `trg:{cursor}:{at_risk}:{checked}:{liquidations}:{fired}`。
+  高度最多查 `MAX_TRIGGER_CHECKS` = 256 个账户的用户触发器（轮转游标）；
+  净额清算不设上限、不轮转：每个高度把每个借款人（不健康时）的借款和它
+  自己的同资产余额相抵（工作量受借款人数 × 每账户 4 笔借款约束，借款人
+  要有池子管理人的授信、借款时必须健康）。统计写在
+  `trg:{cursor}:{at_risk}:{checked}:{liquidations}:{fired}`，只供参考，
+  没有谓词读它。
 - `SetTrigger`/`CancelTrigger`：每账户最多 4 个；健康比率低于阈值时执行
   一次（kind 0 用自己余额还款，kind 1 给执行器发减仓意图），`tg:` 叶。
 
@@ -454,7 +457,7 @@ sbond_<addr>, reward_<addr>, slash_reward_<addr>（sbond 仅遗留 claim 路径�
 | F2 超发 | supply | `ia:`/`mi:` 对照 `nai:`、前后 `sup:`：超上限、不可增发却增发 |
 | F3 借贷池记账 | borrow / repay / lpin / lpout | `b:`/`r:`/`pd:`/`pw:` 对照 `pool:`、`loan:`、`lp:`、`bal:`；利息 7 位分段 56 位精确乘法 |
 | F4 健康度 / 折扣率 | health（+ hbal、hloan） | applied 的提现/借款/转账/存入池子之后健康度 < 0；多次触发逐行遍历，连续证明下标保证每行都数到，见证树末尾 `zz:end` 哨兵 |
-| F5 该清算没清算 | health | 高度结束树里 `trg:` 显示全扫且清算数 < 64，而账户不健康、又持有所欠资产的正余额 |
+| F5 该清算没清算 | health | 高度结束树里账户不健康、又持有所欠资产的正余额（每高度净额覆盖全部借款人，不读 `trg:` 统计） |
 | F6 场所上报 | venue | `vr:` 对照前状态 `int:`：意图不存在、执行器或场所不符、mm 为负、成交量超过 qty−filled、价格 ≤0 或越过限价 |
 | F6 上报后状态 | vpost | 前状态 `vex:` 执行器在押；后状态 `int:` 的 filled = 前 + fill_qty；后状态 `ven:` 以 `{exec}:{equity}:{mm}:` 开头 |
 

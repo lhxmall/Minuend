@@ -273,28 +273,24 @@ pub fn health_proof(
 }
 
 /// F5 claim: the end-of-height tree `end` (committed as wit_root_h) has
-/// `acct` walked at height `h`; `trg:` proves the pass scanned every
-/// at-risk account.
+/// `acct` walked at height `h`. The pass nets every borrower every height
+/// (minuend-state trigger.rs), so no reported count (`trg:`) is needed.
 pub fn end_claim(end: &[String], h: u64, acct: &str) -> Option<(BuiltProof, Walk)> {
     let w = health_walk(end, acct, h)?;
-    let (_, trg) = row_leaf(end, "trg:")?;
     let mut open = Map::new();
     open.insert("mode".into(), "end".into());
     open.insert("acct".into(), acct.into());
-    open.insert("trg".into(), trg);
     // Not read by the AA (it anchors at wit_root_h): the mirror's anchor.
     open.insert("end_wit".into(), obyte_merkle::root(end).into());
     Some((claim(open, end, &w), w))
 }
 
-/// The F5 rule on the end-of-height tree: the pass scanned every
-/// at-risk account below the liquidation cap, yet `acct` is unhealthy
-/// with a loan of an asset it holds.
-pub fn end_is_fraud(end: &[String], w: &Walk) -> Option<bool> {
-    let (t, _) = row_leaf(end, "trg:")?;
-    let g: Vec<&str> = t.split(':').collect();
-    let full = g.get(2)? == g.get(3)? && g.get(4)?.parse::<u64>().ok()? < 64;
-    Some(full && w.unhealthy() && w.nettable)
+/// The F5 rule on the end-of-height tree: after the pass `acct` is
+/// unhealthy with a loan of an asset it holds. The pass's own counts
+/// (`trg:`) play no part, so a pass that reports itself capped cannot
+/// hide a skipped netting.
+pub fn end_is_fraud(_end: &[String], w: &Walk) -> Option<bool> {
+    Some(w.unhealthy() && w.nettable)
 }
 
 /// F5 over a batch's posted end-of-height leaves (DA): the first account
@@ -387,12 +383,13 @@ mod tests {
         let mut skip = d.clone();
         skip["steps"].as_array_mut().unwrap().remove(0);
         assert_eq!(aa_health(&skip, 10), None);
-        // Past the scan cap: no F5 fraud.
+        // A pass that reports itself capped (fewer checked than at risk,
+        // 64 liquidations) still cannot hide it: the counts are not read.
         let capped: Vec<String> = l
             .iter()
             .map(|s| {
                 if s.starts_with("trg:") {
-                    "trg:0:2:1:0:0".into()
+                    "trg:0:2:1:64:0".into()
                 } else {
                     s.clone()
                 }
@@ -400,7 +397,11 @@ mod tests {
             .collect();
         let mut capped = capped;
         capped.sort();
-        assert_eq!(end_is_fraud(&capped, &w), Some(false));
+        assert_eq!(end_is_fraud(&capped, &w), Some(true));
+        let (p, _) = end_claim(&capped, 10, &a).unwrap();
+        let mut d = p.data.clone();
+        d["open"]["end_wit"] = minuend_state::obyte_merkle::root(&capped).into();
+        assert_eq!(aa_health(&d, 10), Some(true));
     }
 
     /// Out-of-range inputs give no walk (no verdict either way).
