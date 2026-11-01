@@ -42,7 +42,7 @@ async function main() {
   // live in minuend_dispute_risk.aa, bound to the rollup's second slot.
   // Predicates of a child risk AA go to that child, which passes the
   // verdict through the risk AA (named in the claim as `risk`).
-  const RISK_PREDS = ["transfer", "supply", "borrow", "repay", "lpin", "lpout"];
+  const RISK_PREDS = ["transfer", "supply", "borrow", "repay", "lpin", "lpout", "venue"];
   const RISK_CHILD_KEYS = {
     supply: "dispute_supply_aa_address",
     borrow: "dispute_borrow_aa_address",

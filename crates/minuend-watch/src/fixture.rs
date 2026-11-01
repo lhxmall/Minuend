@@ -10,6 +10,7 @@
 use crate::prove::{build_proof, BuiltProof};
 use crate::prove_risk::{
     self, fld, issue_is_fraud, lend_is_fraud, lp_is_fraud, mint_is_fraud, transfer_side_is_fraud,
+    venue_int_pfx, venue_is_fraud,
 };
 use ed25519_dalek::SigningKey;
 use minuend_dag::{genesis_id, sign_unit, unit_id, Op};
@@ -1016,6 +1017,97 @@ pub fn big_health_scenarios() -> Vec<Scenario> {
     out
 }
 
+fn exec_key() -> [u8; 32] {
+    [7u8; 32]
+}
+
+/// Intent size of [`venue_chain`]: 19 digits (u64; fills move an i64
+/// position), past Oscript's 15 significant digits.
+pub const VENUE_QTY: u64 = 9_123_456_789_012_345_678;
+
+/// k=0 deposit the executor's bond, k=1 bond, k=2 al's buy intent 1
+/// (venue 1, market 5, qty [`VENUE_QTY`], limit $100), k=3 a fill leaving
+/// 678 of room (applied), then rejected reports: k=4 a fill of 679
+/// (past the room), k=5 a fill above the limit, k=6 intent 1 cited for
+/// venue 2, k=7 a missing intent 9; k=8 a balance refresh with no fill
+/// (applied).
+pub fn venue_chain() -> Chain {
+    let mut c = Chain::new();
+    let (ex, a_ex, a_al) = (exec_key(), acct_of(&exec_key()), acct_of(&al()));
+    let bond = minuend_state::venue::EXECUTOR_MIN_BOND as i128;
+    c.deposit(&ex, COLLATERAL_ASSET, bond);
+    assert!(c.run(
+        Op::BondExecutor {
+            account: a_ex,
+            amount: bond
+        },
+        &ex
+    ));
+    let px = 100 * minuend_types::PRICE_SCALE as i64;
+    assert!(c.run(
+        Op::SubmitIntent {
+            account: a_al,
+            id: 1,
+            executor: a_ex,
+            venue: 1,
+            market: 5,
+            buy: true,
+            qty: VENUE_QTY,
+            limit: px,
+        },
+        &al()
+    ));
+    let report = |venue, intent, fill_qty, fill_px| Op::VenueReport {
+        executor: a_ex,
+        account: a_al,
+        venue,
+        intent,
+        fill_qty,
+        fill_px,
+        equity: 12_345_678_901_234_567_891,
+        mm: 3_000_000,
+    };
+    assert!(c.run(report(1, 1, VENUE_QTY - 678, px), &ex));
+    assert!(!c.run(report(1, 1, 679, px), &ex));
+    assert!(!c.run(report(1, 1, 1, px + 1), &ex));
+    assert!(!c.run(report(2, 1, 1, px), &ex));
+    assert!(!c.run(report(1, 9, 1, px), &ex));
+    assert!(c.run(report(1, 1, 0, 0), &ex));
+    c
+}
+
+/// F6 scenarios: the honest fill and the honest refresh bounce; each
+/// rejected report relabelled applied (fill one past the room at 19
+/// digits, price above the buy limit, intent cited for another venue,
+/// missing intent) is a verdict.
+pub fn venue_scenarios() -> Vec<Scenario> {
+    let mut out = Vec::new();
+    let c = venue_chain();
+    let b = c.batch();
+    assert!(
+        build_proof(&b, &mut c.replay(), &[], 0).is_none(),
+        "honest venue batch"
+    );
+    let honest =
+        |k: usize| prove_risk::venue_claim(&b, k, &b.ops[k], &b.leaf_trace[k - 1]).expect("claim");
+    out.push(Scenario::new("F6 honest fill", &b, honest(3), false));
+    out.push(Scenario::new("F6 honest refresh", &b, honest(8), false));
+    for (k, name) in [
+        (4, "F6 fill one past the intent's room applied"),
+        (5, "F6 fill above the buy limit applied"),
+        (6, "F6 report on another venue applied"),
+        (7, "F6 report citing a missing intent applied"),
+    ] {
+        let mut liar = b.clone();
+        relabel_applied(&mut liar, k);
+        let p = proven(&c, &liar);
+        assert_eq!(p.pred, "venue", "{name}");
+        assert_eq!(p.data["k"], k, "{name}");
+        out.push(Scenario::new(name, &liar, p, true));
+    }
+    out
+}
+
 /// Every risk scenario in E2E order (heights of height-bound claims grow).
 pub fn risk_scenarios() -> Vec<Scenario> {
     let mut all = transfer_scenarios();
@@ -1025,6 +1117,7 @@ pub fn risk_scenarios() -> Vec<Scenario> {
     all.extend(end_scenarios());
     all.extend(big_lend_scenarios());
     all.extend(big_health_scenarios());
+    all.extend(venue_scenarios());
     all
 }
 
@@ -1225,6 +1318,13 @@ pub fn aa_verdict_at(pred: &str, d: &Value, h: u64) -> Option<bool> {
     }
     aa_header(d)?;
     match pred {
+        "venue" => {
+            let op = d["op"].as_str()?;
+            let Some(pfx) = venue_int_pfx(op) else {
+                return Some(false);
+            };
+            venue_is_fraud(op, &aa_get(&d["int0"], &pfx, d["pre_wit"].as_str()?)?)
+        }
         "transfer" => {
             let p: Vec<&str> = d["op"].as_str()?.split(':').collect();
             if p.len() != 5 || p[0] != "t" {

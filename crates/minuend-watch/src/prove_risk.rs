@@ -22,7 +22,9 @@ use minuend_state::obyte_merkle;
 use serde_json::{json, Map, Value};
 
 /// Predicates the risk dispute AA judges (the poster routes these there).
-pub const RISK_PREDS: &[&str] = &["transfer", "supply", "borrow", "repay", "lpin", "lpout"];
+pub const RISK_PREDS: &[&str] = &[
+    "transfer", "supply", "borrow", "repay", "lpin", "lpout", "venue",
+];
 
 /// Every risk dispute AA (the risk AA and its children).
 pub const RISK_AA_FILES: &[&str] = &[
@@ -67,6 +69,9 @@ pub fn risk_proof(batch: &Batch, k: usize, op: &str, replay_pre: &[String]) -> O
     }
     if op.starts_with("pd:") || op.starts_with("pw:") {
         return lp_proof(batch, k, op, &pre);
+    }
+    if op.starts_with("vr:") {
+        return venue_proof(batch, k, op, &pre);
     }
     None
 }
@@ -607,10 +612,167 @@ fn lp_proof(batch: &Batch, k: usize, op: &str, pre: &[String]) -> Option<BuiltPr
     (fraud == Some(true)).then_some(c)
 }
 
+/// The AA's `$f0`: everything before the first ':' (all of it without one).
+fn f0(s: &str) -> &str {
+    s.split(':').next().unwrap_or("")
+}
+
+/// The AA's `$cut`: everything after the first ':' ("" without one).
+fn cut(s: &str) -> &str {
+    s.split_once(':').map_or("", |(_, r)| r)
+}
+
+/// Pre-state `int:` row prefix of a `vr:` op (`None` if it is no `vr:`
+/// op the AA can read).
+pub fn venue_int_pfx(op: &str) -> Option<String> {
+    if !op.starts_with("vr:") || op.get(67..68)? != ":" || op.get(132..133)? != ":" {
+        return None;
+    }
+    let t = op.get(133..)?;
+    Some(format!("int:{}:{}:", &op[68..132], f0(cut(t))))
+}
+
+/// F6 rule, exactly as the AA applies it to an applied
+/// `vr:{exec}:{acct}:{venue}:{intent}:{fill_qty}:{fill_px}:{equity}:{mm}`
+/// against the pre-state `int:{acct}:{intent}:` row ("" = absent): the
+/// intent must exist, name this executor and venue, mm must not be
+/// negative, and a fill (fill_qty > 0) must fit `qty - filled` at a
+/// positive price within the limit (buy: px <= limit, sell: px >= limit).
+/// Anything else is fraud. `None` when the AA bounces 'out of range'.
+pub fn venue_is_fraud(op: &str, int0: &str) -> Option<bool> {
+    let Some(pfx) = venue_int_pfx(op) else {
+        return Some(false);
+    };
+    let t = &op[133..];
+    let ven = f0(t);
+    let t2 = cut(cut(t)); // qty:px:equity:mm
+    let fq = f0(t2);
+    let t3 = cut(t2);
+    let px = f0(t3);
+    let mm = cut(cut(t3));
+    aa_num(fq)?;
+    if int0.is_empty() {
+        return Some(true);
+    }
+    // {exec}:{venue}:{market}:{buy}:{qty}:{limit}:{filled}
+    let i = int0.get(pfx.len()..).unwrap_or("");
+    let r = i.get(65..).unwrap_or("");
+    let u = cut(cut(r));
+    let (buy, u2) = (f0(u), cut(u));
+    let (qty, u3) = (f0(u2), cut(u2));
+    let (lim, filled) = (f0(u3), cut(u3));
+    let fits = || -> bool {
+        let (Some(q), Some(f), Some(n)) = (aa_num(qty), aa_num(filled), aa_num(fq)) else {
+            return false;
+        };
+        dig(px)
+            && px != "0"
+            && f + n <= q
+            && if buy == "1" {
+                !lt(lim, px)
+            } else {
+                !lt(px, lim)
+            }
+    };
+    let ok = i.get(..64) == op.get(3..67)
+        && f0(r) == ven
+        && !mm.starts_with('-')
+        && (fq == "0" || fits());
+    Some(!ok)
+}
+
+/// The `venue` claim for a `vr:` op at `k`, fraud or not.
+pub fn venue_claim(batch: &Batch, k: usize, op: &str, pre: &[String]) -> Option<BuiltProof> {
+    let pfx = venue_int_pfx(op)?;
+    let mut d = header(batch, k, op, pre)?;
+    d.insert("int0".into(), row_leaf(pre, &pfx)?.1);
+    Some(BuiltProof {
+        pred: "venue".into(),
+        data: Value::Object(d),
+    })
+}
+
+fn venue_proof(batch: &Batch, k: usize, op: &str, pre: &[String]) -> Option<BuiltProof> {
+    let pfx = venue_int_pfx(op)?;
+    let fraud = venue_is_fraud(op, &row_leaf(pre, &pfx)?.0);
+    (fraud == Some(true))
+        .then(|| venue_claim(batch, k, op, pre))
+        .flatten()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::fixture::{aa_verdict, tamper, transfer_chain};
+
+    #[test]
+    fn venue_rule_edges() {
+        let (e, a) = ("e".repeat(64), "a".repeat(64));
+        let op =
+            |v: &str, fq: &str, px: &str, mm: &str| format!("vr:{e}:{a}:{v}:7:{fq}:{px}:5:{mm}");
+        let int = |buy: &str, filled: &str| {
+            format!("int:{a}:7:{e}:1:5:{buy}:20000000000000000001:300:{filled}")
+        };
+        assert_eq!(
+            venue_int_pfx(&op("1", "1", "300", "0")).unwrap(),
+            format!("int:{a}:7:")
+        );
+        // 19-digit room: exactly full is fine, one more is fraud.
+        let f = "10000000000000000000";
+        assert_eq!(
+            venue_is_fraud(&op("1", "10000000000000000001", "300", "0"), &int("1", f)),
+            Some(false)
+        );
+        assert_eq!(
+            venue_is_fraud(&op("1", "10000000000000000002", "300", "0"), &int("1", f)),
+            Some(true)
+        );
+        // Sell: px >= limit.
+        assert_eq!(
+            venue_is_fraud(&op("1", "1", "300", "0"), &int("0", "0")),
+            Some(false)
+        );
+        assert_eq!(
+            venue_is_fraud(&op("1", "1", "299", "0"), &int("0", "0")),
+            Some(true)
+        );
+        // Buy: px <= limit, px > 0.
+        assert_eq!(
+            venue_is_fraud(&op("1", "1", "301", "0"), &int("1", "0")),
+            Some(true)
+        );
+        assert_eq!(
+            venue_is_fraud(&op("1", "1", "-1", "0"), &int("1", "0")),
+            Some(true)
+        );
+        assert_eq!(
+            venue_is_fraud(&op("1", "1", "0", "0"), &int("1", "0")),
+            Some(true)
+        );
+        // A refresh needs no room or price; mm must not be negative.
+        assert_eq!(
+            venue_is_fraud(&op("1", "0", "0", "0"), &int("1", "20000000000000000001")),
+            Some(false)
+        );
+        assert_eq!(
+            venue_is_fraud(&op("1", "0", "0", "-1"), &int("1", "0")),
+            Some(true)
+        );
+        // Wrong venue, wrong executor, missing intent.
+        assert_eq!(
+            venue_is_fraud(&op("2", "0", "0", "0"), &int("1", "0")),
+            Some(true)
+        );
+        let other = format!("int:{a}:7:{}:1:5:1:9:300:0", "f".repeat(64));
+        assert_eq!(venue_is_fraud(&op("1", "0", "0", "0"), &other), Some(true));
+        assert_eq!(venue_is_fraud(&op("1", "0", "0", "0"), ""), Some(true));
+        // Not a vr: op the AA can read: no verdict.
+        assert_eq!(venue_is_fraud("vr:x", ""), Some(false));
+        assert_eq!(
+            venue_is_fraud(&op("1", "1.5", "300", "0"), &int("1", "0")),
+            None
+        );
+    }
 
     #[test]
     fn honest_transfer_claims_bounce_on_both_sides() {

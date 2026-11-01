@@ -212,6 +212,78 @@
 				]
 			},
 			{
+				// F6 P-venue: an applied report
+				// vr:{exec}:{acct}:{venue}:{intent}:{fill_qty}:{fill_px}:{equity}:{mm}
+				// against the pre-state row
+				// int:{acct}:{intent}:{exec}:{venue}:{market}:{buy}:{qty}:{limit}:{filled}.
+				// The intent must exist and name this executor and venue, mm
+				// must not be negative, and a fill (fill_qty > 0) must fit
+				// qty - filled at a positive price within the limit (buy:
+				// px <= limit, sell: px >= limit); anything else is fraud.
+				// Fields are cut as strings (u64 quantities pass 15 digits).
+				// Mirror: prove_risk.rs venue_is_fraud.
+				if: "{trigger.data.pred == 'venue'}",
+				init: "{
+					$head(trigger.data);
+					$op = trigger.data.op;
+					if (!starts_with($op, 'vr:') OR substring($op, 67, 1) != ':' OR substring($op, 132, 1) != ':')
+						bounce('no fraud');
+					$t = substring($op, 133);
+					$t1 = $cut($t);
+					$pfx = 'int:' || substring($op, 68, 64) || ':' || $f0($t1) || ':';
+					$t2 = $cut($t1);
+					$fq = $f0($t2);
+					$t3 = $cut($t2);
+					$px = $f0($t3);
+					if (!$num($fq)) bounce('out of range');
+					$l = $get(trigger.data.int0, $pfx, trigger.data.pre_wit);
+					if (typeof($l) == 'boolean') bounce('bad leaf proof');
+					$i = substring($l, length($pfx));
+					$r = substring($i, 65);
+					$u = $cut($cut($r));
+					$u2 = $cut($u);
+					$u3 = $cut($u2);
+					$qty = $f0($u2);
+					$lim = $f0($u3);
+					$fl = $cut($u3);
+					if ($l != '' AND substring($i, 0, 64) == substring($op, 3, 64) AND $f0($r) == $f0($t)
+						AND !starts_with($cut($cut($t3)), '-')
+						AND ($fq == '0' OR ($num($qty) AND $num($fl) AND $dig($px) AND $px != '0'
+							AND !$lt($qty, $add($fl, $fq))
+							AND ($f0($u) == '1' ? !$lt($lim, $px) : !$lt($px, $lim)))))
+						bounce('no fraud');
+					if (trigger.output[[asset=base]] < 20000) bounce('need fee');
+				}",
+				messages: [
+					{
+						app: "payment",
+						payload: {
+							asset: "base",
+							outputs: [
+								{
+									address: "{trigger.data.rollup}",
+									amount: 10000
+								}
+							]
+						}
+					},
+					{
+						app: "data",
+						payload: {
+							verdict: "fraud",
+							height: "{trigger.data.height}",
+							challenger: "{trigger.address}"
+						}
+					},
+					{
+						app: "state",
+						state: "{
+							var['fraud_' || trigger.data.height] = trigger.address;
+						}"
+					}
+				]
+			},
+			{
 				// F1 P-transfer: op t:{from}:{to}:{asset}:{amount}. Side
 				// 'from': the sender row must have held amount and end at
 				// pre - amount; side 'to': the receiver row ends at
