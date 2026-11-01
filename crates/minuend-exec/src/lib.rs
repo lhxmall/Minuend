@@ -4,8 +4,8 @@ use minuend_state::journal::{GovNonceJournal, GovNonceRecord};
 use minuend_state::persist;
 use minuend_state::{ChainState, Proposal};
 use minuend_types::{
-    risk_params_ok, valid_obyte_addr, AccountId, ExecStatus, MarketId, MarketParams, ParamKey,
-    Price, Seq, UnitId, Usd, COLLATERAL_ASSET, PERP_ASSET_ID, PROPOSAL_DURATION_SEQS,
+    risk_params_ok, valid_obyte_addr, AccountId, AssetId, ExecStatus, MarketId, MarketParams,
+    ParamKey, Price, Seq, UnitId, Usd, COLLATERAL_ASSET, PERP_ASSET_ID, PROPOSAL_DURATION_SEQS,
     PROPOSAL_MIN_STAKE_PERP, PROPOSAL_QUORUM_DEN, PROPOSAL_QUORUM_NUM,
 };
 use std::collections::HashSet;
@@ -31,12 +31,12 @@ pub struct Engine {
     /// production path persists them, at batch-commit time.
     pub validating: bool,
     /// Gov-withdraw nonces awaiting durable commit. Pushed at ingest,
-    /// flushed to the WAL by [`Engine::flush_gov_wal`] when the batch
+    /// flushed to the WAL by [`Engine::flush_nonce_wal`] when the batch
     /// commits (`Batch::from_applied`); dropped (never persisted) if the
     /// batch is abandoned — no more burning nonces on uncommitted batches.
-    pub pending_gov_wal: Vec<(AccountId, u64)>,
-    /// #37-14: replay-local GovWithdraw nonce watermark (see gov_withdraw).
-    pub replay_gov_nonces: std::collections::BTreeMap<AccountId, u64>,
+    pub pending_nonce_wal: Vec<(AccountId, u64)>,
+    /// #37-14: replay-local withdraw nonce watermark (see asset_withdraw).
+    pub replay_withdraw_nonces: std::collections::BTreeMap<AccountId, u64>,
     /// Per-unit witness roots in log order (one `wit_root` per `apply_one`,
     /// applied or rejected). `Batch::from_applied` takes the last
     /// `applied.len()` entries as the batch trace.
@@ -110,8 +110,8 @@ impl Engine {
             sig_verifier: SigVerifier::new(),
             store_dir: None,
             validating: false,
-            pending_gov_wal: Vec::new(),
-            replay_gov_nonces: std::collections::BTreeMap::new(),
+            pending_nonce_wal: Vec::new(),
+            replay_withdraw_nonces: std::collections::BTreeMap::new(),
             recent_units: std::collections::VecDeque::new(),
             wit_trace: Vec::new(),
             wit_count_trace: Vec::new(),
@@ -132,9 +132,9 @@ impl Engine {
         };
         let journal = GovNonceJournal::open(dir)?;
         for GovNonceRecord { account, nonce, .. } in journal.read_all()? {
-            let cur = state.seen_gov_nonces.get(&account).copied().unwrap_or(0);
+            let cur = state.withdraw_nonces.get(&account).copied().unwrap_or(0);
             if nonce > cur {
-                state.seen_gov_nonces.insert(account, nonce);
+                state.withdraw_nonces.insert(account, nonce);
             }
         }
         // #37-14: the snapshot carries state, not the DAG. Seed every
@@ -155,8 +155,8 @@ impl Engine {
             sig_verifier: SigVerifier::new(),
             store_dir: Some(dir.to_path_buf()),
             validating: false,
-            pending_gov_wal: Vec::new(),
-            replay_gov_nonces: std::collections::BTreeMap::new(),
+            pending_nonce_wal: Vec::new(),
+            replay_withdraw_nonces: std::collections::BTreeMap::new(),
             recent_units,
             wit_trace: Vec::new(),
             wit_count_trace: Vec::new(),
@@ -200,23 +200,23 @@ impl Engine {
     /// flush, then clear the buffer. Called at batch commit
     /// (`Batch::from_applied`) so an abandoned/uncommitted batch never burns
     /// nonces on disk (H2). No-op on ephemeral or validating engines.
-    pub fn flush_gov_wal(&mut self) -> std::io::Result<()> {
+    pub fn flush_nonce_wal(&mut self) -> std::io::Result<()> {
         let Some(dir) = self.store_dir.clone() else {
-            self.pending_gov_wal.clear();
+            self.pending_nonce_wal.clear();
             return Ok(());
         };
         if self.validating {
-            self.pending_gov_wal.clear();
+            self.pending_nonce_wal.clear();
             return Ok(());
         }
-        if self.pending_gov_wal.is_empty() {
+        if self.pending_nonce_wal.is_empty() {
             return Ok(());
         }
         let j = GovNonceJournal::open(&dir)?;
-        for (account, nonce) in &self.pending_gov_wal {
+        for (account, nonce) in &self.pending_nonce_wal {
             j.append(*account, *nonce, self.state.height)?;
         }
-        self.pending_gov_wal.clear();
+        self.pending_nonce_wal.clear();
         Ok(())
     }
 
@@ -228,7 +228,7 @@ impl Engine {
         };
         let j = GovNonceJournal::open(&dir)?;
         if j.should_compact() {
-            j.compact(&self.state.seen_gov_nonces)?;
+            j.compact(&self.state.withdraw_nonces)?;
         }
         Ok(())
     }
@@ -345,17 +345,19 @@ impl Engine {
 
     fn dispatch(&mut self, seq: Seq, op: &Op) -> Result<(), RejectReason> {
         match op {
-            Op::Deposit {
+            Op::AssetDeposit {
                 account,
+                asset,
                 addr,
                 amount,
                 aa_unit,
-            } => self.deposit(*account, addr, *amount, *aa_unit),
-            Op::Withdraw {
+            } => self.asset_deposit(*account, *asset, addr, *amount, *aa_unit),
+            Op::AssetWithdraw {
                 account,
+                asset,
                 amount,
                 nonce,
-            } => self.withdraw(*account, *amount, *nonce),
+            } => self.asset_withdraw(*account, *asset, *amount, *nonce),
             // The order-book liquidation engine is gone (unified account
             // phase 1). The op stays in the wire format and is rejected
             // until the health-factor liquidation (E3) replaces it.
@@ -381,17 +383,6 @@ impl Engine {
                     .map_err(map_state)?;
                 Ok(())
             }
-            Op::GovDeposit {
-                account,
-                addr,
-                amount,
-                aa_unit,
-            } => self.gov_deposit(*account, addr, *amount, *aa_unit),
-            Op::GovWithdraw {
-                account,
-                amount,
-                nonce,
-            } => self.gov_withdraw(*account, *amount, *nonce),
             Op::CreateProposal {
                 creator,
                 market,
@@ -426,30 +417,46 @@ impl Engine {
         }
     }
 
-    fn deposit(
+    /// Registry gate shared by deposits and withdrawals: the asset must be
+    /// registered and vault-held (native assets have no Obyte backing, so
+    /// nothing can be paid in or out for them).
+    fn vault_asset(&self, asset: AssetId) -> Result<(), RejectReason> {
+        match self.state.assets.get(&asset) {
+            Some(info) if info.is_external() => Ok(()),
+            _ => Err(RejectReason::NotFound),
+        }
+    }
+
+    fn asset_deposit(
         &mut self,
         account: AccountId,
+        asset: AssetId,
         addr: &str,
         amount: Usd,
         aa_unit: [u8; 32],
     ) -> Result<(), RejectReason> {
+        if amount <= 0 {
+            return Err(RejectReason::Insufficient);
+        }
+        self.vault_asset(asset)?;
         if self.state.seen_aa_units.contains_key(&aa_unit)
             || self.state.consumed_deposits.contains(&aa_unit)
         {
             return Err(RejectReason::DuplicateDeposit);
         }
-        // Deposit must reference a real AA deposit event in this batch window;
-        // the bool kind binds the endorsement to collateral, not PERP.
-        if !self.state.deposits_allowed.contains(&(aa_unit, false)) {
+        // The deposit must reference a real AA deposit event in this batch
+        // window, endorsed for THIS asset: an anchor that paid collateral
+        // can never credit another asset (and vice versa).
+        if !self.state.deposits_allowed.contains(&(aa_unit, asset)) {
             return Err(RejectReason::UnbackedDeposit);
         }
         // The withdrawal address must be a well-formed Obyte address: it is
-        // the key of this account's AA-side merkle leaf.
+        // the key of this account's AA-side merkle leaves (every asset).
         if !valid_obyte_addr(addr) {
             return Err(RejectReason::BadAccount);
         }
         // First deposit binds the address; rebinding to a different one would
-        // orphan or duplicate the account's AA leaf.
+        // orphan or duplicate the account's AA leaves.
         match self.state.aa_addresses.get(&account) {
             Some(bound) if bound != addr => return Err(RejectReason::BadAccount),
             Some(_) => {}
@@ -457,116 +464,56 @@ impl Engine {
                 self.state.aa_addresses.insert(account, addr.to_string());
             }
         }
+        // PERP keeps its redeemable-supply counter (governance quorum).
+        let new_supply = if asset == PERP_ASSET_ID {
+            Some(
+                self.state
+                    .perp_supply
+                    .checked_add(amount as u128)
+                    .ok_or(RejectReason::Risk)?,
+            )
+        } else {
+            None
+        };
         self.state
             .account_mut(account)
-            .credit(amount)
+            .credit_asset(asset, amount)
             .map_err(map_acct)?;
+        if let Some(v) = new_supply {
+            self.state.perp_supply = v;
+        }
         self.state.seen_aa_units.insert(aa_unit, self.state.height);
         self.state.consumed_deposits.insert(aa_unit);
         Ok(())
     }
 
-    fn withdraw(
+    fn asset_withdraw(
         &mut self,
         account: AccountId,
+        asset: AssetId,
         amount: Usd,
         nonce: u64,
     ) -> Result<(), RejectReason> {
-        if self.state.withdrawals.contains_key(&(account, nonce)) {
-            return Err(RejectReason::DuplicateNonce);
+        if amount <= 0 {
+            return Err(RejectReason::Insufficient);
         }
-        if self.state.withdrawals.len() >= WITHDRAWALS_CAP {
-            return Err(RejectReason::Risk);
-        }
-        let marks = self.state.marks.clone();
-        let params = self.state.markets.clone();
-        self.state
-            .account_mut(account)
-            .debit(amount, &marks, &params)
-            .map_err(map_acct)?;
-        // Cumulative signed-withdrawal ledger committed as `W` in the AA
-        // leaf: the vault AA enforces "this claim + prior claims <= W".
-        *self
-            .state
-            .withdrawn_total
-            .entry((account, COLLATERAL_ASSET))
-            .or_insert(0) += amount;
-        self.state.withdrawals.insert(
-            (account, nonce),
-            minuend_state::Withdrawal {
-                amount,
-                pending: true,
-                height: self.state.height,
-            },
-        );
-        Ok(())
-    }
-
-    fn gov_deposit(
-        &mut self,
-        account: AccountId,
-        addr: &str,
-        amount: u128,
-        aa_unit: [u8; 32],
-    ) -> Result<(), RejectReason> {
-        if self.state.seen_aa_units.contains_key(&aa_unit)
-            || self.state.consumed_deposits.contains(&aa_unit)
-        {
-            return Err(RejectReason::DuplicateDeposit);
-        }
-        // PERP deposits are backed by the same on-chain AA feed as collateral;
-        // the bool kind binds the endorsement to PERP, not collateral.
-        if !self.state.deposits_allowed.contains(&(aa_unit, true)) {
-            return Err(RejectReason::UnbackedDeposit);
-        }
-        // Same address rule as a collateral deposit: the account's AA leaf is
-        // keyed by this address regardless of asset kind.
-        if !valid_obyte_addr(addr) {
-            return Err(RejectReason::BadAccount);
-        }
-        match self.state.aa_addresses.get(&account) {
-            Some(bound) if bound != addr => return Err(RejectReason::BadAccount),
-            Some(_) => {}
-            None => {
-                self.state.aa_addresses.insert(account, addr.to_string());
-            }
-        }
-        let new_bal = self
-            .state
-            .perp_balance(account)
-            .checked_add(amount)
-            .filter(|b| i128::try_from(*b).is_ok())
-            .ok_or(RejectReason::Risk)?;
-        let new_supply = self
-            .state
-            .perp_supply
-            .checked_add(amount)
-            .ok_or(RejectReason::Risk)?;
-        self.state.set_perp_balance(account, new_bal);
-        self.state.perp_supply = new_supply;
-        self.state.seen_aa_units.insert(aa_unit, self.state.height);
-        self.state.consumed_deposits.insert(aa_unit);
-        Ok(())
-    }
-
-    fn gov_withdraw(
-        &mut self,
-        account: AccountId,
-        amount: u128,
-        nonce: u64,
-    ) -> Result<(), RejectReason> {
-        // Strictly increasing nonce watermark per account: any nonce at or
-        // below the highest consumed one is a replay, and gaps are allowed.
+        self.vault_asset(asset)?;
+        // Strictly increasing nonce watermark per account, shared by every
+        // asset: any nonce at or below the highest consumed one is a
+        // replay, and gaps are allowed.
         let watermark = if self.validating {
             // #37-14: a restored snapshot+WAL can hold nonces from batches
             // NEWER than the snapshot. Comparing against that watermark
             // rejects the very batches being replayed, so validation keeps
             // its own strictly-increasing watermark instead (a genuine
             // duplicate inside the replayed stream still fails).
-            self.replay_gov_nonces.get(&account).copied().unwrap_or(0)
+            self.replay_withdraw_nonces
+                .get(&account)
+                .copied()
+                .unwrap_or(0)
         } else {
             self.state
-                .seen_gov_nonces
+                .withdraw_nonces
                 .get(&account)
                 .copied()
                 .unwrap_or(0)
@@ -574,33 +521,58 @@ impl Engine {
         if nonce <= watermark {
             return Err(RejectReason::DuplicateNonce);
         }
+        if self.state.withdrawals.len() >= WITHDRAWALS_CAP {
+            return Err(RejectReason::Risk);
+        }
+        if asset == COLLATERAL_ASSET {
+            // Collateral leaves only through the margin check.
+            let marks = self.state.marks.clone();
+            let params = self.state.markets.clone();
+            self.state
+                .account_mut(account)
+                .debit(amount, &marks, &params)
+                .map_err(map_acct)?;
+        } else {
+            self.state
+                .account_mut(account)
+                .debit_asset(asset, amount)
+                .map_err(map_acct)?;
+        }
+        if asset == PERP_ASSET_ID {
+            self.state.perp_supply = self.state.perp_supply.saturating_sub(amount as u128);
+        }
+        // Both watermarks advance only on success, so a rejected withdrawal
+        // burns its nonce neither live nor in a validation replay (the two
+        // used to disagree: replay consumed the nonce before the balance
+        // check, live did not).
         if self.validating {
-            self.replay_gov_nonces.insert(account, nonce);
+            self.replay_withdraw_nonces.insert(account, nonce);
         }
-        let bal = self.state.perp_balance(account);
-        if bal < amount {
-            return Err(RejectReason::Insufficient);
-        }
+        self.state.withdraw_nonces.insert(account, nonce);
         // Durability (H2, low-D19): the nonce is buffered here and fsynced
-        // to the WAL only when the batch commits (`flush_gov_wal` from
+        // to the WAL only when the batch commits (`flush_nonce_wal` from
         // `Batch::from_applied`). Uncommitted batches — crash after ingest,
-        // or validation replays — never persist the nonce, so a withdraw
-        // that never committed does not burn the account's nonce. The
-        // in-memory watermark still advances at ingest (duplicate detection
-        // semantics unchanged).
+        // or validation replays — never persist the nonce.
         if self.store_dir.is_some() && !self.validating {
-            self.pending_gov_wal.push((account, nonce));
+            self.pending_nonce_wal.push((account, nonce));
         }
-        self.state.set_perp_balance(account, bal - amount);
-        self.state.perp_supply -= amount;
-        // Per-asset W: the PERP leaf records what the sidechain has debited
-        // for payout, exactly like the collateral leaf.
+        // Cumulative signed-withdrawal ledger committed as `W` in the
+        // asset's AA leaf: the vault AA enforces "this claim + prior claims
+        // <= W".
         *self
             .state
             .withdrawn_total
-            .entry((account, PERP_ASSET_ID))
-            .or_insert(0) += amount as i128;
-        self.state.seen_gov_nonces.insert(account, nonce);
+            .entry((account, asset))
+            .or_insert(0) += amount;
+        self.state.withdrawals.insert(
+            (account, nonce),
+            minuend_state::Withdrawal {
+                asset,
+                amount,
+                pending: true,
+                height: self.state.height,
+            },
+        );
         Ok(())
     }
 
@@ -839,10 +811,15 @@ mod tests {
     /// Tests/examples run standalone (no AA feed): admit every deposit of
     /// BOTH asset kinds and seed the BTC_USD market with genesis params.
     /// Production replay injects real sets via `ChainState::deposits_allowed`
-    /// keyed by (unit, is_perp).
+    /// keyed by (unit, asset).
     fn allow_all(eng: &mut Engine) {
         eng.state.deposits_allowed = (0u8..=255)
-            .flat_map(|b| [([b; 32], false), ([b; 32], true)])
+            .flat_map(|b| {
+                [
+                    ([b; 32], minuend_types::COLLATERAL_ASSET),
+                    ([b; 32], minuend_types::PERP_ASSET_ID),
+                ]
+            })
             .collect();
         eng.state
             .markets
@@ -869,7 +846,8 @@ mod tests {
         let account = acct_of(secret);
         sign_unit(
             parents,
-            Op::Deposit {
+            Op::AssetDeposit {
+                asset: minuend_types::COLLATERAL_ASSET,
                 account,
                 addr: test_addr(aa),
                 amount,
@@ -891,7 +869,8 @@ mod tests {
         let account = acct_of(&alice);
         let w = sign_unit(
             vec![id1],
-            Op::Withdraw {
+            Op::AssetWithdraw {
+                asset: minuend_types::COLLATERAL_ASSET,
                 account,
                 amount: 1_000 * USD_SCALE as i128,
                 nonce: 1,
@@ -972,7 +951,8 @@ mod tests {
         // first withdraw with nonce 7 applies
         let w1 = sign_unit(
             vec![id1],
-            Op::Withdraw {
+            Op::AssetWithdraw {
+                asset: minuend_types::COLLATERAL_ASSET,
                 account,
                 amount: 100 * USD_SCALE as i128,
                 nonce: 7,
@@ -985,7 +965,8 @@ mod tests {
         // second withdraw with the SAME nonce is classified DuplicateNonce
         let w2 = sign_unit(
             vec![id2],
-            Op::Withdraw {
+            Op::AssetWithdraw {
+                asset: minuend_types::COLLATERAL_ASSET,
                 account,
                 amount: 100 * USD_SCALE as i128,
                 nonce: 7,
@@ -1055,10 +1036,11 @@ mod tests {
         )));
     }
 
-    fn gov_dep(parents: Vec<UnitId>, secret: &[u8; 32], amount: u128, aa: u8) -> Unit {
+    fn gov_dep(parents: Vec<UnitId>, secret: &[u8; 32], amount: i128, aa: u8) -> Unit {
         sign_unit(
             parents,
-            Op::GovDeposit {
+            Op::AssetDeposit {
+                asset: minuend_types::PERP_ASSET_ID,
                 account: acct_of(secret),
                 addr: test_addr(aa),
                 amount,
@@ -1068,10 +1050,11 @@ mod tests {
         )
     }
 
-    fn gov_with(parents: Vec<UnitId>, secret: &[u8; 32], amount: u128, nonce: u64) -> Unit {
+    fn gov_with(parents: Vec<UnitId>, secret: &[u8; 32], amount: i128, nonce: u64) -> Unit {
         sign_unit(
             parents,
-            Op::GovWithdraw {
+            Op::AssetWithdraw {
+                asset: minuend_types::PERP_ASSET_ID,
                 account: acct_of(secret),
                 amount,
                 nonce,
@@ -1116,6 +1099,129 @@ mod tests {
         )
     }
 
+    fn rejected_with(evs: &[ExecEvent], want: RejectReason) -> bool {
+        evs.iter()
+            .any(|e| matches!(e, ExecEvent::Rejected { reason, .. } if *reason == want))
+    }
+
+    fn asset_dep(secret: &[u8; 32], asset: AssetId, amount: Usd, aa: u8) -> Unit {
+        sign_unit(
+            vec![genesis_id()],
+            Op::AssetDeposit {
+                account: acct_of(secret),
+                asset,
+                addr: test_addr(1),
+                amount,
+                aa_unit: [aa; 32],
+            },
+            secret,
+        )
+    }
+
+    fn asset_wd(secret: &[u8; 32], asset: AssetId, amount: Usd, nonce: u64) -> Unit {
+        sign_unit(
+            vec![genesis_id()],
+            Op::AssetWithdraw {
+                account: acct_of(secret),
+                asset,
+                amount,
+                nonce,
+            },
+            secret,
+        )
+    }
+
+    #[test]
+    fn deposit_endorsement_is_bound_to_its_asset() {
+        // An anchor endorsed for collateral cannot credit PERP.
+        let mut eng = Engine::new();
+        eng.state
+            .deposits_allowed
+            .insert(([3; 32], COLLATERAL_ASSET));
+        let evs = eng.ingest(asset_dep(&sk(1), PERP_ASSET_ID, 10, 3)).unwrap();
+        assert!(rejected_with(&evs, RejectReason::UnbackedDeposit));
+        assert_eq!(eng.state.perp_balance(acct_of(&sk(1))), 0);
+        // The same anchor credits the asset it was endorsed for.
+        eng.ingest(asset_dep(&sk(1), COLLATERAL_ASSET, 10, 3))
+            .unwrap();
+        assert_eq!(eng.state.accounts[&acct_of(&sk(1))].collateral(), 10);
+    }
+
+    #[test]
+    fn unregistered_and_native_assets_cannot_move_through_the_vault() {
+        let mut eng = Engine::new();
+        allow_all(&mut eng);
+        let ghost = AssetId(77);
+        eng.state.deposits_allowed.insert(([4; 32], ghost));
+        let evs = eng.ingest(asset_dep(&sk(1), ghost, 10, 4)).unwrap();
+        assert!(rejected_with(&evs, RejectReason::NotFound));
+        // A registered native asset has no vault backing either way.
+        let native = AssetId(2);
+        let mut info = minuend_types::genesis_assets()[&COLLATERAL_ASSET].clone();
+        info.origin = minuend_types::AssetOrigin::Native;
+        eng.state.assets.insert(native, info);
+        eng.state.deposits_allowed.insert(([5; 32], native));
+        let evs = eng.ingest(asset_dep(&sk(1), native, 10, 5)).unwrap();
+        assert!(rejected_with(&evs, RejectReason::NotFound));
+        eng.state
+            .account_mut(acct_of(&sk(1)))
+            .credit_asset(native, 10)
+            .unwrap();
+        let evs = eng.ingest(asset_wd(&sk(1), native, 5, 1)).unwrap();
+        assert!(rejected_with(&evs, RejectReason::NotFound));
+        // Non-positive amounts bounce before anything else.
+        let evs = eng
+            .ingest(asset_dep(&sk(1), COLLATERAL_ASSET, 0, 6))
+            .unwrap();
+        assert!(rejected_with(&evs, RejectReason::Insufficient));
+    }
+
+    #[test]
+    fn withdraw_nonce_is_shared_across_assets() {
+        let mut eng = Engine::new();
+        allow_all(&mut eng);
+        eng.ingest(asset_dep(&sk(1), COLLATERAL_ASSET, 100, 1))
+            .unwrap();
+        eng.ingest(asset_dep(&sk(1), PERP_ASSET_ID, 100, 2))
+            .unwrap();
+        eng.ingest(asset_wd(&sk(1), PERP_ASSET_ID, 10, 5)).unwrap();
+        // Nonce 5 is spent for the account, whatever the asset.
+        let evs = eng
+            .ingest(asset_wd(&sk(1), COLLATERAL_ASSET, 10, 5))
+            .unwrap();
+        assert!(rejected_with(&evs, RejectReason::DuplicateNonce));
+        eng.ingest(asset_wd(&sk(1), COLLATERAL_ASSET, 10, 6))
+            .unwrap();
+        let a = acct_of(&sk(1));
+        assert_eq!(eng.state.withdrawn(a, COLLATERAL_ASSET), 10);
+        assert_eq!(eng.state.withdrawn(a, PERP_ASSET_ID), 10);
+        assert_eq!(eng.state.withdrawals[&(a, 5)].asset, PERP_ASSET_ID);
+        assert_eq!(eng.state.withdrawals[&(a, 6)].asset, COLLATERAL_ASSET);
+    }
+
+    #[test]
+    fn rejected_withdraw_burns_no_nonce_live_or_replayed() {
+        // Bug fixed in C3: validation replay used to advance its nonce
+        // watermark before the balance check, so an over-withdrawal that
+        // bounced live still consumed the nonce in replay, and the next
+        // (valid) withdrawal with that nonce diverged between the two.
+        for validating in [false, true] {
+            let mut eng = Engine::new();
+            allow_all(&mut eng);
+            eng.validating = validating;
+            eng.ingest(asset_dep(&sk(1), PERP_ASSET_ID, 100, 1))
+                .unwrap();
+            let evs = eng.ingest(asset_wd(&sk(1), PERP_ASSET_ID, 500, 1)).unwrap();
+            assert!(rejected_with(&evs, RejectReason::Insufficient));
+            let evs = eng.ingest(asset_wd(&sk(1), PERP_ASSET_ID, 50, 1)).unwrap();
+            assert!(
+                evs.iter().all(|e| matches!(e, ExecEvent::Applied { .. })),
+                "validating={validating}: {evs:?}"
+            );
+            assert_eq!(eng.state.perp_balance(acct_of(&sk(1))), 50);
+        }
+    }
+
     #[test]
     fn gov_perp_deposit_withdraw_roundtrip() {
         let mut eng = Engine::new();
@@ -1137,7 +1243,12 @@ mod tests {
             }
         )));
         eng.state.deposits_allowed = (0u8..=255)
-            .flat_map(|b| [([b; 32], false), ([b; 32], true)])
+            .flat_map(|b| {
+                [
+                    ([b; 32], minuend_types::COLLATERAL_ASSET),
+                    ([b; 32], minuend_types::PERP_ASSET_ID),
+                ]
+            })
             .collect();
         let w = gov_with(vec![g], &sk(1), 2_000, 1);
         eng.ingest(w).unwrap();
@@ -1291,7 +1402,8 @@ mod tests {
         // A withdrawal larger than the balance is rejected...
         let bad = sign_unit(
             vec![tip],
-            Op::Withdraw {
+            Op::AssetWithdraw {
+                asset: minuend_types::COLLATERAL_ASSET,
                 account: acct_of(&alice),
                 amount: 20_000 * USD_SCALE as i128,
                 nonce: 1,
@@ -1306,7 +1418,8 @@ mod tests {
         // The next valid unit still gets exactly the next seq number.
         let good = sign_unit(
             vec![tip],
-            Op::Withdraw {
+            Op::AssetWithdraw {
+                asset: minuend_types::COLLATERAL_ASSET,
                 account: acct_of(&alice),
                 amount: 1_000 * USD_SCALE as i128,
                 nonce: 2,
@@ -1361,7 +1474,9 @@ mod tests {
     fn deposit_kinds_are_endorsed_separately() {
         let mut eng = Engine::new();
         // Only a collateral endorsement for unit 5 exists — no PERP one.
-        eng.state.deposits_allowed = [([5u8; 32], false)].into_iter().collect();
+        eng.state.deposits_allowed = [([5u8; 32], minuend_types::COLLATERAL_ASSET)]
+            .into_iter()
+            .collect();
         eng.state
             .markets
             .insert(BTC_USD, minuend_types::genesis_params());
@@ -1405,7 +1520,8 @@ mod tests {
         // Malformed address bounces outright.
         let bad_addr = sign_unit(
             vec![g],
-            Op::Deposit {
+            Op::AssetDeposit {
+                asset: minuend_types::COLLATERAL_ASSET,
                 account,
                 addr: "NOT_AN_OBYTE_ADDR".to_string(),
                 amount: 100 * USD_SCALE as i128,
@@ -1428,7 +1544,8 @@ mod tests {
         // ...and rebinding to a different address is refused.
         let rebind = sign_unit(
             vec![g],
-            Op::Deposit {
+            Op::AssetDeposit {
+                asset: minuend_types::COLLATERAL_ASSET,
                 account,
                 addr: test_addr(2),
                 amount: 100 * USD_SCALE as i128,
@@ -1468,7 +1585,7 @@ mod tests {
             )));
         }
         eng.ingest(gov_with(vec![g], &sk(1), 100, 4)).unwrap();
-        assert_eq!(eng.state.seen_gov_nonces[&acct_of(&sk(1))], 4);
+        assert_eq!(eng.state.withdraw_nonces[&acct_of(&sk(1))], 4);
     }
 
     /// Gap 11 acceptance: the gov-nonce watermark survives a node restart
@@ -1483,14 +1600,14 @@ mod tests {
         eng.ingest(gov_dep(vec![g], &sk(1), 10_000, 7)).unwrap();
         // WAL record is fsynced inside gov_withdraw before the watermark moves.
         eng.ingest(gov_with(vec![g], &sk(1), 1_000, 5)).unwrap();
-        assert_eq!(eng.state.seen_gov_nonces[&acct_of(&sk(1))], 5);
+        assert_eq!(eng.state.withdraw_nonces[&acct_of(&sk(1))], 5);
 
         // Snapshot balances/dedup maps, then crash: the journal alone covers
         // the watermark, the snapshot covers everything else.
         eng.flush_snapshot().unwrap();
         let mut eng2 = Engine::load_or_genesis(&dir).unwrap();
         allow_all(&mut eng2);
-        assert_eq!(eng2.state.seen_gov_nonces[&acct_of(&sk(1))], 5);
+        assert_eq!(eng2.state.withdraw_nonces[&acct_of(&sk(1))], 5);
         // Lower nonce still rejected; higher nonce applies and re-journals.
         let evs = eng2.ingest(gov_with(vec![g], &sk(1), 50, 4)).unwrap();
         assert!(evs.iter().any(|e| matches!(
@@ -1501,7 +1618,7 @@ mod tests {
             }
         )));
         eng2.ingest(gov_with(vec![g], &sk(1), 50, 6)).unwrap();
-        assert_eq!(eng2.state.seen_gov_nonces[&acct_of(&sk(1))], 6);
+        assert_eq!(eng2.state.withdraw_nonces[&acct_of(&sk(1))], 6);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1557,7 +1674,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// #37-14b: a restored snapshot+WAL may hold GovWithdraw nonces from
+    /// #37-14b: a restored snapshot+WAL may hold withdraw nonces from
     /// batches NEWER than the snapshot. Replaying those batches (validating
     /// mode) must not spuriously DuplicateNonce against the persisted
     /// watermark, while a true replay duplicate still bounces.
@@ -1571,7 +1688,7 @@ mod tests {
         eng.ingest(gov_dep(vec![g], &sk(1), 10_000, 7)).unwrap();
         eng.ingest(gov_with(vec![g], &sk(1), 1_000, 5)).unwrap();
         eng.flush_snapshot().unwrap();
-        assert_eq!(eng.state.seen_gov_nonces[&acct_of(&sk(1))], 5);
+        assert_eq!(eng.state.withdraw_nonces[&acct_of(&sk(1))], 5);
         // The persisted watermark is 5. A FRESH unit (different parent so it
         // is not the same DAG unit) carrying nonce 5 must still be accepted
         // in validating mode: the restored watermark is from a batch newer
@@ -1620,7 +1737,8 @@ mod tests {
         // same bound address).
         let wd = sign_unit(
             vec![g],
-            Op::Withdraw {
+            Op::AssetWithdraw {
+                asset: minuend_types::COLLATERAL_ASSET,
                 account,
                 amount: 100 * USD_SCALE as i128,
                 nonce: 7,
@@ -1630,7 +1748,8 @@ mod tests {
         eng.ingest(wd).unwrap();
         let gd = sign_unit(
             vec![g],
-            Op::GovDeposit {
+            Op::AssetDeposit {
+                asset: minuend_types::PERP_ASSET_ID,
                 account,
                 addr: test_addr(1), // must match the account's bound address
                 amount: 500,
@@ -1652,7 +1771,8 @@ mod tests {
         // Same withdraw nonce after restart → DuplicateNonce.
         let dup = sign_unit(
             vec![g],
-            Op::Withdraw {
+            Op::AssetWithdraw {
+                asset: minuend_types::COLLATERAL_ASSET,
                 account,
                 amount: 100 * USD_SCALE as i128,
                 nonce: 7,
@@ -1735,7 +1855,8 @@ mod tests {
                 let account = acct_of(&secret);
                 let u = sign_unit(
                     vec![prev],
-                    Op::Withdraw {
+                    Op::AssetWithdraw {
+                        asset: minuend_types::COLLATERAL_ASSET,
                         account,
                         amount: i128::from(n),
                         nonce: u64::from(n),

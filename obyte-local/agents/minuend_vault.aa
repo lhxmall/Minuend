@@ -53,7 +53,7 @@
 			},
 			{
 				// PERP governance asset deposit: credits pperp_<address>,
-				// the reconciliation mirror of the sidechain's GovDeposit
+				// the reconciliation mirror of the sidechain's PERP AssetDeposit
 				// credits (keyed by aa_unit). Without this explicit case
 				// ocore's auto-bounce would swallow the asset-bearing
 				// payment; here it is accepted and ledgered instead.

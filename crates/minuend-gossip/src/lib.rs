@@ -164,25 +164,8 @@ pub fn decode_unit(bytes: &[u8]) -> Result<Unit, GossipError> {
 /// external-price tag (ODX2 domain).
 fn decode_op(r: &mut Reader) -> Result<minuend_dag::Op, GossipError> {
     use minuend_dag::Op;
-    use minuend_types::{AccountId, MarketId};
+    use minuend_types::{AccountId, AssetId, MarketId};
     Ok(match r.u8()? {
-        3 => {
-            let account = AccountId(r.arr32()?);
-            let amount = r.i128()?;
-            let aa_unit = r.arr32()?;
-            let addr = r.string(minuend_dag::MAX_ADDR_LEN)?;
-            Op::Deposit {
-                account,
-                addr,
-                amount,
-                aa_unit,
-            }
-        }
-        4 => Op::Withdraw {
-            account: AccountId(r.arr32()?),
-            amount: r.i128()?,
-            nonce: r.u64()?,
-        },
         6 => Op::ReportPrice {
             oracle: AccountId(r.arr32()?),
             market: MarketId(r.u32()?),
@@ -192,23 +175,6 @@ fn decode_op(r: &mut Reader) -> Result<minuend_dag::Op, GossipError> {
             caller: AccountId(r.arr32()?),
             target: AccountId(r.arr32()?),
             market: MarketId(r.u32()?),
-        },
-        8 => {
-            let account = AccountId(r.arr32()?);
-            let amount = r.u128()?;
-            let aa_unit = r.arr32()?;
-            let addr = r.string(minuend_dag::MAX_ADDR_LEN)?;
-            Op::GovDeposit {
-                account,
-                addr,
-                amount,
-                aa_unit,
-            }
-        }
-        9 => Op::GovWithdraw {
-            account: AccountId(r.arr32()?),
-            amount: r.u128()?,
-            nonce: r.u64()?,
         },
         11 => Op::CreateProposal {
             creator: AccountId(r.arr32()?),
@@ -244,6 +210,26 @@ fn decode_op(r: &mut Reader) -> Result<minuend_dag::Op, GossipError> {
             challenger: AccountId(r.arr32()?),
             target: AccountId(r.arr32()?),
             market: MarketId(r.u32()?),
+        },
+        minuend_types::ASSET_DEPOSIT_TAG => {
+            let account = AccountId(r.arr32()?);
+            let asset = AssetId(r.u32()?);
+            let amount = r.i128()?;
+            let aa_unit = r.arr32()?;
+            let addr = r.string(minuend_dag::MAX_ADDR_LEN)?;
+            Op::AssetDeposit {
+                account,
+                asset,
+                addr,
+                amount,
+                aa_unit,
+            }
+        }
+        minuend_types::ASSET_WITHDRAW_TAG => Op::AssetWithdraw {
+            account: AccountId(r.arr32()?),
+            asset: AssetId(r.u32()?),
+            amount: r.i128()?,
+            nonce: r.u64()?,
         },
         minuend_types::UPDATE_EXTERNAL_PRICE_TAG => Op::UpdateExternalPrice {
             source: AccountId(r.arr32()?),
@@ -297,11 +283,6 @@ impl<'a> Reader<'a> {
         let mut a = [0u8; 8];
         a.copy_from_slice(self.take(8)?);
         Ok(i64::from_le_bytes(a))
-    }
-    fn u128(&mut self) -> Result<u128, GossipError> {
-        let mut a = [0u8; 16];
-        a.copy_from_slice(self.take(16)?);
-        Ok(u128::from_le_bytes(a))
     }
     fn i128(&mut self) -> Result<i128, GossipError> {
         let mut a = [0u8; 16];
@@ -503,7 +484,8 @@ mod tests {
     fn signed(parents: Vec<UnitId>, secret: u8) -> Unit {
         let key = sk(secret);
         let account = account_id_from_pubkey(&key.verifying_key().to_bytes());
-        let op = Op::Withdraw {
+        let op = Op::AssetWithdraw {
+            asset: minuend_types::COLLATERAL_ASSET,
             account,
             amount: 2,
             nonce: secret as u64,
@@ -514,7 +496,8 @@ mod tests {
     fn deposit_unit(parents: Vec<UnitId>, secret: u8, addr: &str) -> Unit {
         let key = sk(secret);
         let account = account_id_from_pubkey(&key.verifying_key().to_bytes());
-        let op = Op::Deposit {
+        let op = Op::AssetDeposit {
+            asset: minuend_types::COLLATERAL_ASSET,
             account,
             addr: addr.to_string(),
             amount: 5,
@@ -529,13 +512,15 @@ mod tests {
         let acct = AccountId(account_id_from_pubkey(&key.verifying_key().to_bytes()).0);
         let g = vec![genesis_id()];
         let ops = vec![
-            Op::Deposit {
+            Op::AssetDeposit {
+                asset: minuend_types::COLLATERAL_ASSET,
                 account: acct,
                 addr: "A".repeat(128),
                 amount: -123456789i128,
                 aa_unit: [2; 32],
             },
-            Op::Withdraw {
+            Op::AssetWithdraw {
+                asset: minuend_types::COLLATERAL_ASSET,
                 account: acct,
                 amount: 99i128,
                 nonce: u64::MAX,
@@ -550,15 +535,17 @@ mod tests {
                 target: AccountId([3; 32]),
                 market: MarketId(2),
             },
-            Op::GovDeposit {
+            Op::AssetDeposit {
+                asset: minuend_types::PERP_ASSET_ID,
                 account: acct,
                 addr: String::new(),
-                amount: u128::MAX,
+                amount: i128::MAX,
                 aa_unit: [4; 32],
             },
-            Op::GovWithdraw {
+            Op::AssetWithdraw {
+                asset: minuend_types::PERP_ASSET_ID,
                 account: acct,
-                amount: u128::MAX,
+                amount: i128::MAX,
                 nonce: 5,
             },
             Op::CreateProposal {

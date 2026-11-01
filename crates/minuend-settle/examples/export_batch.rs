@@ -2,7 +2,9 @@ use ed25519_dalek::SigningKey;
 use minuend_dag::{genesis_id, sign_unit, unit_id, Op};
 use minuend_exec::Engine;
 use minuend_settle::Batch;
-use minuend_types::{account_id_from_pubkey, AccountId, BTC_USD, USD_SCALE};
+use minuend_types::{
+    account_id_from_pubkey, AccountId, BTC_USD, COLLATERAL_ASSET, PERP_ASSET_ID, USD_SCALE,
+};
 use std::path::PathBuf;
 
 fn sk(n: u8) -> [u8; 32] {
@@ -22,7 +24,7 @@ fn test_addr(n: u8) -> String {
 fn main() {
     let mut eng = Engine::new();
     eng.state.deposits_allowed = (1u8..=255)
-        .flat_map(|b| [([b; 32], false), ([b; 32], true)])
+        .flat_map(|b| [([b; 32], COLLATERAL_ASSET), ([b; 32], PERP_ASSET_ID)])
         .collect();
     eng.state
         .markets
@@ -36,7 +38,8 @@ fn main() {
 
     let d1 = sign_unit(
         vec![tip],
-        Op::Deposit {
+        Op::AssetDeposit {
+            asset: minuend_types::COLLATERAL_ASSET,
             aa_unit: [1; 32],
             account: acct(&alice),
             addr: test_addr(1),
@@ -50,7 +53,8 @@ fn main() {
 
     let d2 = sign_unit(
         vec![tip],
-        Op::Deposit {
+        Op::AssetDeposit {
+            asset: minuend_types::COLLATERAL_ASSET,
             aa_unit: [2; 32],
             account: acct(&bob),
             addr: test_addr(2),
@@ -64,7 +68,8 @@ fn main() {
 
     let w = sign_unit(
         vec![tip],
-        Op::Withdraw {
+        Op::AssetWithdraw {
+            asset: minuend_types::COLLATERAL_ASSET,
             account: acct(&bob),
             amount: 1_000 * USD_SCALE as i128,
             nonce: 1,

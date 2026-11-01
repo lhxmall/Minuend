@@ -78,6 +78,11 @@ pub const FUNDING_EXTERNAL_MAX_STALENESS: Height = 32;
 // ---------------------------------------------------------------------------
 /// canonical_bytes op tags reserved by the v2 additions.
 pub const UPDATE_EXTERNAL_PRICE_TAG: u8 = 17;
+/// canonical_bytes tags of the multi-asset deposit/withdraw ops (unified
+/// account C3). The retired Deposit/Withdraw/GovDeposit/GovWithdraw tags
+/// (3, 4, 8, 9) are never reused.
+pub const ASSET_DEPOSIT_TAG: u8 = 18;
+pub const ASSET_WITHDRAW_TAG: u8 = 19;
 pub const ESCAPE_STALL_SECS: u64 = 604800;
 pub const ESCAPE_STALL_SECS_TESTNET: u64 = 3600;
 pub const BOUNCE_FEE_BASE: u64 = 10_000;

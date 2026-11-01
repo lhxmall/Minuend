@@ -97,7 +97,7 @@ function tempDataMessage(data) {
   };
 }
 
-// Step4 — deposit independent verification: for every Deposit/GovDeposit
+// Step4 — deposit independent verification: for every AssetDeposit
 // op in the batch, fetch the endorsing Obyte joint and build a
 // DepositEvidence sorted lexicographically by aa_unit. Watchers re-derive
 // unit_hash(joint) and compare against the sidechain deposit's aa_unit, so
@@ -112,8 +112,7 @@ async function buildDepositEvidences(batchData, vaultAddress) {
   const units = (batchData.units && batchData.units.length ? batchData.units : frameUnits) || [];
   for (const u of units) {
     const op = u.op || {};
-    const isPerp = op.GovDeposit !== undefined;
-    const dep = isPerp ? op.GovDeposit : op.Deposit;
+    const dep = op.AssetDeposit;
     if (!dep) continue;
     const rawUnit = dep.aa_unit;
     // serde emits aa_unit as a numeric byte array; accept both it and hex.
@@ -158,7 +157,8 @@ async function buildDepositEvidences(batchData, vaultAddress) {
     }
     evidences.push({
       aa_unit: aaUnit,
-      is_perp: isPerp,
+      // Registry asset id (serde emits AssetId as a bare number).
+      asset: Number(dep.asset),
       amount: String(dep.amount),
       vault_address: vaultAddress,
       payer,
@@ -205,7 +205,7 @@ async function main() {
   process.env.MINUEND_VAULT_AA = vault;
   console.log("rollup", rollup, "vault", vault);
   // Frames come from export_batch (`frames` array). Embed evidences into
-  // their Deposit/GovDeposit frames, pack so each package source <= 4MB,
+  // their AssetDeposit frames, pack so each package source <= 4MB,
   // post each package unit first, then the header da_unit nails the hash list.
   const frames = Array.isArray(batchData.frames) ? batchData.frames.slice() : [];
   if (!frames.length) throw new Error("batch.json is missing the frames array (re-run export_batch)");
@@ -214,7 +214,7 @@ async function main() {
   const stamped = frames.map((f) => {
     let o;
     try { o = JSON.parse(f); } catch (_) { return f; }
-    const dep = (o.u && o.u.op && (o.u.op.Deposit || o.u.op.GovDeposit)) || null;
+    const dep = (o.u && o.u.op && o.u.op.AssetDeposit) || null;
     if (dep) {
       const raw = dep.aa_unit;
       const hex = Array.isArray(raw) ? Buffer.from(raw).toString("hex") : raw;

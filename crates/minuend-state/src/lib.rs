@@ -1,9 +1,9 @@
 pub use minuend_account::Account;
 use minuend_types::{
-    genesis_params, sha256, AccountId, AssetId, ExternalSample, FundingSourceKind, Height,
-    MarketId, MarketParams, OracleConfig, Price, ReportSample, Seq, TwapSample, UnitId, Usd,
-    BTC_USD, FUNDING_EXTERNAL_MAX_STALENESS, FUNDING_TWAP_MIN_SAMPLES, FUNDING_TWAP_WINDOW,
-    INSURANCE_ACCOUNT, INSURANCE_SEED, PRICE_SCALE,
+    genesis_assets, genesis_params, sha256, AccountId, AssetId, AssetInfo, AssetOrigin,
+    ExternalSample, FundingSourceKind, Height, MarketId, MarketParams, OracleConfig, Price,
+    ReportSample, Seq, TwapSample, UnitId, Usd, BTC_USD, FUNDING_EXTERNAL_MAX_STALENESS,
+    FUNDING_TWAP_MIN_SAMPLES, FUNDING_TWAP_WINDOW, INSURANCE_ACCOUNT, INSURANCE_SEED, PRICE_SCALE,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 pub mod journal;
@@ -11,6 +11,7 @@ pub mod obyte_merkle;
 pub mod persist;
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Withdrawal {
+    pub asset: AssetId,
     pub amount: Usd,
     pub pending: bool,
     /// Batch height at which this withdrawal was signed in; drives the
@@ -46,14 +47,14 @@ pub struct ChainState {
     pub withdrawals: BTreeMap<(AccountId, u64), Withdrawal>,
     pub seen_aa_units: HashMap<[u8; 32], Height>,
     /// AA deposit events observed on-chain for the pending batch window,
-    /// keyed by (unit, is_perp): a unit endorsing USDC collateral and one
-    /// endorsing PERP are distinct entries. Deposit ops referencing units
-    /// outside this set are rejected.
-    pub deposits_allowed: HashSet<([u8; 32], bool)>,
-    /// Highest consumed GovWithdraw nonce per account: strict watermark —
+    /// keyed by (unit, asset): an anchor endorsing one asset never credits
+    /// another. Deposit ops referencing units outside this set are rejected.
+    pub deposits_allowed: HashSet<([u8; 32], AssetId)>,
+    /// Highest consumed AssetWithdraw nonce per account (one counter shared
+    /// by every asset): strict watermark —
     /// nonces must be strictly increasing per account (`nonce <= watermark`
     /// bounces). Bounded by the account count, unlike a spent-nonce set.
-    pub seen_gov_nonces: HashMap<AccountId, u64>,
+    pub withdraw_nonces: HashMap<AccountId, u64>,
     /// Obyte withdrawal address bound to each account at its first deposit.
     /// The AA-facing tree keys leaves by this address; unbound accounts are
     /// not representable on the AA side and are excluded from it.
@@ -98,6 +99,10 @@ pub struct ChainState {
     /// Committed as one `dep:{hex}` leaf per unit in `leaves`, so a second
     /// credit necessarily changes `state_root`.
     pub consumed_deposits: HashSet<[u8; 32]>,
+    /// Asset registry (unified account C3): every asset an account can hold.
+    /// Genesis: 0 = collateral (Obyte base), 1 = PERP. Committed as one
+    /// `ast` leaf per asset in `leaves`.
+    pub assets: BTreeMap<AssetId, AssetInfo>,
 }
 
 /// An open governance proposal. `deadline_seq` and the quorum denominator
@@ -192,7 +197,7 @@ impl ChainState {
             next_proposal_id: 1,
             seen_aa_units: HashMap::new(),
             deposits_allowed: HashSet::new(),
-            seen_gov_nonces: HashMap::new(),
+            withdraw_nonces: HashMap::new(),
             aa_addresses: BTreeMap::new(),
             withdrawn_total: BTreeMap::new(),
             last_finalized_root: sha256(b"minuend-mvp-1-genesis"),
@@ -206,6 +211,7 @@ impl ChainState {
             oracle_unbonding: BTreeMap::new(),
             oracle_slash_nonce: 0,
             consumed_deposits: HashSet::new(),
+            assets: genesis_assets(),
         }
     }
     /// General window prune (new path, activation-gated). Legacy wrappers below.
@@ -728,6 +734,9 @@ impl ChainState {
             leaves.push(market_leaf(*m, p));
         }
         leaves.push(meta_leaf(self));
+        for (id, info) in &self.assets {
+            leaves.push(asset_leaf(*id, info));
+        }
         // Permanently-consumed deposit anchors (#24): one leaf per unit so
         // a replayed credit changes state_root. Sorted for a deterministic
         // leaves() vector (merkle_root sorts again regardless).
@@ -879,6 +888,31 @@ fn market_leaf(market: MarketId, p: &MarketParams) -> [u8; 32] {
     b.extend_from_slice(b"mkt");
     b.extend_from_slice(&market.0.to_le_bytes());
     b.extend_from_slice(&market_params_bytes(p));
+    sha256(&b)
+}
+
+/// Registry commitment: `ast` || id le4 || symbol[16] || decimals ||
+/// issuer[32] || max_supply le16 || mintable || haircut le8 ||
+/// collateral || origin tag (0 native, 1 base, 2 asset) || [asset id 32].
+fn asset_leaf(id: AssetId, info: &AssetInfo) -> [u8; 32] {
+    let mut b = Vec::with_capacity(3 + 4 + 16 + 1 + 32 + 16 + 1 + 8 + 1 + 1 + 32);
+    b.extend_from_slice(b"ast");
+    b.extend_from_slice(&id.0.to_le_bytes());
+    b.extend_from_slice(&info.symbol);
+    b.push(info.decimals);
+    b.extend_from_slice(&info.issuer.0);
+    b.extend_from_slice(&info.max_supply.to_le_bytes());
+    b.push(u8::from(info.mintable));
+    b.extend_from_slice(&info.haircut_bps.to_le_bytes());
+    b.push(u8::from(info.collateral));
+    match &info.origin {
+        AssetOrigin::Native => b.push(0),
+        AssetOrigin::ObyteBase => b.push(1),
+        AssetOrigin::ObyteAsset(a) => {
+            b.push(2);
+            b.extend_from_slice(a);
+        }
+    }
     sha256(&b)
 }
 
@@ -1378,6 +1412,25 @@ pub fn wit_root(state: &ChainState) -> String {
 mod tests {
     use super::*;
     use minuend_types::USD_SCALE;
+
+    #[test]
+    fn asset_registry_is_committed_in_state_root() {
+        let st = ChainState::new();
+        assert_eq!(st.assets, genesis_assets());
+        let root = st.state_root();
+        let mut changed = st.clone();
+        changed
+            .assets
+            .get_mut(&minuend_types::COLLATERAL_ASSET)
+            .unwrap()
+            .haircut_bps = 100;
+        assert_ne!(changed.state_root(), root, "haircut is committed");
+        let mut added = st.clone();
+        let mut info = genesis_assets()[&minuend_types::PERP_ASSET_ID].clone();
+        info.origin = AssetOrigin::Native;
+        added.assets.insert(AssetId(2), info);
+        assert_ne!(added.state_root(), root, "new asset is committed");
+    }
 
     #[test]
     fn mean_price_signed_samples_do_not_overflow() {

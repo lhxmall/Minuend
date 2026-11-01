@@ -1,15 +1,15 @@
 //! Independent verification of deposit evidences (H2).
 //!
-//! An evidence binds a sidechain `Op::Deposit`/`Op::GovDeposit` anchor to a
-//! real Obyte joint that actually paid the vault AA. Verification is
-//! caller-parameterized (`expected_vault`, `perp_asset`) so replays never
-//! trust an evidence's self-declared payee.
+//! An evidence binds a sidechain `Op::AssetDeposit` anchor to a real Obyte
+//! joint that actually paid the vault AA. Verification is caller-
+//! parameterized (`expected_vault`, the asset registry) so replays never
+//! trust an evidence's self-declared payee or asset.
 
 use crate::DepositEvidence;
 use crate::SettleError;
 use minuend_dag::Op;
-use minuend_types::DEPOSIT_EVIDENCE_MAX_BYTES;
-use std::collections::{HashMap, HashSet};
+use minuend_types::{AssetId, AssetInfo, AssetOrigin, DEPOSIT_EVIDENCE_MAX_BYTES};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::obyte_hash::get_unit_hash;
 
@@ -40,41 +40,29 @@ fn asset_matches(s: &str, want: &[u8; 32]) -> bool {
         .unwrap_or(false)
 }
 
-/// Finds the first output paying `vault` in the expected asset kind; accepts
-/// an output to ANY address when `vault` is None (vault address not
-/// configured pre-deploy). Asset-class binding is enforced either way so a
-/// PERP evidence can never ride a non-PERP payment.
+/// Finds the first output paying `vault` in the Obyte asset `origin`
+/// names; accepts an output to ANY address when `vault` is None (vault
+/// address not configured pre-deploy). The asset binding is enforced either
+/// way so an evidence can never ride a payment in a different asset.
 fn find_payment_output_opt(
     unit: &serde_json::Value,
     vault: Option<&str>,
-    is_perp: bool,
-    perp_asset: &[u8; 32],
-) -> Option<(String, Option<String>)> {
+    origin: &AssetOrigin,
+) -> Option<String> {
     let messages = unit.get("messages")?.as_array()?;
     for msg in messages {
         let payload = msg.get("payload")?;
         let outputs = payload.get("outputs")?.as_array()?;
-        let asset = payload
-            .get("asset")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
-        let is_base = match &asset {
-            None => true,
-            Some(a) => a == "base",
+        let asset = payload.get("asset").and_then(|v| v.as_str());
+        let is_base = matches!(asset, None | Some("base"));
+        let right_asset = match origin {
+            AssetOrigin::ObyteBase => is_base,
+            AssetOrigin::ObyteAsset(want) => !is_base && asset_matches(asset?, want),
+            // Native assets have no Obyte units to pay with.
+            AssetOrigin::Native => false,
         };
-        if is_perp == is_base {
-            // Wrong asset class for this evidence kind.
+        if !right_asset {
             continue;
-        }
-        if is_perp {
-            // PERP-class payment must carry exactly the governed PERP asset.
-            if !asset
-                .as_deref()
-                .map(|a| asset_matches(a, perp_asset))
-                .unwrap_or(false)
-            {
-                continue;
-            }
         }
         for out in outputs {
             let addr = out.get("address")?.as_str()?;
@@ -93,7 +81,7 @@ fn find_payment_output_opt(
             } else {
                 continue;
             };
-            return Some((amount_str, asset));
+            return Some(amount_str);
         }
     }
     None
@@ -115,28 +103,22 @@ fn verify_one(
     op: &Op,
     ev: &DepositEvidence,
     expected_vault: &str,
-    perp_asset: &[u8; 32],
-) -> Result<([u8; 32], bool), SettleError> {
-    // op kind and aa_unit extraction
-    let (op_aa_unit, op_amount_str, op_is_perp, op_addr) = match op {
-        Op::Deposit {
+    assets: &BTreeMap<AssetId, AssetInfo>,
+) -> Result<([u8; 32], AssetId), SettleError> {
+    let (op_aa_unit, op_amount_str, op_asset, op_addr) = match op {
+        Op::AssetDeposit {
             aa_unit,
             amount,
             addr,
+            asset,
             ..
-        } => (*aa_unit, amount.to_string(), false, addr.clone()),
-        Op::GovDeposit {
-            aa_unit,
-            amount,
-            addr,
-            ..
-        } => (*aa_unit, amount.to_string(), true, addr.clone()),
-        _ => return Ok(([0u8; 32], false)), // not a deposit, caller filters
+        } => (*aa_unit, amount.to_string(), *asset, addr.clone()),
+        _ => return Err(SettleError::DepositContentMismatch), // caller filters
     };
 
     // Payer binding (#8): the evidence's payer must be the joint's first
     // author AND the sidechain op's bound withdrawal address — otherwise
-    // the first sidechain Deposit referencing someone else's payment
+    // the first sidechain deposit referencing someone else's payment
     // claims the credit.
     let joint_authors = if let Some(u) = ev.joint.get("unit") {
         u.get("authors")
@@ -157,8 +139,16 @@ fn verify_one(
     if ev_bytes != op_aa_unit {
         return Err(SettleError::DepositContentMismatch);
     }
-    // kind
-    if ev.is_perp != op_is_perp {
+    // asset kind: the evidence and the op must name the same registry
+    // entry, and that entry must be vault-held.
+    if ev.asset != op_asset {
+        return Err(SettleError::DepositKindMismatch);
+    }
+    let origin = assets
+        .get(&op_asset)
+        .map(|i| i.origin)
+        .ok_or(SettleError::DepositKindMismatch)?;
+    if matches!(origin, AssetOrigin::Native) {
         return Err(SettleError::DepositKindMismatch);
     }
     // amount string must match op amount
@@ -175,7 +165,6 @@ fn verify_one(
     if computed != ev_bytes {
         return Err(SettleError::DepositContentMismatch);
     }
-    // content check: joint must actually pay the expected vault
     let unit_obj = if let Some(u) = ev.joint.get("unit") {
         u
     } else {
@@ -183,45 +172,40 @@ fn verify_one(
     };
     // Content check: the joint must actually pay the expected vault the
     // claimed (amount, asset). Pre-deploy (empty expected vault) any payee
-    // is accepted, but the asset-class binding below still applies.
+    // is accepted, but the asset binding still applies.
     let vault_arg = if expected_vault.is_empty() {
         None
     } else {
         Some(expected_vault)
     };
-    match find_payment_output_opt(unit_obj, vault_arg, ev.is_perp, perp_asset) {
-        Some((joint_amount_str, _asset)) => {
-            if ev.is_perp {
-                // For PERP, joint amount should equal ev.amount directly.
-                if joint_amount_str != ev.amount {
-                    return Err(SettleError::DepositContentMismatch);
-                }
-            } else {
-                // For base, joint amount is ev.amount + 10000 bounce fee;
-                // see `base_amount_matches` (fixtures post without the fee).
-                let ev_amt: i128 = ev
-                    .amount
-                    .parse()
-                    .map_err(|_| SettleError::DepositContentMismatch)?;
-                let joint_amt: i128 = joint_amount_str
-                    .parse()
-                    .map_err(|_| SettleError::DepositContentMismatch)?;
-                if !base_amount_matches(joint_amt, ev_amt) {
-                    return Err(SettleError::DepositContentMismatch);
-                }
-            }
+    let joint_amount_str = find_payment_output_opt(unit_obj, vault_arg, &origin)
+        .ok_or(SettleError::DepositContentMismatch)?;
+    if matches!(origin, AssetOrigin::ObyteBase) {
+        // For base, joint amount is ev.amount + 10000 bounce fee; see
+        // `base_amount_matches` (fixtures post without the fee).
+        let ev_amt: i128 = ev
+            .amount
+            .parse()
+            .map_err(|_| SettleError::DepositContentMismatch)?;
+        let joint_amt: i128 = joint_amount_str
+            .parse()
+            .map_err(|_| SettleError::DepositContentMismatch)?;
+        if !base_amount_matches(joint_amt, ev_amt) {
+            return Err(SettleError::DepositContentMismatch);
         }
-        None => return Err(SettleError::DepositContentMismatch),
+    } else if joint_amount_str != ev.amount {
+        // Asset payments carry the amount exactly (the fee rides in base).
+        return Err(SettleError::DepositContentMismatch);
     }
-    Ok((ev_bytes, ev.is_perp))
+    Ok((ev_bytes, op_asset))
 }
 
 pub fn verify_all(
     units: &[minuend_dag::Unit],
     evidences: &[DepositEvidence],
     expected_vault: &str,
-    perp_asset: &[u8; 32],
-) -> Result<HashMap<[u8; 32], bool>, SettleError> {
+    assets: &BTreeMap<AssetId, AssetInfo>,
+) -> Result<HashMap<[u8; 32], AssetId>, SettleError> {
     // Size gate
     let total_bytes: usize = evidences
         .iter()
@@ -248,22 +232,16 @@ pub fn verify_all(
         map.insert(ev.aa_unit.to_lowercase(), ev);
     }
 
-    let mut verified: HashMap<[u8; 32], bool> = HashMap::new();
+    let mut verified: HashMap<[u8; 32], AssetId> = HashMap::new();
 
     for u in units {
-        let is_deposit = matches!(u.op, Op::Deposit { .. } | Op::GovDeposit { .. });
-        if !is_deposit {
+        let Op::AssetDeposit { aa_unit, .. } = &u.op else {
             continue;
-        }
-        let op_aa_unit = match &u.op {
-            Op::Deposit { aa_unit, .. } => *aa_unit,
-            Op::GovDeposit { aa_unit, .. } => *aa_unit,
-            _ => unreachable!(),
         };
-        let hex_id = hex::encode(op_aa_unit);
+        let hex_id = hex::encode(aa_unit);
         let ev = map.get(&hex_id).ok_or(SettleError::DepositAnchorMissing)?;
-        let (bytes, is_perp) = verify_one(&u.op, ev, expected_vault, perp_asset)?;
-        verified.insert(bytes, is_perp);
+        let (bytes, asset) = verify_one(&u.op, ev, expected_vault, assets)?;
+        verified.insert(bytes, asset);
     }
 
     Ok(verified)

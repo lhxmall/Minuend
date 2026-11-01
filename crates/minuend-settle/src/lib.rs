@@ -3,7 +3,7 @@ use minuend_exec::Engine;
 use minuend_state::{verify_proof, MerkleProof};
 use minuend_types::{
     sha256, AccountId, Height, Seq, UnitId, Usd, ASSERTION_VERSION, BATCH_MAX_UNITS, CHAIN_ID,
-    PERP_ASSET, VAULT_AA_ADDRESS,
+    VAULT_AA_ADDRESS,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -44,8 +44,9 @@ pub fn expected_vault() -> String {
 pub struct DepositEvidence {
     /// Hex 64 — must equal unit_hash(joint).
     pub aa_unit: String,
-    /// false = base deposit, true = PERP deposit. Must match Op kind.
-    pub is_perp: bool,
+    /// Registry asset the joint paid (must equal the op's `asset`; the
+    /// registry's origin decides which Obyte asset the payment must carry).
+    pub asset: minuend_types::AssetId,
     /// Decimal string as it appears in vault ledger.
     pub amount: String,
     /// Obyte vault AA address that must be the payee.
@@ -187,29 +188,27 @@ pub enum SettleError {
 pub fn ops_element(unit_hex: &str, op: &minuend_dag::Op) -> String {
     use minuend_dag::Op::*;
     match op {
-        Deposit {
-            account, amount, ..
-        } => {
-            format!("d:{}:{}", hex::encode(account.0), amount)
-        }
-        GovDeposit {
-            account, amount, ..
-        } => {
-            format!("D:{}:{}", hex::encode(account.0), amount)
-        }
-        Withdraw {
+        AssetDeposit {
             account,
+            asset,
+            amount,
+            ..
+        } => {
+            format!("d:{}:{}:{}", hex::encode(account.0), asset.0, amount)
+        }
+        AssetWithdraw {
+            account,
+            asset,
             amount,
             nonce,
         } => {
-            format!("w:{}:{}:{}", hex::encode(account.0), amount, nonce)
-        }
-        GovWithdraw {
-            account,
-            amount,
-            nonce,
-        } => {
-            format!("W:{}:{}:{}", hex::encode(account.0), amount, nonce)
+            format!(
+                "w:{}:{}:{}:{}",
+                hex::encode(account.0),
+                asset.0,
+                amount,
+                nonce
+            )
         }
         Liquidate {
             caller,
@@ -292,7 +291,9 @@ impl Batch {
         // H2: gov-nonce WAL hits disk exactly here, at batch commit — not at
         // ingest. If the batch is abandoned, the buffered nonces are dropped
         // with it (nothing burned on uncommitted batches).
-        engine.flush_gov_wal().map_err(|_| SettleError::WalFlush)?;
+        engine
+            .flush_nonce_wal()
+            .map_err(|_| SettleError::WalFlush)?;
         // gap 11: persistence hooks fire on the production commit path only
         // (replay validators run store-less engines, where both are no-ops).
         // Best-effort per the design's failure-mode table: a failed snapshot
@@ -352,7 +353,7 @@ impl Batch {
     }
     /// One JSON string per applied unit: `{"u":unit,"t":trace,"o":ops,
     /// "c":counts,"l"?:leaves,"e"?:evidence}`. Include `e` iff
-    /// Deposit/GovDeposit with a matching
+    /// AssetDeposit with a matching
     /// evidence by `aa_unit`; omit `l` iff that unit's leaf-trace entry is
     /// empty.
     pub fn frames(&self) -> Vec<String> {
@@ -385,8 +386,7 @@ impl Batch {
                 }
             }
             let anchor: Option<[u8; 32]> = match &u.op {
-                minuend_dag::Op::Deposit { aa_unit, .. } => Some(*aa_unit),
-                minuend_dag::Op::GovDeposit { aa_unit, .. } => Some(*aa_unit),
+                minuend_dag::Op::AssetDeposit { aa_unit, .. } => Some(*aa_unit),
                 _ => None,
             };
             if let Some(a) = anchor {
@@ -507,14 +507,13 @@ impl Batch {
         if replay.state.state_root() != prev_root {
             return Err(SettleError::PrevMismatch);
         }
-        if self.units.iter().any(|u| {
-            matches!(
-                u.op,
-                minuend_dag::Op::Deposit { .. } | minuend_dag::Op::GovDeposit { .. }
-            )
-        }) {
+        if self
+            .units
+            .iter()
+            .any(|u| matches!(u.op, minuend_dag::Op::AssetDeposit { .. }))
+        {
             // H2: deposit anchors are no longer self-attested — every batch
-            // carrying Deposit/GovDeposit ops must present independently
+            // carrying AssetDeposit ops must present independently
             // verifiable evidence (joint pays the vault the claimed amount
             // in the claimed asset). Any failure maps to DepositEvidence.
             // Pre-deploy (empty expected vault) evidence checks skip when
@@ -524,21 +523,19 @@ impl Batch {
             if vault.is_empty() && !self.deposit_evidences.is_empty() {
                 return Err(SettleError::DepositEvidence);
             }
-            deposit_verify::verify_all(&self.units, &self.deposit_evidences, &vault, &PERP_ASSET)
-                .map_err(|_| SettleError::DepositEvidence)?;
+            deposit_verify::verify_all(
+                &self.units,
+                &self.deposit_evidences,
+                &vault,
+                &replay.state.assets,
+            )
+            .map_err(|_| SettleError::DepositEvidence)?;
         }
+        // The endorsement is keyed by asset, so an anchor that paid one
+        // asset can never credit another.
         for u in &self.units {
-            match &u.op {
-                minuend_dag::Op::Deposit { aa_unit, .. } => {
-                    replay.state.deposits_allowed.insert((*aa_unit, false));
-                }
-                // PERP deposits are backed by the same on-chain AA feed; the
-                // bool kind keeps a collateral endorsement from crediting
-                // PERP (and vice versa).
-                minuend_dag::Op::GovDeposit { aa_unit, .. } => {
-                    replay.state.deposits_allowed.insert((*aa_unit, true));
-                }
-                _ => {}
+            if let minuend_dag::Op::AssetDeposit { aa_unit, asset, .. } = &u.op {
+                replay.state.deposits_allowed.insert((*aa_unit, *asset));
             }
         }
         for u in &self.units {
@@ -1122,7 +1119,11 @@ mod tests {
     /// Build an evidence whose aa_unit is the real hash of `joint`; the
     /// payer is taken from the joint's first author (verify_one demands
     /// author == payer == op.addr).
-    fn evidence_from(joint: &serde_json::Value, amount: String, is_perp: bool) -> DepositEvidence {
+    fn evidence_from(
+        joint: &serde_json::Value,
+        amount: String,
+        asset: minuend_types::AssetId,
+    ) -> DepositEvidence {
         let h = obyte_hash::get_unit_hash(joint).unwrap();
         let payer = joint
             .get("authors")
@@ -1133,7 +1134,7 @@ mod tests {
             .to_string();
         DepositEvidence {
             aa_unit: hex::encode(h),
-            is_perp,
+            asset,
             amount,
             vault_address: crate::TEST_VAULT_ADDRESS.to_string(),
             payer,
@@ -1144,7 +1145,12 @@ mod tests {
     fn seed_batch() -> (Engine, Engine, Vec<UnitId>, [u8; 32], Vec<DepositEvidence>) {
         let mut eng = Engine::new();
         eng.state.deposits_allowed = (0u8..=255)
-            .flat_map(|b| [([b; 32], false), ([b; 32], true)])
+            .flat_map(|b| {
+                [
+                    ([b; 32], minuend_types::COLLATERAL_ASSET),
+                    ([b; 32], minuend_types::PERP_ASSET_ID),
+                ]
+            })
             .collect();
         eng.state
             .markets
@@ -1161,10 +1167,13 @@ mod tests {
         let a1: [u8; 32] = obyte_hash::get_unit_hash(&j1).unwrap();
         // The AA feed endorses exactly these unit hashes (arbitrary bytes, not
         // covered by the blanket [b; 32] preseed below).
-        eng.state.deposits_allowed.insert((a1, false));
+        eng.state
+            .deposits_allowed
+            .insert((a1, minuend_types::COLLATERAL_ASSET));
         let d1 = sign_unit(
             vec![g],
-            Op::Deposit {
+            Op::AssetDeposit {
+                asset: minuend_types::COLLATERAL_ASSET,
                 account: acct_of(&alice),
                 addr: test_addr(1),
                 amount: 10_000 * USD_SCALE as i128,
@@ -1176,10 +1185,13 @@ mod tests {
         eng.ingest(d1).unwrap();
         let j2 = payment_joint(2, 10_000 * USD_SCALE, None, &test_addr(2));
         let a2: [u8; 32] = obyte_hash::get_unit_hash(&j2).unwrap();
-        eng.state.deposits_allowed.insert((a2, false));
+        eng.state
+            .deposits_allowed
+            .insert((a2, minuend_types::COLLATERAL_ASSET));
         let d2 = sign_unit(
             vec![applied[0]],
-            Op::Deposit {
+            Op::AssetDeposit {
+                asset: minuend_types::COLLATERAL_ASSET,
                 account: acct_of(&bob),
                 addr: test_addr(2),
                 amount: 10_000 * USD_SCALE as i128,
@@ -1193,7 +1205,8 @@ mod tests {
         // ops/trace commitments with non-deposit ops).
         let wb = sign_unit(
             vec![applied[1]],
-            Op::Withdraw {
+            Op::AssetWithdraw {
+                asset: minuend_types::COLLATERAL_ASSET,
                 account: acct_of(&bob),
                 amount: 1_000 * USD_SCALE as i128,
                 nonce: 1,
@@ -1204,7 +1217,8 @@ mod tests {
         eng.ingest(wb).unwrap();
         let wa = sign_unit(
             vec![applied[2]],
-            Op::Withdraw {
+            Op::AssetWithdraw {
+                asset: minuend_types::COLLATERAL_ASSET,
                 account: acct_of(&alice),
                 amount: 2_000 * USD_SCALE as i128,
                 nonce: 1,
@@ -1214,8 +1228,16 @@ mod tests {
         applied.push(unit_id(&wa));
         eng.ingest(wa).unwrap();
         let evidences = vec![
-            evidence_from(&j1, (10_000 * USD_SCALE as i128).to_string(), false),
-            evidence_from(&j2, (10_000 * USD_SCALE as i128).to_string(), false),
+            evidence_from(
+                &j1,
+                (10_000 * USD_SCALE as i128).to_string(),
+                minuend_types::COLLATERAL_ASSET,
+            ),
+            evidence_from(
+                &j2,
+                (10_000 * USD_SCALE as i128).to_string(),
+                minuend_types::COLLATERAL_ASSET,
+            ),
         ];
         (eng, pre, applied, prev_root, evidences)
     }
@@ -1421,13 +1443,18 @@ mod tests {
 
     #[test]
     fn unbacked_gov_deposit_bounces() {
-        // A GovDeposit whose aa_unit was never posted on-chain bounces exactly
+        // A PERP AssetDeposit whose aa_unit was never posted on-chain bounces exactly
         // like a collateral Deposit instead of crediting PERP.
         let mut eng = Engine::new();
         // NOTE: deliberately NOT endorsing [0; 32] — the test asserts the
-        // unbacked GovDeposit bounce path.
+        // unbacked PERP AssetDeposit bounce path.
         eng.state.deposits_allowed = (1u8..=255)
-            .flat_map(|b| [([b; 32], false), ([b; 32], true)])
+            .flat_map(|b| {
+                [
+                    ([b; 32], minuend_types::COLLATERAL_ASSET),
+                    ([b; 32], minuend_types::PERP_ASSET_ID),
+                ]
+            })
             .collect();
         eng.state
             .markets
@@ -1436,7 +1463,8 @@ mod tests {
         let alice = acct_of(&sk(1));
         let d = sign_unit(
             vec![g],
-            Op::Deposit {
+            Op::AssetDeposit {
+                asset: minuend_types::COLLATERAL_ASSET,
                 account: alice,
                 addr: test_addr(1),
                 amount: 10_000 * USD_SCALE as i128,
@@ -1448,7 +1476,8 @@ mod tests {
         eng.ingest(d).unwrap();
         let gov = sign_unit(
             vec![did],
-            Op::GovDeposit {
+            Op::AssetDeposit {
+                asset: minuend_types::PERP_ASSET_ID,
                 account: alice,
                 addr: test_addr(1),
                 amount: 5_000,
@@ -1469,7 +1498,7 @@ mod tests {
 
     #[test]
     fn gov_deposit_replay_requires_carried_unit() {
-        // The validator injects aa_units ONLY from GovDeposit units the batch
+        // The validator injects aa_units ONLY from PERP AssetDeposit units the batch
         // actually carries. Strip the unit and the claimed PERP credit is no
         // longer reproducible: validate_against must fail.
         let (mut eng, mut pre, mut applied, prev_root, mut evidences) = seed_batch();
@@ -1482,12 +1511,19 @@ mod tests {
             &test_addr(1),
         );
         let ga: [u8; 32] = obyte_hash::get_unit_hash(&gj).unwrap();
-        evidences.push(evidence_from(&gj, 5_000.to_string(), true));
+        evidences.push(evidence_from(
+            &gj,
+            5_000.to_string(),
+            minuend_types::PERP_ASSET_ID,
+        ));
         // Production side: the AA feed endorsed this PERP unit too.
-        eng.state.deposits_allowed.insert((ga, true));
+        eng.state
+            .deposits_allowed
+            .insert((ga, minuend_types::PERP_ASSET_ID));
         let gov = sign_unit(
             vec![*applied.last().unwrap()],
-            Op::GovDeposit {
+            Op::AssetDeposit {
+                asset: minuend_types::PERP_ASSET_ID,
                 account: alice,
                 addr: test_addr(1),
                 amount: 5_000,
@@ -1609,12 +1645,15 @@ mod tests {
             .insert(BTC_USD, minuend_types::genesis_params());
         let j = payment_joint(9, 5_000_000_000, None, &test_addr(4));
         let a: [u8; 32] = obyte_hash::get_unit_hash(&j).unwrap();
-        eng.state.deposits_allowed.insert((a, false));
+        eng.state
+            .deposits_allowed
+            .insert((a, minuend_types::COLLATERAL_ASSET));
         let pre = eng.clone();
         let secret = sk(4);
         let d = sign_unit(
             vec![genesis_id()],
-            Op::Deposit {
+            Op::AssetDeposit {
+                asset: minuend_types::COLLATERAL_ASSET,
                 account: acct_of(&secret),
                 addr: test_addr(4),
                 amount: 5_000_000_000,
@@ -1624,7 +1663,11 @@ mod tests {
         );
         let id = unit_id(&d);
         eng.ingest(d.clone()).unwrap();
-        let ev = evidence_from(&j, 5_000_000_000i128.to_string(), false);
+        let ev = evidence_from(
+            &j,
+            5_000_000_000i128.to_string(),
+            minuend_types::COLLATERAL_ASSET,
+        );
         (eng, pre, d, id, ev)
     }
 
@@ -1686,12 +1729,15 @@ mod tests {
         let wrong_asset = hex::encode([7u8; 32]); // != PERP_ASSET ([0u8;32])
         let j = payment_joint(8, 5_000, Some(&wrong_asset), &test_addr(5));
         let a: [u8; 32] = obyte_hash::get_unit_hash(&j).unwrap();
-        eng.state.deposits_allowed.insert((a, true));
+        eng.state
+            .deposits_allowed
+            .insert((a, minuend_types::PERP_ASSET_ID));
         let pre = eng.clone();
         let secret = sk(5);
         let g = sign_unit(
             vec![genesis_id()],
-            Op::GovDeposit {
+            Op::AssetDeposit {
+                asset: minuend_types::PERP_ASSET_ID,
                 account: acct_of(&secret),
                 addr: test_addr(5),
                 amount: 5_000,
@@ -1702,10 +1748,88 @@ mod tests {
         let id = unit_id(&g);
         eng.ingest(g).unwrap();
         let mut batch = Batch::from_applied(&pre.state, &mut eng, &[id]).unwrap();
-        batch.deposit_evidences = vec![evidence_from(&j, 5_000i128.to_string(), true)];
+        batch.deposit_evidences = vec![evidence_from(
+            &j,
+            5_000i128.to_string(),
+            minuend_types::PERP_ASSET_ID,
+        )];
         assert_eq!(
             batch.validate_against(pre.state.state_root(), &mut pre.clone()),
             Err(SettleError::DepositEvidence)
+        );
+    }
+
+    #[test]
+    fn asset_ops_descriptors_carry_the_asset() {
+        let a = AccountId([0xab; 32]);
+        let hexa = hex::encode(a.0);
+        let d = Op::AssetDeposit {
+            account: a,
+            asset: minuend_types::PERP_ASSET_ID,
+            addr: test_addr(1),
+            amount: 42,
+            aa_unit: [1; 32],
+        };
+        assert_eq!(ops_element("ff", &d), format!("d:{hexa}:1:42"));
+        let w = Op::AssetWithdraw {
+            account: a,
+            asset: COLLATERAL_ASSET,
+            amount: 7,
+            nonce: 9,
+        };
+        assert_eq!(ops_element("ff", &w), format!("w:{hexa}:0:7:9"));
+    }
+
+    #[test]
+    fn evidence_asset_must_match_op_asset() {
+        // A base payment declared as collateral, but the op claims PERP.
+        let secret = sk(4);
+        let j = payment_joint(9, 5_000, None, &test_addr(4));
+        let a: [u8; 32] = obyte_hash::get_unit_hash(&j).unwrap();
+        let ev = evidence_from(&j, 5_000i128.to_string(), COLLATERAL_ASSET);
+        let mk = |asset| {
+            sign_unit(
+                vec![genesis_id()],
+                Op::AssetDeposit {
+                    asset,
+                    account: acct_of(&secret),
+                    addr: test_addr(4),
+                    amount: 5_000,
+                    aa_unit: a,
+                },
+                &secret,
+            )
+        };
+        let reg = minuend_types::genesis_assets();
+        assert_eq!(
+            deposit_verify::verify_all(
+                &[mk(minuend_types::PERP_ASSET_ID)],
+                std::slice::from_ref(&ev),
+                crate::TEST_VAULT_ADDRESS,
+                &reg
+            ),
+            Err(SettleError::DepositKindMismatch)
+        );
+        // Matching asset verifies and reports the asset it endorsed.
+        let ok = deposit_verify::verify_all(
+            &[mk(COLLATERAL_ASSET)],
+            std::slice::from_ref(&ev),
+            crate::TEST_VAULT_ADDRESS,
+            &reg,
+        )
+        .unwrap();
+        assert_eq!(ok.get(&a), Some(&COLLATERAL_ASSET));
+        // Evidence naming an unregistered asset never verifies.
+        let mut ghost = ev.clone();
+        ghost.asset = minuend_types::AssetId(99);
+        assert_eq!(
+            deposit_verify::verify_all(
+                &[mk(minuend_types::AssetId(99))],
+                &[ghost],
+                crate::TEST_VAULT_ADDRESS,
+                &reg
+            ),
+            Err(SettleError::DepositKindMismatch)
         );
     }
 
@@ -1716,12 +1840,13 @@ mod tests {
         let secret = sk(3);
         let j = payment_joint(6, 5_000, None, &test_addr(6));
         let a: [u8; 32] = obyte_hash::get_unit_hash(&j).unwrap();
-        let mut ev = evidence_from(&j, 5_000i128.to_string(), false);
+        let mut ev = evidence_from(&j, 5_000i128.to_string(), minuend_types::COLLATERAL_ASSET);
         assert_eq!(ev.payer, test_addr(6));
         ev.payer = "SOMEBODYELSE".to_string(); // != authors[0].address
         let u = sign_unit(
             vec![genesis_id()],
-            Op::Deposit {
+            Op::AssetDeposit {
+                asset: minuend_types::COLLATERAL_ASSET,
                 account: acct_of(&secret),
                 addr: test_addr(6),
                 amount: 5_000,
@@ -1734,15 +1859,16 @@ mod tests {
                 &[u],
                 &[ev],
                 crate::TEST_VAULT_ADDRESS,
-                &minuend_types::PERP_ASSET
+                &minuend_types::genesis_assets()
             ),
             Err(SettleError::DepositContentMismatch)
         );
         // payer == authors[0] but != the sidechain op's addr: rejected too.
-        let ev2 = evidence_from(&j, 5_000i128.to_string(), false);
+        let ev2 = evidence_from(&j, 5_000i128.to_string(), minuend_types::COLLATERAL_ASSET);
         let u2 = sign_unit(
             vec![genesis_id()],
-            Op::Deposit {
+            Op::AssetDeposit {
+                asset: minuend_types::COLLATERAL_ASSET,
                 account: acct_of(&secret),
                 addr: test_addr(7),
                 amount: 5_000,
@@ -1755,7 +1881,7 @@ mod tests {
                 &[u2],
                 &[ev2],
                 crate::TEST_VAULT_ADDRESS,
-                &minuend_types::PERP_ASSET
+                &minuend_types::genesis_assets()
             ),
             Err(SettleError::DepositContentMismatch)
         );
@@ -1768,13 +1894,16 @@ mod tests {
         // and a batch carrying the second credit cannot validate.
         let mut eng = Engine::new();
         let anchor = [42u8; 32];
-        eng.state.deposits_allowed.insert((anchor, false));
+        eng.state
+            .deposits_allowed
+            .insert((anchor, minuend_types::COLLATERAL_ASSET));
         let pre = eng.clone();
         let secret = sk(2);
         let alice = acct_of(&secret);
         let d1 = sign_unit(
             vec![genesis_id()],
-            Op::Deposit {
+            Op::AssetDeposit {
+                asset: minuend_types::COLLATERAL_ASSET,
                 account: alice,
                 addr: test_addr(2),
                 amount: 5_000_000,
@@ -1793,10 +1922,13 @@ mod tests {
         assert!(eng.state.seen_aa_units.is_empty());
         assert!(eng.state.deposits_allowed.is_empty());
         // The on-chain feed still shows the payment: re-endorse and retry.
-        eng.state.deposits_allowed.insert((anchor, false));
+        eng.state
+            .deposits_allowed
+            .insert((anchor, minuend_types::COLLATERAL_ASSET));
         let d2 = sign_unit(
             vec![id1],
-            Op::Deposit {
+            Op::AssetDeposit {
+                asset: minuend_types::COLLATERAL_ASSET,
                 account: alice,
                 addr: test_addr(2),
                 amount: 5_000_000,
@@ -1931,7 +2063,12 @@ mod tests {
         let build = || -> (Engine, Engine, Vec<UnitId>, Vec<DepositEvidence>) {
             let mut eng = Engine::new();
             eng.state.deposits_allowed = (0u8..=255)
-                .flat_map(|b| [([b; 32], false), ([b; 32], true)])
+                .flat_map(|b| {
+                    [
+                        ([b; 32], minuend_types::COLLATERAL_ASSET),
+                        ([b; 32], minuend_types::PERP_ASSET_ID),
+                    ]
+                })
                 .collect();
             eng.state
                 .markets
@@ -1941,12 +2078,19 @@ mod tests {
             let acct = acct_of(&secret);
             let j = payment_joint(7, 10_000 * USD_SCALE, None, &test_addr(6));
             let a: [u8; 32] = obyte_hash::get_unit_hash(&j).unwrap();
-            let ev = evidence_from(&j, (10_000 * USD_SCALE as i128).to_string(), false);
-            eng.state.deposits_allowed.insert((a, false));
+            let ev = evidence_from(
+                &j,
+                (10_000 * USD_SCALE as i128).to_string(),
+                minuend_types::COLLATERAL_ASSET,
+            );
+            eng.state
+                .deposits_allowed
+                .insert((a, minuend_types::COLLATERAL_ASSET));
             let pre = eng.clone();
             let d = sign_unit(
                 vec![g],
-                Op::Deposit {
+                Op::AssetDeposit {
+                    asset: minuend_types::COLLATERAL_ASSET,
                     account: acct,
                     addr: test_addr(6),
                     amount: 10_000 * USD_SCALE as i128,
@@ -1958,7 +2102,8 @@ mod tests {
             eng.ingest(d).unwrap();
             let w = sign_unit(
                 vec![did],
-                Op::Withdraw {
+                Op::AssetWithdraw {
+                    asset: minuend_types::COLLATERAL_ASSET,
                     account: acct,
                     amount: 100 * USD_SCALE as i128,
                     nonce: 1,
@@ -2053,7 +2198,8 @@ mod tests {
             let acct = acct_of(&secret);
             let d = sign_unit(
                 vec![g],
-                Op::Deposit {
+                Op::AssetDeposit {
+                    asset: minuend_types::COLLATERAL_ASSET,
                     account: acct,
                     addr: test_addr(6),
                     amount: 10_000 * USD_SCALE as i128,
@@ -2062,7 +2208,9 @@ mod tests {
                 &secret,
             );
             let did = unit_id(&d);
-            eng.state.deposits_allowed.insert(([6u8; 32], false));
+            eng.state
+                .deposits_allowed
+                .insert(([6u8; 32], minuend_types::COLLATERAL_ASSET));
             eng.ingest(d).unwrap();
             // Bond an oracle, then queue it for unbonding at a low height so
             // the very next batch commit is past due.

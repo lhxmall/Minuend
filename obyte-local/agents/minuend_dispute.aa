@@ -22,8 +22,7 @@
 	//   pos:{acct_hex_64}:{market}:{qty_signed}:{entry}
 	//   meta:{market}:{tick}:{im}:{mm}:{taker_fee}:{keeper}:{delisted}:{mark}
 	// Op descriptors (crates/minuend-settle/src/lib.rs ops_element):
-	//   d:{acct}:{amount}   D:{acct}:{amount}
-	//   w:{acct}:{amount}:{nonce}   W:{acct}:{amount}:{nonce}
+	//   d:{acct}:{asset}:{amount}   w:{acct}:{asset}:{amount}:{nonce}
 	//   L:{caller}:{target}:{market}   x:{unit_hex} (everything else)
 	// Empty-sentinel wit root (obyte_merkle::root(["empty"]), pinned by the
 	// Rust unit test): Lhz6grA1wmy7va5jLOoHBRTri3c/YWqur2aOLwvo8Q0=
@@ -68,8 +67,8 @@
 				]
 			},
 			{
-				// P-deposit / P-withdraw (and PERP gov variants D:/W:): the
-				// proven post balance of the op's asset disagrees with op math.
+				// P-deposit / P-withdraw (any asset): the proven post balance
+				// of the op's asset disagrees with op math.
 				if: "{trigger.data.pred == 'deposit' OR trigger.data.pred == 'withdraw'}",
 				init: "{
 					$h = trigger.data.height;
@@ -99,12 +98,7 @@
 						OR !is_valid_merkle_proof($op, trigger.data.ops_proof))
 						bounce('bad ops proof');
 					$deposit = trigger.data.pred == 'deposit';
-					$lo = $deposit ? 'd:' : 'w:';
-					$up = $deposit ? 'D:' : 'W:';
-					if (!starts_with($op, $lo) AND !starts_with($op, $up)) bounce('no fraud');
-					// #37-5: gov ops (D:/W:) move PERP (asset 1), never
-					// collateral (asset 0): judge them on the asset-1 leaf.
-					$gov = starts_with($op, 'D:') OR starts_with($op, 'W:');
+					if (!starts_with($op, $deposit ? 'd:' : 'w:')) bounce('no fraud');
 					// Pre-wit anchor: k==0 -> previous height's committed root
 					// (height 1 -> empty sentinel); k>0 -> trace membership at
 					// k-1 proves the pre state.
@@ -130,21 +124,24 @@
 						OR !is_valid_merkle_proof($post_wit, trigger.data.post_proof))
 						bounce('bad post proof');
 					$acct = substring($op, 2, 64);
-					// op = 'd:' || 64-hex || ':' || amount[:nonce]; the colon
-					// after the hex sits at index 66, so start the tail there.
-					// substring(s, start, length): length caps at the rest.
-					$tail = substring($op, 66, length($op));
-					// tail = ':' || amount[:nonce]. ocore's index_of has no
-					// start arg, so drop the leading colon first, then cut at
-					// the next colon (withdraw/gov) or take the remainder.
-					$amt = substring($tail, 1, length($tail));
+					// op = 'd:' || 64-hex || ':' || asset || ':' || amount
+					// [|| ':' || nonce]; the colon after the hex sits at index
+					// 66. ocore's index_of has no start arg, so cut one field
+					// at a time: drop the colon, take the asset up to the
+					// next colon, then the amount up to the next (withdraw
+					// nonce) or the end. substring(s, start, length): length
+					// caps at the rest.
+					$rest = substring($op, 67, length($op));
+					$c1 = index_of($rest, ':');
+					if ($c1 < 1) bounce('no fraud');
+					$asset = substring($rest, 0, $c1);
+					$amt = substring($rest, $c1 + 1, length($rest));
 					$next = index_of($amt, ':');
 					$amount = substring($amt, 0, $next < 0 ? length($amt) : $next);
 					// Multi-asset leaves: bal:{acct}:{asset}:{balance}:{W},
-					// one per asset. Gov ops (D:/W:) move asset 1 (PERP),
-					// d:/w: move asset 0 (collateral); the predicate reads
-					// only the leaf of the asset the op touches.
-					$pfx = 'bal:' || $acct || ':' || ($gov ? '1' : '0') || ':';
+					// one per asset; the predicate reads only the leaf of the
+					// asset the op names.
+					$pfx = 'bal:' || $acct || ':' || $asset || ':';
 					$plen = length($pfx);
 					if (typeof($post_leaf) == 'boolean' OR typeof($post_wit) == 'boolean'
 						OR !is_valid_merkle_proof($post_leaf, trigger.data.post_leaf_proof)

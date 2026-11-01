@@ -1,10 +1,10 @@
-//! Append-only write-ahead log for `ChainState.seen_gov_nonces`.
+//! Append-only write-ahead log for `ChainState.withdraw_nonces`.
 //!
-//! The gov-withdraw nonce watermark is the only dedup structure with no
+//! The withdraw nonce watermark (`AssetWithdraw`, every asset) is the only dedup structure with no
 //! height window (it is a monotonic per-account watermark), so pruning never
 //! shrinks it — but it lives in RAM, and a node restart from an older
 //! snapshot rewinds it, re-opening a replay hole. This journal closes that
-//! gap: every applied `GovWithdraw` appends one record (fsynced) BEFORE the
+//! gap: every applied `AssetWithdraw` appends one record (fsynced) BEFORE the
 //! in-memory watermark advances; on restart the journal replays over the
 //! snapshot with max-merge, so records are idempotent.
 //!

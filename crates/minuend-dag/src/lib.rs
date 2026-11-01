@@ -1,22 +1,29 @@
 use ed25519_dalek::{Signature, VerifyingKey};
 use minuend_types::{
-    account_id_from_pubkey, sha256, AccountId, MarketId, Price, UnitId, Usd, MAX_PARENTS,
-    UPDATE_EXTERNAL_PRICE_TAG,
+    account_id_from_pubkey, sha256, AccountId, AssetId, MarketId, Price, UnitId, Usd,
+    ASSET_DEPOSIT_TAG, ASSET_WITHDRAW_TAG, MAX_PARENTS, UPDATE_EXTERNAL_PRICE_TAG,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Op {
-    Deposit {
+    /// Deposit of a registered vault-held asset, mirrored from the vault
+    /// AA. `aa_unit` is the Obyte unit that paid the vault (replay-
+    /// protected); `amount` is in the asset's ledger units (> 0).
+    AssetDeposit {
         account: AccountId,
+        asset: AssetId,
         /// Obyte withdrawal address bound to this deposit (leaf-key domain).
         addr: String,
         amount: Usd,
         aa_unit: [u8; 32],
     },
-    Withdraw {
+    /// Merkle-proof withdrawal of `asset` via the vault AA. `nonce` is a
+    /// strictly increasing per-account watermark shared by every asset.
+    AssetWithdraw {
         account: AccountId,
+        asset: AssetId,
         amount: Usd,
         nonce: u64,
     },
@@ -26,21 +33,6 @@ pub enum Op {
         oracle: AccountId,
         market: MarketId,
         price: Price,
-    },
-    /// Deposit of the PERP governance asset, mirrored from the vault AA.
-    /// `aa_unit` is the AA unit that paid the asset; replay-protected.
-    GovDeposit {
-        account: AccountId,
-        /// Obyte withdrawal address bound to this deposit (leaf-key domain).
-        addr: String,
-        amount: u128,
-        aa_unit: [u8; 32],
-    },
-    /// Merkle-proof withdrawal of PERP via the vault AA.
-    GovWithdraw {
-        account: AccountId,
-        amount: u128,
-        nonce: u64,
     },
     /// On-chain parameter proposal for `market`; `key` is a `ParamKey` u8.
     CreateProposal {
@@ -110,7 +102,7 @@ pub enum DagError {
     RetryMismatch,
 }
 
-/// Hard cap on the Obyte withdrawal address bound by Deposit/GovDeposit ops.
+/// Hard cap on the Obyte withdrawal address bound by AssetDeposit ops.
 /// Enforced before signature checks so even the orphan-buffer path rejects
 /// oversized payloads.
 pub const MAX_ADDR_LEN: usize = 128;
@@ -139,26 +131,30 @@ pub fn canonical_bytes(unit: &Unit) -> Vec<u8> {
 /// Op payload encoding used by `canonical_bytes`: tag byte followed by the op's fields in fixed wire order.
 fn encode_op(b: &mut Vec<u8>, op: &Op) {
     match op {
-        Op::Deposit {
+        Op::AssetDeposit {
             account,
+            asset,
             addr,
             amount,
             aa_unit,
         } => {
-            b.push(3);
+            b.push(ASSET_DEPOSIT_TAG);
             b.extend_from_slice(&account.0);
+            b.extend_from_slice(&asset.0.to_le_bytes());
             b.extend_from_slice(&amount.to_le_bytes());
             b.extend_from_slice(aa_unit);
             b.extend_from_slice(&(addr.len() as u32).to_le_bytes());
             b.extend_from_slice(addr.as_bytes());
         }
-        Op::Withdraw {
+        Op::AssetWithdraw {
             account,
+            asset,
             amount,
             nonce,
         } => {
-            b.push(4);
+            b.push(ASSET_WITHDRAW_TAG);
             b.extend_from_slice(&account.0);
+            b.extend_from_slice(&asset.0.to_le_bytes());
             b.extend_from_slice(&amount.to_le_bytes());
             b.extend_from_slice(&nonce.to_le_bytes());
         }
@@ -171,29 +167,6 @@ fn encode_op(b: &mut Vec<u8>, op: &Op) {
             b.extend_from_slice(&oracle.0);
             b.extend_from_slice(&market.0.to_le_bytes());
             b.extend_from_slice(&price.to_le_bytes());
-        }
-        Op::GovDeposit {
-            account,
-            addr,
-            amount,
-            aa_unit,
-        } => {
-            b.push(8);
-            b.extend_from_slice(&account.0);
-            b.extend_from_slice(&amount.to_le_bytes());
-            b.extend_from_slice(aa_unit);
-            b.extend_from_slice(&(addr.len() as u32).to_le_bytes());
-            b.extend_from_slice(addr.as_bytes());
-        }
-        Op::GovWithdraw {
-            account,
-            amount,
-            nonce,
-        } => {
-            b.push(9);
-            b.extend_from_slice(&account.0);
-            b.extend_from_slice(&amount.to_le_bytes());
-            b.extend_from_slice(&nonce.to_le_bytes());
         }
         Op::CreateProposal {
             creator,
@@ -326,10 +299,9 @@ impl SigVerifier {
 fn account_matches(unit: &Unit) -> bool {
     let expected = account_id_from_pubkey(&unit.pubkey);
     match &unit.op {
-        Op::Deposit { account, .. }
-        | Op::Withdraw { account, .. }
-        | Op::GovDeposit { account, .. }
-        | Op::GovWithdraw { account, .. } => *account == expected,
+        Op::AssetDeposit { account, .. } | Op::AssetWithdraw { account, .. } => {
+            *account == expected
+        }
         Op::StakeOracle { account } | Op::UnstakeOracle { account } => *account == expected,
         Op::SlashOracle { challenger, .. } => *challenger == expected,
         Op::UpdateExternalPrice { source, .. } => *source == expected,
@@ -456,10 +428,10 @@ impl Dag {
             return Err(DagError::TooManyParents);
         }
         // Address-length gate BEFORE signature verification / buffering: a
-        // Deposit/GovDeposit with an oversized withdrawal addr must be
+        // AssetDeposit with an oversized withdrawal addr must be
         // rejected on every path, including the orphan buffer.
         match &unit.op {
-            Op::Deposit { addr, .. } | Op::GovDeposit { addr, .. } if addr.len() > MAX_ADDR_LEN => {
+            Op::AssetDeposit { addr, .. } if addr.len() > MAX_ADDR_LEN => {
                 return Err(DagError::AddrTooLong);
             }
             _ => {}
@@ -696,7 +668,8 @@ mod tests {
         );
         sign_unit(
             parents,
-            Op::Deposit {
+            Op::AssetDeposit {
+                asset: minuend_types::COLLATERAL_ASSET,
                 account,
                 addr: test_addr(aa),
                 amount: USD_SCALE as i128,
@@ -772,7 +745,8 @@ mod tests {
         );
         let u = sign_unit(
             vec![g, g, g],
-            Op::Deposit {
+            Op::AssetDeposit {
+                asset: minuend_types::COLLATERAL_ASSET,
                 account,
                 addr: test_addr(1),
                 amount: 1,
@@ -786,7 +760,8 @@ mod tests {
         ));
         let u2 = sign_unit(
             vec![],
-            Op::Deposit {
+            Op::AssetDeposit {
+                asset: minuend_types::COLLATERAL_ASSET,
                 account,
                 addr: test_addr(2),
                 amount: 1,
@@ -857,7 +832,8 @@ mod tests {
         let mk = |addr: String| {
             sign_unit(
                 vec![genesis_id()],
-                Op::GovDeposit {
+                Op::AssetDeposit {
+                    asset: minuend_types::PERP_ASSET_ID,
                     account,
                     addr,
                     amount: 7,
@@ -884,7 +860,8 @@ mod tests {
         let long = "A".repeat(129);
         let u = sign_unit(
             vec![genesis_id()],
-            Op::Deposit {
+            Op::AssetDeposit {
+                asset: minuend_types::COLLATERAL_ASSET,
                 account,
                 addr: long.clone(),
                 amount: 1,
@@ -893,10 +870,11 @@ mod tests {
             &sk(6),
         );
         assert_eq!(dag_insert_check(u), Err(DagError::AddrTooLong));
-        // GovDeposit is bound by the same cap.
+        // PERP AssetDeposit is bound by the same cap.
         let ug = sign_unit(
             vec![genesis_id()],
-            Op::GovDeposit {
+            Op::AssetDeposit {
+                asset: minuend_types::PERP_ASSET_ID,
                 account,
                 addr: long,
                 amount: 1,
@@ -908,7 +886,8 @@ mod tests {
         // Boundary: exactly 128 chars is legal.
         let ok = sign_unit(
             vec![genesis_id()],
-            Op::Deposit {
+            Op::AssetDeposit {
+                asset: minuend_types::COLLATERAL_ASSET,
                 account,
                 addr: "A".repeat(MAX_ADDR_LEN),
                 amount: 1,
@@ -942,7 +921,8 @@ mod tests {
         );
         let impostor = sign_unit(
             vec![fake],
-            Op::Deposit {
+            Op::AssetDeposit {
+                asset: minuend_types::COLLATERAL_ASSET,
                 account,
                 addr: test_addr(1),
                 amount: 2 * USD_SCALE as i128,

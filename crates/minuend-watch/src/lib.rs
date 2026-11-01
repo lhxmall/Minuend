@@ -483,7 +483,8 @@ mod tests {
 
         let ask = sign_unit(
             vec![tip],
-            Op::Withdraw {
+            Op::AssetWithdraw {
+                asset: minuend_types::COLLATERAL_ASSET,
                 account: bob_id,
                 amount: 1_000 * USD_SCALE as i128,
                 nonce: 1,
@@ -496,7 +497,8 @@ mod tests {
 
         let bid = sign_unit(
             vec![tip],
-            Op::Withdraw {
+            Op::AssetWithdraw {
+                asset: minuend_types::COLLATERAL_ASSET,
                 account: alice_id,
                 amount: 1_000 * USD_SCALE as i128,
                 nonce: 1,

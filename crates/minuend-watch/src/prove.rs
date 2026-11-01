@@ -72,11 +72,11 @@ pub fn build_proof(
             return None;
         }
         let op = batch.ops.get(k)?.clone();
-        if op.starts_with("d:") || op.starts_with("D:") {
+        if op.starts_with("d:") {
             if let Some(p) = deposit_proof(batch, k, &op, &pre_leaves, true) {
                 return Some(p);
             }
-        } else if op.starts_with("w:") || op.starts_with("W:") {
+        } else if op.starts_with("w:") {
             if let Some(p) = deposit_proof(batch, k, &op, &pre_leaves, false) {
                 return Some(p);
             }
@@ -111,19 +111,17 @@ fn deposit_proof(
     pre_leaves: &[String],
     is_deposit: bool,
 ) -> Option<BuiltProof> {
-    // Parse op: d:{acct}:{amount} (3 parts) or w:{acct}:{amount}:{nonce}.
+    // Parse op: d:{acct}:{asset}:{amount} or w:{acct}:{asset}:{amount}:{nonce}.
     let parts: Vec<&str> = op.split(':').collect();
-    if parts.len() < 3 {
+    if parts.len() < 4 {
         return None;
     }
     let acct_hex = parts[1].to_string();
-    let amount: i128 = parts[2].parse().ok()?;
-    // Gov ops (D:/W:) move asset 1 (PERP), plain d:/w: move asset 0 —
-    // each asset has its own `bal:{acct}:{asset}:{balance}:{W}` leaf, so
+    let asset: u32 = parts[2].parse().ok()?;
+    let amount: i128 = parts[3].parse().ok()?;
+    // Each asset has its own `bal:{acct}:{asset}:{balance}:{W}` leaf, so
     // the predicate only ever reads the one leaf the op touches (mirrors
     // the dispute AA arm).
-    let is_gov = op.starts_with("D:") || op.starts_with("W:");
-    let asset = if is_gov { 1 } else { 0 };
     let key = format!("bal:{acct_hex}:{asset}:");
     // Fresh row: no pre leaf — pre balance is 0, and the AA takes the
     // pre_absent non-membership geometry over the sorted pre leaves.
@@ -276,7 +274,8 @@ mod tests {
         let aa = [9u8; 32];
         let u = sign_unit(
             vec![g],
-            Op::Deposit {
+            Op::AssetDeposit {
+                asset: minuend_types::COLLATERAL_ASSET,
                 account: acct,
                 addr: test_addr(),
                 amount: 100,
@@ -286,7 +285,9 @@ mod tests {
         );
         let id = unit_id(&u);
         let mut eng = Engine::new();
-        eng.state.deposits_allowed.insert((aa, false));
+        eng.state
+            .deposits_allowed
+            .insert((aa, minuend_types::COLLATERAL_ASSET));
         eng.ingest(u).unwrap();
         let prev = minuend_state::ChainState::new();
         let mut eng2 = eng.clone();
@@ -314,7 +315,8 @@ mod tests {
         let aa = [9u8; 32];
         let u = sign_unit(
             vec![g],
-            Op::Deposit {
+            Op::AssetDeposit {
+                asset: minuend_types::COLLATERAL_ASSET,
                 account: acct,
                 addr: test_addr(),
                 amount: 100,
@@ -324,7 +326,9 @@ mod tests {
         );
         let id = unit_id(&u);
         let mut eng = Engine::new();
-        eng.state.deposits_allowed.insert((aa, false));
+        eng.state
+            .deposits_allowed
+            .insert((aa, minuend_types::COLLATERAL_ASSET));
         eng.ingest(u).unwrap();
         let prev = minuend_state::ChainState::new();
         let mut eng2 = eng.clone();
@@ -348,7 +352,8 @@ mod tests {
         let aa = [9u8; 32];
         let u = sign_unit(
             vec![g],
-            Op::Deposit {
+            Op::AssetDeposit {
+                asset: minuend_types::COLLATERAL_ASSET,
                 account: acct,
                 addr: test_addr(),
                 amount: 100,
@@ -358,7 +363,9 @@ mod tests {
         );
         let id = unit_id(&u);
         let mut eng = Engine::new();
-        eng.state.deposits_allowed.insert((aa, false));
+        eng.state
+            .deposits_allowed
+            .insert((aa, minuend_types::COLLATERAL_ASSET));
         eng.ingest(u).unwrap();
         let prev = minuend_state::ChainState::new();
         let mut eng2 = eng.clone();
@@ -366,7 +373,10 @@ mod tests {
         let mut replay = Engine::new();
         // Replay on a fresh engine at genesis prev root: the deposit
         // replays honestly, no divergence.
-        replay.state.deposits_allowed.insert((aa, false));
+        replay
+            .state
+            .deposits_allowed
+            .insert((aa, minuend_types::COLLATERAL_ASSET));
         assert!(build_proof(&batch, &mut replay, &[], 0).is_none());
     }
 }

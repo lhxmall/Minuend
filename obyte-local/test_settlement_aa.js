@@ -352,7 +352,7 @@ async function main() {
   // All proofs are real merkle.getMerkleProof paths. post_wit commits a
   // single-leaf post tree [postLeaf]; pre leaves prove in GENESIS_LEAVES.
   const acct = DEP_ACCT;
-  const opD = "d:" + acct + ":100000";
+  const opD = "d:" + acct + ":0:100000";
   const preLeaf = DEP_PRE;
   const postLeaf = `bal:${acct}:0:1100000:0`;
   const OPS1 = pad2([opD], "ops1");
@@ -575,7 +575,7 @@ async function main() {
   // the da_unit header nails the real package hashes + data_root. The fraud
   // verdict proves the multi-package DA reveal feeds the same predicate path
   // as single-package inline.
-  const PKG_OP = "d:" + DEP_ACCT + ":100000";
+  const PKG_OP = "d:" + DEP_ACCT + ":0:100000";
   const PKG_OPS = pad2([PKG_OP], "pkgops");
   const PKG_OPS_ROOT = merkle.getMerkleRoot(PKG_OPS);
   const PKG_POST = pad2([`bal:${DEP_ACCT}:0:1000000:0`], "pkgpost");
@@ -872,17 +872,17 @@ async function main() {
   console.log("22. failed top pins ls, blocks pool drain and forward submits; resubmit recovers");
   // Scenario 22 drained the pool to 0 — fund the floor for 24..32.
   await trigger(operator, rollup, { pool: 1 }, POOL_FUND_GROSS);
-  // ---- 24. honest GovDeposit batches never freeze (#37-5) -----------------
-  // D: moves PERP = asset 1, a separate bal: row. DEP_ACCT has no asset-1
+  // ---- 24. honest PERP deposits never freeze (#37-5) ----------------------
+  // d:{acct}:1:{amount} moves PERP = asset 1, a separate bal: row. DEP_ACCT has no asset-1
   // row in the genesis tree, so the pre leg is a pre_absent proof: the
   // row key `bal:{acct}:1:` sorts between the ADJACENT genesis members
   // DEP_PRE (index 0) and FILL_TAKER_PRE (index 1).
   // Fixture: no PERP row → post bal:{acct}:1:50000:0 with op
-  // D:{acct}:50000, committed at fresh h16.
+  // d:{acct}:1:50000, committed at fresh h16.
   // LIAR first (verdict freezes h16), honest second (frozen-branch
   // resubmit, then 'no fraud'): a live height cannot be submitted twice.
   const govAcct = DEP_ACCT;
-  const govOp = "D:" + govAcct + ":50000";
+  const govOp = "d:" + govAcct + ":1:50000";
   const GOV_OPS = pad2([govOp], "govops");
   const GOV_OPS_ROOT = merkle.getMerkleRoot(GOV_OPS);
   const GOV_POST = pad2([`bal:${govAcct}:1:50000:0`], "govpost");
@@ -959,15 +959,15 @@ async function main() {
   st = await vars(rollup);
   if (Number(st.frozen_16) !== 2) throw new Error("forged gov PERP did not freeze h16");
   console.log("25. forged gov PERP (+1) → frozen=16");
-  // ---- 24. honest GovDeposit resubmit never freezes (#37-5) ---------------
+  // ---- 24. honest PERP deposit resubmit never freezes (#37-5) ------------
   // Frozen-branch resubmit of the honest roots, then the same proof shape
-  // bounces 'no fraud' — the pre-fix AA judged D: by collateral math and
+  // bounces 'no fraud' — the pre-fix AA judged PERP ops by collateral math and
   // froze this height.
   await submitGovAt(GOV_TRACE_ROOT);
   await triggerBounce(challenger, dispute, Object.assign({ pred: "deposit", height: 16 }, govHonest), 20000, "no fraud");
   st = await vars(rollup);
   if (Number(st.frozen_16 || 0) !== 0) throw new Error("honest gov deposit froze h16!");
-  console.log("24. honest GovDeposit bounces 'no fraud' — gov arm reads the asset-1 row");
+  console.log("24. honest PERP deposit bounces 'no fraud' — the arm reads the op's asset-1 row");
   // ---- 26-31: plain submits at h17..h22 (the k=1 fill_math/skip drills
   // that used these heights were removed with the fill predicates) --------
   for (let hh = 17; hh <= 22; hh++) await sendCombinedSubmit(operator, hh, STATE_ROOT, STATE_ROOT);
