@@ -1298,6 +1298,17 @@ pub fn wit_leaves(state: &ChainState) -> Vec<String> {
             info.collateral_weight_bps()
         ));
     }
+    // Oracle bonds (H7): ob:{acct_hex}:{bond}:{unlock} (unlock 0 = not
+    // unbonding), so the end-of-height frame rule can tell a due bond
+    // release (PERP back to bal:{acct}:1:) from an invented credit.
+    for (acct, bond) in &state.oracle_bonds {
+        leaves.push(format!(
+            "ob:{}:{}:{}",
+            hex::encode(acct.0),
+            bond,
+            state.oracle_unbonding.get(acct).copied().unwrap_or(0)
+        ));
+    }
     leaves.extend(state.lending_wit_leaves());
     leaves.extend(state.venue_wit_leaves());
     leaves.extend(state.trigger_wit_leaves());

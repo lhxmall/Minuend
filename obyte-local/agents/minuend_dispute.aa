@@ -20,11 +20,13 @@
 	// Witness leaves (crates/minuend-state/src/lib.rs wit_leaves):
 	//   bal:{acct_hex_64}:{asset}:{balance}:{W}   (one per asset row)
 	//   px:{asset}:{price}   ast:{asset}:{decimals}:{weight_bps}
-	//   pool:/loan:/lp:/cl: (lending), vex:/int:/ven:/vpos: (venues)
+	//   pool:/loan:/lp:/cl: (lending), vex:/int:/ven:/vpos: (venues),
+	//   ob:{acct}:{bond}:{unlock} (oracle bonds), tg:/trg:, sup:/nai:
 	// Op descriptors (crates/minuend-settle/src/lib.rs ops_element):
 	//   d:{acct}:{asset}:{amount}   w:{acct}:{asset}:{amount}:{nonce}
 	//   L:{caller}:{target}:{debt_asset}:{seize_asset}:{max_repay}
-	//   x:{unit_hex} (every other applied op)
+	//   rp:/os:/ou:/ox:/fp: (oracles, governance finalize; the frame AA
+	//   reads them), x:{unit_hex} (every other applied op)
 	//   R:{unit_hex} (any REJECTED op: it must leave the wit tree as it was,
 	//   and the per-op arms above never judge it)
 	// Genesis wit root (wit_root(ChainState::new()), the k==0 pre state of

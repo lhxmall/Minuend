@@ -89,10 +89,19 @@ pub fn build_proof(
         if let Some(p) = crate::prove_health::health_proof(batch, k, &op, &pre_leaves) {
             return Some(p);
         }
+        // H7: the op's rows add up, but the step changed another row.
+        let pre = crate::prove_risk::posted_pre(batch, k, &pre_leaves);
+        if let Some(p) = crate::prove_frame::frame_proof(batch, k, &op, &pre) {
+            return Some(p);
+        }
     }
     // F5: every unit checks out, but the end-of-height pass left an
     // account it should have netted.
-    crate::prove_health::end_proof(batch)
+    if let Some(p) = crate::prove_health::end_proof(batch) {
+        return Some(p);
+    }
+    // H7: the end-of-height step changed a row no hook may change.
+    crate::prove_frame::fend_proof(batch)
 }
 
 /// P-reject: the posted trace shows a different witness root after a unit

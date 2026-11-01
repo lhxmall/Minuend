@@ -398,10 +398,10 @@ Oscript 的 `sha256()` 对 UTF-8 文本做哈希，字节域树在 AA 里复算�
 
 ## 10. 结算 AA 状态机（CHAIN_ID=minuend-v2）
 
-15 个 AA：`minuend_rollup.aa`（主张链）、`minuend_dispute.aa`（第一 dispute
+17 个 AA：`minuend_rollup.aa`（主张链）、`minuend_dispute.aa`（第一 dispute
 槽：存取款、reject）、`minuend_dispute_risk.aa`（第二 dispute 槽：F1，
 并转发子 AA 的判决）和它的子 AA（supply、borrow、repay、lpin、lpout、
-venue、vpost、vpos（F6）、health；health 又有行 AA hbal、hloan）、`minuend_vault.aa`（托管）。地址和
+venue、vpost、vpos（F6）、frame、fend（frame 规则）、health；health 又有行 AA hbal、hloan）、`minuend_vault.aa`（托管）。地址和
 部署顺序由 `obyte-local/aa_plan.js` 统一算出，`deploy_mainnet.js` /
 `deploy_testnet.js` 全部部署并给两个 dispute 槽各发一次 `{bind:1, rollup}`。
 vault 没有 owner key，claim 在 rollup。
@@ -460,6 +460,8 @@ sbond_<addr>, reward_<addr>, slash_reward_<addr>（sbond 仅遗留 claim 路径�
 | F5 该清算没清算 | health | 高度结束树里账户不健康、又持有所欠资产的正余额（每高度净额覆盖全部借款人，不读 `trg:` 统计） |
 | F6 场所上报 | venue | `vr:` 对照前状态 `int:`：意图不存在、执行器或场所不符、mm 为负、成交量超过 qty−filled、价格 ≤0 或越过限价 |
 | F6 上报后状态 | vpost | 前状态 `vex:` 执行器在押；后状态 `int:` 的 filled = 前 + fill_qty；后状态 `ven:` 以 `{exec}:{equity}:{mm}:` 开头 |
+| frame 规则（op 步） | frame | 前后两棵树里某个行键（`bal:{acct}:{asset}:`、`nai:` 等，族名 + 键字段，各带 `:`）的行不同，且不在这个描述串允许的键里（每种描述串列出自己能改的键：`t:` 只能改两边的 `bal:`，`L:` 两个账户的两种资产、`loan:`、`pool:`……；`ia:` 读前状态 `nai:`，`vr:` 读前状态意图的市场；`fp:` 能改任意 `ast:`；其余一律不能改）。空行变成 `bal:{acct}:0:0:0`（新账户对象的空抵押行）不算 |
+| frame 规则（高度结束） | fend | 最后一个单元的后状态 → `wit_root_h` 之间某行变了，且不是：`trg:`、`pool:`；原来就有的 `loan:`；被删掉的 `tg:`；解押到期（unlock ≤ h）被删掉的 `vex:`/`ob:`；新建的减仓意图 `int:{acct}:{2^63 + h×256 + 触发器号}:`；有对应 `loan:` 的 `bal:`，或执行器（0 号）/预言机（1 号）保证金到期退回的 `bal:` |
 | F6 换执行器 / 仓位 | vpos | 前状态 `ven:` 是别的执行器时它必须已不活跃（`vex:` 不存在或在解押）；后状态 `vpos:{acct}:{venue}:{market}:` = 前 ± fill（买加卖减，0 时没有行，i64 以内） |
 
 公共门：高度活着、在窗口内、成员证明的 `.root` 等于 rollup 存的对应根。
@@ -524,6 +526,7 @@ pool:{asset}:{cash}:{lent}:{shares}:{rate}:{manager}
 loan:{acct}:{asset}:{debt}:{since}       lp:…  cl:…
 vex:…  int:{acct}:{id}:{exec}:{venue}:{market}:{buy}:{qty}:{limit}:{filled}
 ven:…  vpos:…  tg:…  trg:{cursor}:{at_risk}:{checked}:{liquidations}:{fired}
+ob:{acct}:{bond}:{unlock}                 （预言机保证金，unlock 0 = 没在解押）
 zz:end                                    （哨兵，健康度遍历用）
 ```
 
@@ -531,7 +534,8 @@ zz:end                                    （哨兵，健康度遍历用）
 `w:{acct}:{asset}:{amount}:{nonce}`、`t:{from}:{to}:{asset}:{amount}`、
 `ia:{issuer}:{decimals}:{max}:{mintable}:{initial}`、`mi:{issuer}:{asset}:{amount}`、
 `pc:`、`pd:`、`pw:`、`b:`、`r:`、`vr:{exec}:{acct}:{venue}:{intent}:{fill_qty}:
-{fill_px}:{equity}:{mm}`、`L:`…；**被拒操作一律 `R:{unit}`**，所以 F 谓词只需
+{fill_px}:{equity}:{mm}`、`L:`、`rp:{oracle}:{asset}:{price}`、`os:`/`ou:{acct}`、
+`ox:{challenger}:{target}:{asset}`、`fp:{caller}:{id}`…；**被拒操作一律 `R:{unit}`**，所以 F 谓词只需
 判断 applied 的操作。单元在高度 h 执行时 `state.height = h − 1`；高度结束
 钩子的结果是下一高度第一个单元的前状态。
 
@@ -623,8 +627,9 @@ ingest → Applied{status: Optimistic}     # 立即执行、立即成交
 - 存款凭证不证明 joint 已进入 Obyte DAG 或已稳定。
 - `temp_data` 正文 24 小时后被剥除——揭发必须自带那一笔与证明。
 - 没有第三方审计；每个 AA 要在 2000 ops 里留 150 余量（复杂度脚本强制）。
-- 无关行没人判：谓词只核对 op 自己的行，同一步里改了别的行、以及高度结束钩子里
-  F5 之外的变化，目前只有全量重放能发现（待设计 frame 谓词）。
+- frame 规则只判「哪些行能改」：高度结束钩子在允许的行里挪了多少（还款触发器、
+  净额清算金额、清算后池子账）、用户触发器该不该触发，只有全量重放能发现；
+  治理 finalize 能改任意 `ast:` 行（提案不在见证树里）。
 
 ---
 

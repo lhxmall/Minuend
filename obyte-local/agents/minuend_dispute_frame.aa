@@ -1,0 +1,234 @@
+{
+	// MINUEND frame dispute AA (minuend-v2) — child of
+	// minuend_dispute_risk.aa (H7: rows a step must not change).
+	//
+	// An applied op may only change the witness rows its descriptor names.
+	// A row is one leaf, identified by its key: the family and the key
+	// fields, each followed by ':' (bal:{acct}:{asset}:, nai:). The
+	// challenger names a key and proves its row in the pre tree (trace
+	// k-1, or wit_root_{h-1} at k == 0) and in the post tree (trace k):
+	// two different leaves, or a leaf on one side only. Unless the key is
+	// allowed for the op, that is fraud. Allowed keys (fields a, b, c, e
+	// = the descriptor's fields 1-4):
+	//   d/w: bal:a:b:            t: bal:a:c:, bal:b:c:
+	//   L: bal:b:c:, bal:b:e:, bal:a:c:, bal:a:e:, loan:b:c:, pool:c:
+	//   pc: pool:b:   pl: cl:c:b:   pd/pw: bal:a:b:, pool:b:, lp:a:b:
+	//   b/r: bal:a:b:, pool:b:, loan:a:b:   eb: bal:a:0:, vex:a:
+	//   eu: vex:a:   in/ic: int:a:b:   ts/tc: tg:a:b:
+	//   vr: ven:b:c:, int:b:e:, vpos:b:c:{market of the pre int:b:e: row}:
+	//   ia: nai:, sup:N:, ast:N:, bal:a:N: (N = the pre nai: value)
+	//   mi: sup:b:, bal:a:b:   rp: px:b:   os: bal:a:1:, ob:a:
+	//   ou: ob:a:   ox: bal:a:1:, ob:b:   fp: any ast: row
+	//   anything else (x:, R:): none.
+	// An absent row becoming bal:{acct}:0:0:0 (the empty collateral row of
+	// a new account object) is never fraud.
+	//
+	// A proven predicate sends {verdict:'fraud', rollup, height,
+	// challenger} with 20000 bytes to the risk AA named in the trigger
+	// (trigger.data.risk), which hardcodes THIS address
+	// (RISK_FRAME_AA_HERE) and forwards the verdict to the rollup.
+	//
+	// Challenge: {pred:'frame', height, rollup, risk, k, op, ops_proof,
+	// trace_root, ops_root, pre_wit, pre_proof (k>0), post_wit,
+	// post_proof, key, pre, post, aux + aux_proof (ia: the pre nai: leaf;
+	// vr: the pre int: leaf)} payment 30000. Mirror and proofs:
+	// crates/minuend-settle/src/frame.rs, crates/minuend-watch/src/
+	// prove_frame.rs.
+	//
+	// The getters between the 'shared risk getters' markers are identical
+	// in every risk AA (see minuend_dispute_risk.aa for the number and row
+	// conventions).
+	bounce_fees: { base: 10000 },
+	getters: "{
+		// ---- shared risk getters (identical in every minuend_dispute_* risk AA) ----
+		// A non-object proof fails is_valid_merkle_proof (a serialized
+		// string proof errors on .root): either way the trigger bounces.
+		$in = ($l, $p, $root) => is_valid_merkle_proof($l, $p) AND $p.root == $root;
+		// Shared challenge header: rollup, live height, committed roots,
+		// the op at k, the pre wit anchor and the post wit at k.
+		$head = ($d) => {
+			$rollup = $d.rollup;
+			if (!is_valid_address($rollup))
+				bounce('bad rollup');
+			$h = $d.height;
+			$n = var[$rollup]['unit_count_' || $h];
+			if (!$h OR !$n) bounce('no height');
+			if (var[$rollup]['frozen_' || $h] OR timestamp >= (var[$rollup]['submitted_at_' || $h] otherwise 0) + 3600)
+				bounce('challenge not possible');
+			if ($d.trace_root != var[$rollup]['trace_root_' || $h] OR $d.ops_root != var[$rollup]['ops_root_' || $h])
+				bounce('stale roots');
+			$k = $d.k;
+			if (!is_integer($k) OR $k < 0 OR $k >= $n) bounce('bad k');
+			if (!$in($d.op, $d.ops_proof, $d.ops_root) OR $d.ops_proof.index != $k) bounce('bad ops proof');
+			$pre_wit = $d.pre_wit;
+			if ($k == 0){
+				if ($h == 1){
+					if ($pre_wit != 'Po7aI+x/a1DSeFdfbfqqhk2gBLAMUsPTajl5UCxj7bU=') bounce('bad pre wit');
+				} else {
+					if ($pre_wit != var[$rollup]['wit_root_' || ($h - 1)]) bounce('bad pre wit');
+				}
+			} else {
+				if (!$in($pre_wit, $d.pre_proof, $d.trace_root) OR $d.pre_proof.index != $k - 1) bounce('bad pre proof');
+			}
+			if (!$in($d.post_wit, $d.post_proof, $d.trace_root) OR $d.post_proof.index != $k) bounce('bad post proof');
+		};
+		// Row $pfx in tree $root: the proven member leaf, '' for a proven
+		// absence (adjacent pair around the prefix), false otherwise.
+		$get = ($o, $pfx, $root) => {
+			if (typeof($o) != 'object') return false;
+			$m = $o.leaf;
+			$r = $m ? $m : $o.right;
+			$rp = $m ? $o.proof : $o.right_proof;
+			if (!$in($r, $rp, $root)) return false;
+			if ($m) return starts_with($m, $pfx) ? $m : false;
+			return ($in($o.left, $o.left_proof, $root) AND $rp.index == $o.left_proof.index + 1
+				AND $o.left < $pfx AND $pfx < $r AND !starts_with($r, $pfx)) ? '' : false;
+		};
+		// First field after the prefix ('0' for an absent row).
+		$fld = ($l, $pfx) => {
+			if ($l == '') return '0';
+			$t = substring($l, length($pfx));
+			$i = index_of($t, ':');
+			return $i < 0 ? $t : substring($t, 0, $i);
+		};
+		// Exact decimal-string math (non-negative integers, <= 26 digits).
+		// $dig: canonical decimal of any length ($lt compares those);
+		// $num: one $add/$sub may take (<= 26 digits).
+		$dig = ($s) => typeof($s) == 'string' AND length($s) >= 1
+			AND ($s == '0' OR !starts_with($s, '0'))
+			AND index_of($s, '.') < 0 AND index_of($s, 'e') < 0 AND index_of($s, 'E') < 0
+			AND index_of($s, '-') < 0 AND index_of($s, '+') < 0;
+		$num = ($s) => $dig($s) AND length($s) <= 26;
+		$hi = ($a) => length($a) > 13 ? 0 + substring($a, 0, length($a) - 13) : 0;
+		$lo = ($a) => 0 + substring($a, length($a) > 13 ? length($a) - 13 : 0);
+		$fmt = ($x, $y) => {
+			$p = '0000000000000' || $y;
+			return $x > 0 ? $x || substring($p, length($p) - 13) : $y || '';
+		};
+		$add = ($a, $b) => {
+			$l = $lo($a) + $lo($b);
+			$c = $l >= 10000000000000 ? 1 : 0;
+			return $fmt($hi($a) + $hi($b) + $c, $l - $c * 10000000000000);
+		};
+		// $a >= $b required ($lt first).
+		$sub = ($a, $b) => {
+			$l = $lo($a) - $lo($b);
+			$c = $l < 0 ? 1 : 0;
+			return $fmt($hi($a) - $hi($b) - $c, $l + $c * 10000000000000);
+		};
+		$lt = ($a, $b) => length($a) < length($b) OR (length($a) == length($b) AND $a < $b);
+		// Fields as strings: split(), array elements and trigger.data turn
+		// numeric-looking text into 15-digit numbers (a 20-digit balance
+		// comes back rounded), so big values are cut out of leaves and
+		// descriptors with index_of/substring. $f0: the first field;
+		// $cut: everything after the first ':'.
+		$f0 = ($s) => {
+			$i = index_of($s, ':');
+			return $i < 0 ? $s : substring($s, 0, $i);
+		};
+		$cut = ($s) => {
+			$i = index_of($s, ':');
+			return $i < 0 ? '' : substring($s, $i + 1);
+		};
+		// ---- end shared risk getters ----
+		// Row key check (frame rules, crates/minuend-settle/src/frame.rs):
+		// a known family with its number of key fields, each followed by
+		// ':' (so exactly one leaf can start with the key). -1: unknown.
+		$nf = ($f) => ($f == 'bal' OR $f == 'loan' OR $f == 'lp' OR $f == 'cl' OR $f == 'int' OR $f == 'ven' OR $f == 'tg') ? 2
+			: ($f == 'vpos' ? 3 : (($f == 'trg' OR $f == 'nai') ? 0
+			: (($f == 'px' OR $f == 'ast' OR $f == 'pool' OR $f == 'vex' OR $f == 'sup' OR $f == 'ob') ? 1 : -1)));
+		$keyok = ($k) => typeof($k) == 'string' AND $nf($f0($k)) >= 0 AND ends_with($k, ':')
+			AND length($k) - length(replace($k, ':', '')) == $nf($f0($k)) + 1;
+		// Never fraud: an absent row becoming bal:{acct}:0:0:0, the empty
+		// collateral row of every new account object.
+		$exempt = ($k, $l0, $l1) => $l0 == '' AND starts_with($k, 'bal:') AND ends_with($k, ':0:') AND $l1 == ($k || '0:0');
+	}",
+	messages: {
+		cases: [
+			{
+				// Mirror: frame.rs op_allows.
+				if: "{trigger.data.pred == 'frame'}",
+				init: "{
+					$head(trigger.data);
+					if (!is_valid_address(trigger.data.risk)) bounce('bad risk');
+					$K = trigger.data.key;
+					if (!$keyok($K)) bounce('bad key');
+					$l0 = $get(trigger.data.pre, $K, trigger.data.pre_wit);
+					$l1 = $get(trigger.data.post, $K, trigger.data.post_wit);
+					if (typeof($l0) == 'boolean' OR typeof($l1) == 'boolean') bounce('bad leaf proof');
+					if ($l0 == $l1 OR $exempt($K, $l0, $l1)) bounce('no fraud');
+					$op = trigger.data.op;
+					$t = $f0($op);
+					$r1 = $cut($op);
+					$r2 = $cut($r1);
+					$r3 = $cut($r2);
+					$a = $f0($r1);
+					$b = $f0($r2);
+					$c = $f0($r3);
+					$e = $f0($cut($r3));
+					$ia = $t == 'ia';
+					$vr = $t == 'vr';
+					$ik = 'int:' || $b || ':' || $e || ':';
+					$x = trigger.data.aux;
+					if (($ia OR $vr) AND (typeof($x) != 'string' OR !$in($x, trigger.data.aux_proof, trigger.data.pre_wit) OR !starts_with($x, $ia ? 'nai:' : $ik)))
+						bounce('bad aux');
+					$n = $ia ? substring($x, 4) : '';
+					$m = $vr ? $f0($cut($cut(substring($x, length($ik))))) : '';
+					$ba = 'bal:' || $a || ':';
+					$S = ($t == 'd' OR $t == 'w') ? $ba || $b || ':'
+						: $t == 't' ? $ba || $c || ':|bal:' || $b || ':' || $c || ':'
+						: $t == 'L' ? 'bal:' || $b || ':' || $c || ':|bal:' || $b || ':' || $e || ':|' || $ba || $c || ':|' || $ba || $e
+							|| ':|loan:' || $b || ':' || $c || ':|pool:' || $c || ':'
+						: $t == 'pc' ? 'pool:' || $b || ':'
+						: $t == 'pl' ? 'cl:' || $c || ':' || $b || ':'
+						: ($t == 'pd' OR $t == 'pw') ? $ba || $b || ':|pool:' || $b || ':|lp:' || $a || ':' || $b || ':'
+						: ($t == 'b' OR $t == 'r') ? $ba || $b || ':|pool:' || $b || ':|loan:' || $a || ':' || $b || ':'
+						: $t == 'eb' ? $ba || '0:|vex:' || $a || ':'
+						: $t == 'eu' ? 'vex:' || $a || ':'
+						: ($t == 'in' OR $t == 'ic') ? 'int:' || $a || ':' || $b || ':'
+						: $vr ? 'ven:' || $b || ':' || $c || ':|' || $ik || '|vpos:' || $b || ':' || $c || ':' || $m || ':'
+						: ($t == 'ts' OR $t == 'tc') ? 'tg:' || $a || ':' || $b || ':'
+						: $ia ? 'nai:|sup:' || $n || ':|ast:' || $n || ':|' || $ba || $n || ':'
+						: $t == 'mi' ? 'sup:' || $b || ':|' || $ba || $b || ':'
+						: $t == 'rp' ? 'px:' || $b || ':'
+						: $t == 'os' ? $ba || '1:|ob:' || $a || ':'
+						: $t == 'ou' ? 'ob:' || $a || ':'
+						: $t == 'ox' ? $ba || '1:|ob:' || $b || ':'
+						: '';
+					if (contains('|' || $S || '|', '|' || $K || '|') OR ($t == 'fp' AND starts_with($K, 'ast:')))
+						bounce('no fraud');
+					if (trigger.output[[asset=base]] < 30000) bounce('need fee');
+				}",
+				messages: [
+					{
+						app: "payment",
+						payload: {
+							asset: "base",
+							outputs: [
+								{
+									address: "{trigger.data.risk}",
+									amount: 20000
+								}
+							]
+						}
+					},
+					{
+						app: "data",
+						payload: {
+							verdict: "fraud",
+							rollup: "{trigger.data.rollup}",
+							height: "{trigger.data.height}",
+							challenger: "{trigger.address}"
+						}
+					},
+					{
+						app: "state",
+						state: "{
+							var['fraud_' || trigger.data.height] = trigger.address;
+						}"
+					}
+				]
+			}
+		]
+	}
+}

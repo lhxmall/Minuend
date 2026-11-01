@@ -130,7 +130,7 @@ async function main() {
     dispute_risk_aa_address: posted.risk.address,
     vault_aa_address: posted.vault.address,
     ...Object.fromEntries(
-      ["supply", "borrow", "repay", "lpin", "lpout", "venue", "vpost", "vpos", "health", "hbal", "hloan"].map((n) => [`dispute_${n}_aa_address`, posted[n].address])
+      ["supply", "borrow", "repay", "lpin", "lpout", "venue", "vpost", "vpos", "frame", "fend", "health", "hbal", "hloan"].map((n) => [`dispute_${n}_aa_address`, posted[n].address])
     ),
     perp_asset_id: PERP_ASSET_ID,
     chain_id: CHAIN_ID,

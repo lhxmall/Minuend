@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 pub mod deposit_verify;
+pub mod frame;
 pub mod obyte_hash;
 pub use minuend_state::obyte_merkle;
 /// Test-only vault payee: matches the `payment_joint` fixture payee
@@ -389,6 +390,30 @@ pub fn ops_element(unit_hex: &str, op: &minuend_dag::Op) -> String {
             asset.0,
             amount
         ),
+        // Oracles and governance (H7): the frame rule reads the rows these
+        // may touch (px:, bal:{acct}:1:, ob:, ast:).
+        ReportPrice {
+            oracle,
+            asset,
+            price,
+        } => format!("rp:{}:{}:{}", hex::encode(oracle.0), asset.0, price),
+        StakeOracle { account } => format!("os:{}", hex::encode(account.0)),
+        UnstakeOracle { account } => format!("ou:{}", hex::encode(account.0)),
+        SlashOracle {
+            challenger,
+            target,
+            asset,
+        } => format!(
+            "ox:{}:{}:{}",
+            hex::encode(challenger.0),
+            hex::encode(target.0),
+            asset.0
+        ),
+        FinalizeProposal {
+            caller,
+            proposal_id,
+        } => format!("fp:{}:{}", hex::encode(caller.0), proposal_id),
+        // CreateProposal, Vote, UpdateExternalPrice change no witness row.
         _ => format!("x:{unit_hex}"),
     }
 }
@@ -437,6 +462,8 @@ impl Batch {
         // reproducible by a replay that lands on that same height
         // (validate_against enforces exactly that). `commit_height` also runs
         // every end-of-height hook (window prunes, bond releases).
+        #[cfg(debug_assertions)]
+        let pre_end = minuend_state::wit_leaves(&engine.state);
         engine.commit_height(prev.height + 1);
         let height = engine.state.height;
         // The committed wit_root is the witness root AFTER the hooks: it is
@@ -445,6 +472,19 @@ impl Batch {
         // instead let a hook that moves a balance (bond release) make an
         // honest k == 0 op look fraudulent.
         let post_leaves = minuend_state::wit_leaves(&engine.state);
+        // H7: every honest step changes only the rows the frame rules
+        // allow (the frame dispute AAs slash anything else).
+        #[cfg(debug_assertions)]
+        {
+            let lt = &engine.wit_leaf_trace[engine.wit_leaf_trace.len() - applied.len()..];
+            let pt = &engine.wit_pre_trace[engine.wit_pre_trace.len() - applied.len()..];
+            for (k, op) in ops.iter().enumerate() {
+                let v = frame::op_violation(op, &pt[k], &lt[k]);
+                debug_assert!(v.is_none(), "frame: op {op} changed {v:?}");
+            }
+            let v = frame::end_violation(&pre_end, &post_leaves, height);
+            debug_assert!(v.is_none(), "frame: end of height {height} changed {v:?}");
+        }
         let wit_root = obyte_merkle::root(&post_leaves);
         let wit_count = post_leaves.len() as u32;
         // H2: gov-nonce WAL hits disk exactly here, at batch commit — not at
@@ -2965,6 +3005,8 @@ mod tests {
             "minuend_dispute_venue.aa",
             "minuend_dispute_vpost.aa",
             "minuend_dispute_vpos.aa",
+            "minuend_dispute_frame.aa",
+            "minuend_dispute_fend.aa",
         ] {
             // (crates/minuend-watch RISK_AA_FILES)
             let risk = std::fs::read_to_string(format!(

@@ -56,6 +56,10 @@ pub struct Engine {
     /// entries as `leaf_trace` DA for watcher proof building. Unbounded
     /// per-unit growth is capped by pruning alongside `wit_trace`.
     pub wit_leaf_trace: Vec<Vec<String>>,
+    /// Debug builds only (empty in release): each unit's witness leaves
+    /// BEFORE it applied, so the frame-rule self-check (H7) compares the
+    /// exact pre and post trees of every step.
+    pub wit_pre_trace: Vec<Vec<String>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -119,6 +123,7 @@ impl Engine {
             wit_trace: Vec::new(),
             wit_count_trace: Vec::new(),
             wit_leaf_trace: Vec::new(),
+            wit_pre_trace: Vec::new(),
         }
     }
 
@@ -164,6 +169,7 @@ impl Engine {
             wit_trace: Vec::new(),
             wit_count_trace: Vec::new(),
             wit_leaf_trace: Vec::new(),
+            wit_pre_trace: Vec::new(),
         })
     }
 
@@ -309,6 +315,8 @@ impl Engine {
             self.wit_count_trace.drain(..m);
             let l = dropped.min(self.wit_leaf_trace.len());
             self.wit_leaf_trace.drain(..l);
+            let p = dropped.min(self.wit_pre_trace.len());
+            self.wit_pre_trace.drain(..p);
         }
     }
 
@@ -360,7 +368,12 @@ impl Engine {
         // rejected unit whose post wit differs from its pre wit. Every
         // dispatch path validates on copies before writing; this pins it.
         #[cfg(debug_assertions)]
-        let pre_wit = minuend_state::wit_root(&self.state);
+        let pre_wit = {
+            let pre = minuend_state::wit_leaves(&self.state);
+            let root = minuend_state::obyte_merkle::root(&pre);
+            self.wit_pre_trace.push(pre);
+            root
+        };
         let event = match self.dispatch(self.state.seq, &unit.op) {
             Ok(()) => {
                 let seq = self.state.seq;

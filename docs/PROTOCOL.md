@@ -127,13 +127,17 @@ aa_forest = shard0_root ‖ … ‖ shard15_root     # 恰好 1024 hex
 
 - `wit_root`：每个单元执行前后的相关叶子（`bal:`、`sup:`、`nai:`、`pool:`、
   `loan:`、`lp:`、`cl:`、`int:`、`ven:`、`vpos:`、`vex:`、`px:`、`ast:`、`tg:`、
-  `trg:`），以及末尾哨兵 `zz:end`；高度结束钩子（解押、触发、自动清算）的
+  `trg:`、`ob:`），以及末尾哨兵 `zz:end`；高度结束钩子（解押、触发、自动清算）的
   结果在高度的最后状态里，是下一高度第一个单元的前状态。
 - `ops_root`：每个单元一个描述串，例如 `d:{账户}:{资产}:{金额}`、
   `w:{账户}:{资产}:{金额}:{nonce}`、`t:{from}:{to}:{资产}:{金额}`、
   `ia:{发行方}:{精度}:{上限}:{能否增发}:{初始量}`、`b:`/`r:`/`pd:`/`pw:`、
   `vr:{执行器}:{账户}:{场所}:{意图}:{成交量}:{成交价}:{权益}:{mm}`；被拒的
-  一律 `R:{unit}`。
+  一律 `R:{unit}`。预言机和治理也有描述串（`rp:`、`os:`、`ou:`、`ox:`、`fp:`），
+  其余（提案、投票、外部价格）是 `x:{unit}`，不能改任何见证行。
+- frame 规则（`crates/minuend-settle/src/frame.rs`，AA：frame、fend）：每种描述串
+  只能改它点名的行键，高度结束这一步只能改钩子能改的行；debug 构建下
+  `Batch::from_applied` 对每个诚实步骤自检。
 - `trace_root`、`units_root`、`units_set_root`、`counts_root` 把描述串、
   单元和见证叶子数逐个钉到位置上。
 
@@ -143,7 +147,7 @@ aa_forest = shard0_root ‖ … ‖ shard15_root     # 恰好 1024 hex
 ## 5. 结算层：Obyte 上的 AA（CHAIN_ID=minuend-v2）
 
 部署顺序和地址由 `obyte-local/aa_plan.js` 统一算出（每个地址只依赖源码）：
-hbal、hloan → health → supply、borrow、repay、lpin、lpout、venue、vpost、vpos → risk → dispute
+hbal、hloan → health → supply、borrow、repay、lpin、lpout、venue、vpost、vpos、frame、fend → risk → dispute
 → rollup（写死 dispute 和 risk）→ vault（写死 rollup 和 PERP）。部署后
 dispute 和 risk 各发一次 `{bind:1, rollup}`。
 

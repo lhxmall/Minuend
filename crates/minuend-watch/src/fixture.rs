@@ -152,8 +152,8 @@ pub struct Scenario {
 
 impl Scenario {
     fn new(name: &str, b: &Batch, p: BuiltProof, verdict: bool) -> Self {
-        let height =
-            matches!(p.pred.as_str(), "borrow" | "repay" | "health").then_some(b.checkpoint.height);
+        let height = matches!(p.pred.as_str(), "borrow" | "repay" | "health" | "fend")
+            .then_some(b.checkpoint.height);
         Self {
             name: name.into(),
             height,
@@ -1316,6 +1316,419 @@ fn f0_of(s: &str) -> &str {
     s.split(':').next().unwrap_or("")
 }
 
+// ---- H7 frame rules -----------------------------------------------------
+
+fn oracle_key(n: u8) -> [u8; 32] {
+    [20 + n; 32]
+}
+
+/// Height of the [`frame_chain`] batch.
+pub const FRAME_HEIGHT: u64 = 12;
+
+/// Every op kind the frame rules name, and an end-of-height step that
+/// runs every hook. Setup at height 1 (carol's asset-0 pool, al borrows,
+/// an executor fill gives al a venue-1 market-5 long, three oracles
+/// stake PERP, a second executor bonds), 10 empty heights, then (state
+/// edited on both engines like [`end_chain`]: asset 0 at a 60% haircut
+/// makes al liquidatable, the second executor and oracle B unbond at
+/// height 12) the batch at height 12: k=0 deposit, k=1 bob pays carol
+/// 100, k=2 oracle A reports 1.01, k=3 oracle A unstakes, k=4/5 al sets a
+/// repay and a reduce trigger, k=6/7 sets and cancels a third, k=8/9
+/// submits and cancels intent 7, k=10 bob liquidates 1000 of al's loan,
+/// k=11 oracle C stakes. End of height: al's triggers fire (repay; a
+/// reduce intent), netting, the second executor's and oracle B's bonds
+/// come back.
+pub fn frame_chain() -> Chain {
+    let mut c = Chain::new();
+    c.eng
+        .state
+        .prices
+        .insert(COLLATERAL_ASSET, minuend_types::PRICE_SCALE as i64);
+    let (a_al, a_bob, a_carol) = (acct_of(&al()), acct_of(&bob()), acct_of(&carol()));
+    let (ex, ex2) = (exec_key(), exec2_key());
+    let (a_ex, a_ex2) = (acct_of(&ex), acct_of(&ex2));
+    let a0 = COLLATERAL_ASSET;
+    let perp = minuend_types::PERP_ASSET_ID;
+    let bond = minuend_state::venue::EXECUTOR_MIN_BOND as i128;
+    c.deposit(&al(), a0, 1_000_000_000);
+    c.deposit(&carol(), a0, 5_000_000_000);
+    c.deposit(&bob(), a0, 1_000_000_000);
+    c.deposit(&ex, a0, bond);
+    c.deposit(&ex2, a0, bond);
+    for n in 0..3 {
+        c.deposit(
+            &oracle_key(n),
+            perp,
+            minuend_types::ORACLE_BOND_PERP as i128,
+        );
+    }
+    let px = 100 * minuend_types::PRICE_SCALE as i64;
+    for (op, who) in [
+        (
+            Op::CreatePool {
+                creator: a_carol,
+                asset: a0,
+                rate: 1_000_000,
+            },
+            carol(),
+        ),
+        (
+            Op::PoolDeposit {
+                account: a_carol,
+                asset: a0,
+                amount: 3_000_000_000,
+            },
+            carol(),
+        ),
+        (
+            Op::SetCreditLimit {
+                manager: a_carol,
+                asset: a0,
+                borrower: a_al,
+                limit: 1_000_000_000,
+            },
+            carol(),
+        ),
+        (
+            Op::Borrow {
+                account: a_al,
+                asset: a0,
+                amount: 800_000_000,
+            },
+            al(),
+        ),
+        (
+            Op::BondExecutor {
+                account: a_ex,
+                amount: bond,
+            },
+            ex,
+        ),
+        (
+            Op::BondExecutor {
+                account: a_ex2,
+                amount: bond,
+            },
+            ex2,
+        ),
+        (
+            Op::SubmitIntent {
+                account: a_al,
+                id: 1,
+                executor: a_ex,
+                venue: 1,
+                market: 5,
+                buy: true,
+                qty: 1_000,
+                limit: px,
+            },
+            al(),
+        ),
+        (
+            Op::VenueReport {
+                executor: a_ex,
+                account: a_al,
+                venue: 1,
+                intent: 1,
+                fill_qty: 1_000,
+                fill_px: px,
+                equity: 1_000_000,
+                mm: 0,
+            },
+            ex,
+        ),
+        (
+            Op::StakeOracle {
+                account: acct_of(&oracle_key(0)),
+            },
+            oracle_key(0),
+        ),
+        (
+            Op::StakeOracle {
+                account: acct_of(&oracle_key(1)),
+            },
+            oracle_key(1),
+        ),
+    ] {
+        assert!(c.run(op.clone(), &who), "{op:?}");
+    }
+    c.seal(10);
+    let ob = acct_of(&oracle_key(1));
+    for e in [&mut c.eng, &mut c.base] {
+        e.state.assets.get_mut(&a0).unwrap().haircut_bps = 6_000;
+        e.state.executors.get_mut(&a_ex2).unwrap().unlock = Some(FRAME_HEIGHT);
+        e.state.oracle_unbonding.insert(ob, FRAME_HEIGHT);
+    }
+    c.deposit(&carol(), a0, 7);
+    let trig = |id: u8, kind: u8, a: u32, b: u32, cc: u128| Op::SetTrigger {
+        account: a_al,
+        id,
+        below_bps: 50_000,
+        kind,
+        a,
+        b,
+        c: cc,
+    };
+    let oa = acct_of(&oracle_key(0));
+    for (op, who) in [
+        (
+            Op::Transfer {
+                from: a_bob,
+                to: a_carol,
+                asset: a0,
+                amount: 100,
+            },
+            bob(),
+        ),
+        (
+            Op::ReportPrice {
+                oracle: oa,
+                asset: a0,
+                price: 101_000_000,
+            },
+            oracle_key(0),
+        ),
+        (Op::UnstakeOracle { account: oa }, oracle_key(0)),
+        (trig(1, 0, 0, 0, 1_000), al()),
+        (trig(2, 1, 1, 5, 10), al()),
+        (trig(3, 0, 0, 0, 5), al()),
+        (
+            Op::CancelTrigger {
+                account: a_al,
+                id: 3,
+            },
+            al(),
+        ),
+        (
+            Op::SubmitIntent {
+                account: a_al,
+                id: 7,
+                executor: a_ex,
+                venue: 1,
+                market: 5,
+                buy: true,
+                qty: 5,
+                limit: px,
+            },
+            al(),
+        ),
+        (
+            Op::CancelIntent {
+                account: a_al,
+                id: 7,
+            },
+            al(),
+        ),
+        (
+            Op::Liquidate {
+                caller: a_bob,
+                target: a_al,
+                debt_asset: a0,
+                seize_asset: a0,
+                max_repay: 1_000,
+            },
+            bob(),
+        ),
+        (
+            Op::StakeOracle {
+                account: acct_of(&oracle_key(2)),
+            },
+            oracle_key(2),
+        ),
+    ] {
+        assert!(c.run(op.clone(), &who), "{op:?}");
+    }
+    c
+}
+
+/// Rewrite (or add, or with `None` drop) row `key` of the posted
+/// end-of-height tree and re-commit `wit_root_h`.
+pub fn tamper_end(b: &mut Batch, key: &str, leaf: Option<String>) {
+    b.end_leaves.retain(|l| !l.starts_with(key));
+    if let Some(l) = leaf {
+        b.end_leaves.push(l);
+    }
+    b.end_leaves.sort();
+    b.checkpoint.wit_root = obyte_merkle::root(&b.end_leaves);
+    b.checkpoint.wit_count = b.end_leaves.len() as u32;
+}
+
+/// Rewrite (or add) row `key` of the posted leaves at `k` and re-commit
+/// the trace.
+pub fn tamper_leaf(b: &mut Batch, k: usize, key: &str, leaf: String) {
+    b.leaf_trace[k].retain(|l| !l.starts_with(key));
+    b.leaf_trace[k].push(leaf);
+    b.leaf_trace[k].sort();
+    b.trace[k] = obyte_merkle::root(&b.leaf_trace[k]);
+    b.checkpoint.trace_root = obyte_merkle::root(&b.trace);
+}
+
+/// H7 scenarios. End of height (judged at [`FRAME_HEIGHT`]): bob credited
+/// with no loan or bond to explain it, and oracle A paid back a bond that
+/// only unlocks at height 266, are verdicts; the second executor's bond
+/// release and al's reduce-trigger intent bounce. Op steps: the transfer
+/// also crediting al, and the price report adding a price for asset 1,
+/// are verdicts; the honest transfer and report rows bounce, and so do an
+/// issuance's new rows and a fill's position row (the aux leaves).
+pub fn frame_scenarios() -> Vec<Scenario> {
+    use crate::prove_frame::{fend_claim, frame_claim};
+    let c = frame_chain();
+    let b = c.batch();
+    assert_eq!(b.checkpoint.height, FRAME_HEIGHT);
+    assert!(
+        build_proof(&b, &mut c.replay(), &[], 0).is_none(),
+        "honest frame batch"
+    );
+    let (al_h, bob_h, carol_h) = (
+        hex::encode(acct_of(&al()).0),
+        hex::encode(acct_of(&bob()).0),
+        hex::encode(acct_of(&carol()).0),
+    );
+    let ex2_h = hex::encode(acct_of(&exec2_key()).0);
+    let oa_h = hex::encode(acct_of(&oracle_key(0)).0);
+    let n = b.ops.len();
+    let last = b.leaf_trace[n - 1].clone();
+    let mut out = Vec::new();
+    // End of height: bob's balance grows with nothing to explain it.
+    let bob0 = format!("bal:{bob_h}:0:");
+    let bl = prove_risk::row_leaf(&b.end_leaves, &bob0).unwrap().0;
+    let bv: u128 = fld(&bl, &bob0).parse().unwrap();
+    let mut liar = b.clone();
+    tamper_end(
+        &mut liar,
+        &bob0,
+        Some(bl.replacen(&format!("{bob0}{bv}:"), &format!("{bob0}{}:", bv + 5), 1)),
+    );
+    let p = proven(&c, &liar);
+    assert_eq!(
+        (p.pred.as_str(), p.data["key"].as_str()),
+        ("fend", Some(bob0.as_str()))
+    );
+    out.push(Scenario::new(
+        "H7 end of height credits a bystander",
+        &liar,
+        p,
+        true,
+    ));
+    // Oracle A unstaked at height 12: its bond unlocks at 11 + 256.
+    let oa1 = format!("bal:{oa_h}:1:");
+    assert!(prove_risk::row_leaf(&last, &format!("ob:{oa_h}:"))
+        .unwrap()
+        .0
+        .ends_with(":267"));
+    let mut liar = b.clone();
+    tamper_end(&mut liar, &format!("ob:{oa_h}:"), None);
+    tamper_end(&mut liar, &oa1, Some(format!("{oa1}50000:0")));
+    let p = proven(&c, &liar);
+    assert_eq!(p.pred, "fend");
+    out.push(Scenario::new(
+        "H7 end of height returns a bond before its unlock",
+        &liar,
+        p,
+        true,
+    ));
+    // Honest end rows.
+    let ex2_0 = format!("bal:{ex2_h}:0:");
+    assert_ne!(
+        prove_risk::row_leaf(&last, &ex2_0).unwrap().0,
+        prove_risk::row_leaf(&b.end_leaves, &ex2_0).unwrap().0
+    );
+    out.push(Scenario::new(
+        "H7 honest executor bond release",
+        &b,
+        fend_claim(&b, &ex2_0).unwrap(),
+        false,
+    ));
+    let int = b
+        .end_leaves
+        .iter()
+        .find(|l| l.starts_with(&format!("int:{al_h}:9")))
+        .expect("reduce intent");
+    let ik = minuend_settle::frame::row_key(int).unwrap();
+    out.push(Scenario::new(
+        "H7 honest reduce-trigger intent",
+        &b,
+        fend_claim(&b, &ik).unwrap(),
+        false,
+    ));
+    // Op steps on the same batch: honest rows bounce.
+    let carol0 = format!("bal:{carol_h}:0:");
+    let pre = |b: &Batch, k: usize| b.leaf_trace[k - 1].clone();
+    out.push(Scenario::new(
+        "H7 honest transfer row",
+        &b,
+        frame_claim(&b, 1, &b.ops[1], &pre(&b, 1), &carol0).unwrap(),
+        false,
+    ));
+    assert!(b.ops[2].starts_with("rp:"));
+    out.push(Scenario::new(
+        "H7 honest price row",
+        &b,
+        frame_claim(&b, 2, &b.ops[2], &pre(&b, 2), "px:0:").unwrap(),
+        false,
+    ));
+    // The transfer also credits al.
+    let al0 = format!("bal:{al_h}:0:");
+    let al_leaf = prove_risk::row_leaf(&b.leaf_trace[1], &al0).unwrap().0;
+    let av: u128 = fld(&al_leaf, &al0).parse().unwrap();
+    let mut liar = b.clone();
+    tamper_leaf(
+        &mut liar,
+        1,
+        &al0,
+        al_leaf.replacen(&format!("{al0}{av}:"), &format!("{al0}{}:", av + 9), 1),
+    );
+    let p = proven(&c, &liar);
+    assert_eq!(
+        (p.pred.as_str(), p.data["key"].as_str()),
+        ("frame", Some(al0.as_str()))
+    );
+    out.push(Scenario::new(
+        "H7 transfer credits a third account",
+        &liar,
+        p,
+        true,
+    ));
+    // The price report also invents a price for asset 1.
+    let mut liar = b.clone();
+    tamper_leaf(&mut liar, 2, "px:1:", "px:1:5".into());
+    let p = proven(&c, &liar);
+    assert_eq!(
+        (p.pred.as_str(), p.data["key"].as_str()),
+        ("frame", Some("px:1:"))
+    );
+    out.push(Scenario::new(
+        "H7 price report adds another asset's price",
+        &liar,
+        p,
+        true,
+    ));
+    // aux leaves: an issuance's new supply row, a fill's position row.
+    let sb = supply_chain().batch();
+    assert!(sb.ops[1].starts_with("ia:"));
+    out.push(Scenario::new(
+        "H7 honest issuance supply row",
+        &sb,
+        frame_claim(&sb, 1, &sb.ops[1], &pre(&sb, 1), "sup:2:").unwrap(),
+        false,
+    ));
+    let vb = venue_chain().batch();
+    out.push(Scenario::new(
+        "H7 honest fill position row",
+        &vb,
+        frame_claim(
+            &vb,
+            3,
+            &vb.ops[3],
+            &pre(&vb, 3),
+            &format!("vpos:{al_h}:1:5:"),
+        )
+        .unwrap(),
+        false,
+    ));
+    out
+}
+
 /// Every risk scenario in E2E order (heights of height-bound claims grow;
 /// the rollup keeps at most 50 heights unfinalized, so claims that read
 /// no height go before the first height-bound batch at 22).
@@ -1323,6 +1736,7 @@ pub fn risk_scenarios() -> Vec<Scenario> {
     let mut all = transfer_scenarios();
     all.extend(supply_scenarios());
     all.extend(venue_scenarios());
+    all.extend(frame_scenarios());
     all.extend(lend_scenarios());
     all.extend(health_scenarios());
     all.extend(end_scenarios());
@@ -1512,6 +1926,34 @@ pub fn aa_health(d: &Value, h: u64) -> Option<bool> {
 
 /// What the risk dispute AA does with `data` for `pred`: `Some(true)` a
 /// verdict, `Some(false)` 'no fraud', `None` any other bounce.
+/// Mirror of minuend_dispute_fend.aa on the parts a batch decides: the
+/// claim carries the committed end root as `end_wit` and the trace root
+/// as `trace_root` (the AA reads both from the rollup).
+fn aa_fend(d: &Value, h: u64) -> Option<bool> {
+    let key = d["key"].as_str()?;
+    if !minuend_settle::frame::key_ok(key) {
+        return None;
+    }
+    let (w0, _) = member(&d["pre_wit"], &d["pre_proof"], d["trace_root"].as_str()?)?;
+    let w1 = d["end_wit"].as_str()?;
+    let l0 = aa_get(&d["pre"], key, &w0)?;
+    let l1 = aa_get(&d["post"], key, w1)?;
+    let mut rows: Vec<String> = vec![l0];
+    if let Some(t) = key.strip_prefix("bal:") {
+        let mut p = t.split(':');
+        let (a, x) = (p.next()?, p.next()?);
+        rows.push(aa_get(&d["loan"], &format!("loan:{a}:{x}:"), &w0)?);
+        if x == "0" || x == "1" {
+            let fam = if x == "0" { "vex" } else { "ob" };
+            rows.push(aa_get(&d["bond"], &format!("{fam}:{a}:"), &w0)?);
+        }
+    }
+    rows.retain(|r| !r.is_empty());
+    rows.sort();
+    let post: Vec<String> = if l1.is_empty() { vec![] } else { vec![l1] };
+    crate::prove_frame::fend_is_fraud(key, &rows, &post, h)
+}
+
 pub fn aa_verdict(pred: &str, d: &Value) -> Option<bool> {
     aa_verdict_at(pred, d, 1)
 }
@@ -1520,6 +1962,9 @@ pub fn aa_verdict(pred: &str, d: &Value) -> Option<bool> {
 pub fn aa_verdict_at(pred: &str, d: &Value, h: u64) -> Option<bool> {
     if pred == "health" {
         return aa_health(d, h);
+    }
+    if pred == "fend" {
+        return aa_fend(d, h);
     }
     aa_header(d)?;
     match pred {
@@ -1564,6 +2009,21 @@ pub fn aa_verdict_at(pred: &str, d: &Value, h: u64) -> Option<bool> {
             w.pos0 = aa_get(&d["pos0"], &pos, pre_wit)?;
             w.pos1 = aa_get(&d["pos1"], &pos, post_wit)?;
             prove_risk::vpos_is_fraud(op, &w)
+        }
+        "frame" => {
+            let (op, key) = (d["op"].as_str()?, d["key"].as_str()?);
+            if !minuend_settle::frame::key_ok(key) {
+                return None;
+            }
+            let l0 = aa_get(&d["pre"], key, d["pre_wit"].as_str()?)?;
+            let l1 = aa_get(&d["post"], key, d["post_wit"].as_str()?)?;
+            let aux = if op.starts_with("ia:") || op.starts_with("vr:") {
+                let (a, _) = member(&d["aux"], &d["aux_proof"], d["pre_wit"].as_str()?)?;
+                a
+            } else {
+                String::new()
+            };
+            crate::prove_frame::frame_is_fraud(op, key, &l0, &l1, &aux)
         }
         "transfer" => {
             let p: Vec<&str> = d["op"].as_str()?.split(':').collect();
@@ -1653,7 +2113,7 @@ mod tests {
                 s.name
             );
             // E2E anchors pre wit through the trace, never a previous height.
-            if s.data["open"]["mode"] != "end" {
+            if s.data["open"]["mode"] != "end" && s.pred != "fend" {
                 let k = s.data["k"].as_u64().or(s.data["open"]["k"].as_u64());
                 assert!(k.unwrap() > 0, "{}", s.name);
             }

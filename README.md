@@ -31,7 +31,7 @@ cd obyte-local && node aa_plan.js --check        # resolve every AA address (nee
 cd obyte-local && node test_settlement_aa.js     # rollup + dispute lifecycle (Linux)
 cd obyte-local && node test_vault_withdraw_aa.js # vault: multi-asset, native mirrors
 cd obyte-local && node test_dispute_risk_aa.js   # risk predicates F1–F6
-cd obyte-local && node deploy_mainnet.js         # deploy all 15 AAs (needs MINUEND_DEPLOY_MNEMONIC, PERP_ASSET_ID)
+cd obyte-local && node deploy_mainnet.js         # deploy all 17 AAs (needs MINUEND_DEPLOY_MNEMONIC, PERP_ASSET_ID)
 ```
 
 ## Architecture
@@ -56,9 +56,10 @@ cd obyte-local && node deploy_mainnet.js         # deploy all 15 AAs (needs MINU
                     │ OBYTE SETTLEMENT (Oscript, CHAIN_ID=minuend-v2)  │
                     │ rollup   submit / finalize / verdict / pool      │
                     │ dispute  deposit, withdraw, reject predicates    │
-                    │ risk     F1–F6 (+ supply, borrow, repay, lpin,   │
-                    │          lpout, venue, vpost, vpos, health,      │
-                    │          hbal, hloan children)                   │
+                    │ risk     F1–F6 + frame rules (children: supply,  │
+                    │          borrow, repay, lpin, lpout, venue,      │
+                    │          vpost, vpos, frame, fend, health,       │
+                    │          hbal, hloan)                            │
                     │ vault    custody: deposit / proof-gated withdraw │
                     │          / Obyte mirrors of native assets        │
                     └──────────────────────────────────────────────────┘
@@ -157,7 +158,7 @@ compares every root — any replica can audit the operator.
 
 ### 6. Settlement AAs
 
-Twelve AAs, all resolved and posted by `obyte-local/aa_plan.js`:
+Seventeen AAs, all resolved and posted by `obyte-local/aa_plan.js`:
 
 1. **rollup** — standing pool (≥1000 GBYTE); `submit` posts height `h ==
    last_submitted + 1` with its roots; a live height cannot be resubmitted;
@@ -171,7 +172,11 @@ Twelve AAs, all resolved and posted by `obyte-local/aa_plan.js`:
    F4 health/haircut and F5 missed liquidation (`health`, a multi-trigger
    walk over the account's rows via `hbal`/`hloan`), F6 venue report vs the
    signed intent (`venue`), the report's post state (`vpost`) and the
-   takeover rule and position row (`vpos`). All large numbers are compared as strings in 13-digit or
+   takeover rule and position row (`vpos`), and the frame rules: a row
+   an op step may not change (`frame`: each descriptor names the row keys
+   it may touch) or the end-of-height step may not change (`fend`: stats,
+   pools, shrinking loans, fired triggers, due bond releases, reduce
+   intents, the balances those explain). All large numbers are compared as strings in 13-digit or
    7-digit chunks (Oscript numbers carry 15 significant digits).
 4. **vault** — custody only, no owner key: deposits of table assets
    (`{deposit:1, asset}`), proof-gated withdrawals (`amount + wd_ ≤ W`),
@@ -188,7 +193,7 @@ obyte-local/
   agents/minuend_rollup.aa      assertion chain, pool, finalize, verdicts
   agents/minuend_dispute.aa     deposit / withdraw / reject predicates
   agents/minuend_dispute_risk.aa  F1, F6 + router for the risk children
-  agents/minuend_dispute_*.aa   supply, borrow, repay, lpin, lpout, venue, vpost, vpos, health, hbal, hloan
+  agents/minuend_dispute_*.aa   supply, borrow, repay, lpin, lpout, venue, vpost, vpos, frame, fend, health, hbal, hloan
   agents/minuend_vault.aa       custody + native mirrors
   aa_plan.js                    which AA hardcodes which address
   deploy_mainnet.js / deploy_testnet.js  deploy all AAs and bind both dispute slots
@@ -224,12 +229,13 @@ docs/PROTOCOL.md / MECHANISMS.md / ROLLUP-UPGRADE.md
    briefly differ between replicas until DA replay converges them.
 6. **No audit, no production watcher.** `post_challenge.js` is a local
    aa-testkit CLI; `temp_data` bodies vanish after 24 h.
-7. **Unrelated rows are not judged.** Each predicate checks the rows its
-   op owns; a step that also rewrites another row (a third account's
-   balance, a loan, a supply row), and the end-of-height hooks apart from
-   F5, have no one-shot predicate yet — only full replay
-   (`Batch::validate_against`) catches them. A frame predicate is the next
-   design step.
+7. **Frame rules judge which rows change, not every amount.** A step
+   that rewrites a row its op does not name (a third account's balance,
+   another asset's price) is fraud (`frame`, `fend`), but inside the
+   allowed rows the end-of-height amounts (how much a repay trigger or the
+   netting moved, pool books after netting) and whether a user trigger
+   should have fired are not judged one-shot; governance finalize may touch
+   any `ast:` row (the proposal is not in the witness tree).
 
 ## License
 
