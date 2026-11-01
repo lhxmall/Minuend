@@ -573,6 +573,44 @@ impl Engine {
                     )
                     .map_err(map_state)
             }
+            Op::IssueAsset {
+                issuer,
+                symbol,
+                decimals,
+                max_supply,
+                mintable,
+                initial,
+            } => self
+                .state
+                .apply_issue_asset(
+                    *issuer,
+                    minuend_state::issue::Issue {
+                        symbol: *symbol,
+                        decimals: *decimals,
+                        max_supply: *max_supply,
+                        mintable: *mintable,
+                        initial: *initial,
+                    },
+                )
+                .map(|_| ())
+                .map_err(map_state),
+            Op::Mint {
+                issuer,
+                asset,
+                amount,
+            } => self
+                .state
+                .apply_mint(*issuer, *asset, *amount)
+                .map_err(map_state),
+            Op::Transfer {
+                from,
+                to,
+                asset,
+                amount,
+            } => self
+                .state
+                .apply_transfer(*from, *to, *asset, *amount)
+                .map_err(map_state),
             Op::CancelTrigger { account, id } => self
                 .state
                 .apply_cancel_trigger(*account, *id)
@@ -2500,5 +2538,100 @@ mod tests {
         assert_eq!(eng.state.loans[&(a_bob, A0)].debt, 4);
         assert_eq!(eng.state.accounts[&a_bob].collateral(), 1);
         assert_eq!(eng.state.accounts[&a_carol].collateral(), 3);
+    }
+    /// Issue, mint and transfer through signed ops; a native asset never
+    /// leaves through the vault.
+    #[test]
+    fn issue_mint_transfer_ops() {
+        let mut eng = Engine::new();
+        let (al, bob) = (sk(1), sk(2));
+        let (a_al, a_bob) = (acct_of(&al), acct_of(&bob));
+        let mut parent = genesis_id();
+        let mut run = |eng: &mut Engine, op: Op, who: &[u8; 32]| -> ExecEvent {
+            let u = sign_unit(vec![parent], op, who);
+            parent = unit_id(&u);
+            eng.ingest(u).unwrap().pop().unwrap()
+        };
+        let ok = |e: &ExecEvent| matches!(e, ExecEvent::Applied { .. });
+        let issue = Op::IssueAsset {
+            issuer: a_al,
+            symbol: minuend_types::symbol16("GOLD"),
+            decimals: 0,
+            max_supply: 100,
+            mintable: true,
+            initial: 60,
+        };
+        assert!(ok(&run(&mut eng, issue, &al)));
+        let gold = AssetId(2);
+        assert!(ok(&run(
+            &mut eng,
+            Op::Mint {
+                issuer: a_al,
+                asset: gold,
+                amount: 40
+            },
+            &al
+        )));
+        let e = run(
+            &mut eng,
+            Op::Mint {
+                issuer: a_al,
+                asset: gold,
+                amount: 1,
+            },
+            &al,
+        );
+        assert!(matches!(
+            e,
+            ExecEvent::Rejected {
+                reason: RejectReason::Risk,
+                ..
+            }
+        ));
+        let e = run(
+            &mut eng,
+            Op::Mint {
+                issuer: a_bob,
+                asset: gold,
+                amount: 1,
+            },
+            &bob,
+        );
+        assert!(matches!(
+            e,
+            ExecEvent::Rejected {
+                reason: RejectReason::BadAccount,
+                ..
+            }
+        ));
+        assert!(ok(&run(
+            &mut eng,
+            Op::Transfer {
+                from: a_al,
+                to: a_bob,
+                asset: gold,
+                amount: 30
+            },
+            &al
+        )));
+        assert_eq!(eng.state.accounts[&a_al].balance(gold), 70);
+        assert_eq!(eng.state.accounts[&a_bob].balance(gold), 30);
+        let e = run(
+            &mut eng,
+            Op::AssetWithdraw {
+                account: a_bob,
+                asset: gold,
+                amount: 1,
+                nonce: 1,
+            },
+            &bob,
+        );
+        assert!(matches!(
+            e,
+            ExecEvent::Rejected {
+                reason: RejectReason::NotFound,
+                ..
+            }
+        ));
     }
 }

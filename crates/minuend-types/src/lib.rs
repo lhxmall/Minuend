@@ -100,6 +100,10 @@ pub const CREATE_PROPOSAL_TAG: u8 = 35;
 /// User trigger op tags (E4).
 pub const SET_TRIGGER_TAG: u8 = 36;
 pub const CANCEL_TRIGGER_TAG: u8 = 37;
+/// Native asset issuance and transfer op tags (E5).
+pub const ISSUE_ASSET_TAG: u8 = 38;
+pub const MINT_TAG: u8 = 39;
+pub const TRANSFER_TAG: u8 = 40;
 /// Venue op tags (unified account E2).
 pub const BOND_EXECUTOR_TAG: u8 = 29;
 pub const UNBOND_EXECUTOR_TAG: u8 = 30;

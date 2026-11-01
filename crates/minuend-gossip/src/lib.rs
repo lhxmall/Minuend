@@ -314,6 +314,25 @@ fn decode_op(r: &mut Reader) -> Result<minuend_dag::Op, GossipError> {
             account: AccountId(r.arr32()?),
             id: r.u8()?,
         },
+        minuend_types::ISSUE_ASSET_TAG => Op::IssueAsset {
+            issuer: AccountId(r.arr32()?),
+            symbol: r.arr::<16>()?,
+            decimals: r.u8()?,
+            max_supply: r.u128()?,
+            mintable: r.bool()?,
+            initial: r.u128()?,
+        },
+        minuend_types::MINT_TAG => Op::Mint {
+            issuer: AccountId(r.arr32()?),
+            asset: AssetId(r.u32()?),
+            amount: r.u128()?,
+        },
+        minuend_types::TRANSFER_TAG => Op::Transfer {
+            from: AccountId(r.arr32()?),
+            to: AccountId(r.arr32()?),
+            asset: AssetId(r.u32()?),
+            amount: r.i128()?,
+        },
         _ => return Err(GossipError::Malformed),
     })
 }
@@ -728,6 +747,25 @@ mod tests {
             Op::CancelTrigger {
                 account: acct,
                 id: 255,
+            },
+            Op::IssueAsset {
+                issuer: acct,
+                symbol: *b"ABCDEFGHIJKLMNOP",
+                decimals: 18,
+                max_supply: u128::MAX,
+                mintable: true,
+                initial: 1,
+            },
+            Op::Mint {
+                issuer: acct,
+                asset: minuend_types::AssetId(9),
+                amount: u128::MAX,
+            },
+            Op::Transfer {
+                from: acct,
+                to: AccountId([9; 32]),
+                asset: minuend_types::AssetId(0),
+                amount: i128::MAX,
             },
             Op::SlashOracle {
                 challenger: acct,

@@ -6,6 +6,7 @@ use minuend_types::{
     INSURANCE_ACCOUNT, INSURANCE_SEED,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+pub mod issue;
 pub mod journal;
 pub mod lending;
 pub mod liquidation;
@@ -132,6 +133,9 @@ pub struct ChainState {
     pub trigger_cursor: Option<AccountId>,
     /// What the last end-of-height pass did.
     pub trigger_stats: TriggerStats,
+    // -----------------------------------------------------------------------
+    /// Issued supply per native asset (E5), see `issue.rs`.
+    pub native_supply: BTreeMap<AssetId, u128>,
 }
 
 /// An open governance proposal. `deadline_seq` and the quorum denominator
@@ -266,6 +270,7 @@ impl ChainState {
             triggers: BTreeMap::new(),
             trigger_cursor: None,
             trigger_stats: TriggerStats::default(),
+            native_supply: BTreeMap::new(),
         }
     }
     /// General window prune (new path, activation-gated). Legacy wrappers below.
@@ -683,6 +688,9 @@ impl ChainState {
             leaves.push(sha256(w.as_bytes()));
         }
         for w in self.trigger_wit_leaves() {
+            leaves.push(sha256(w.as_bytes()));
+        }
+        for w in self.issue_wit_leaves() {
             leaves.push(sha256(w.as_bytes()));
         }
         // Permanently-consumed deposit anchors (#24): one leaf per unit so
@@ -1293,6 +1301,7 @@ pub fn wit_leaves(state: &ChainState) -> Vec<String> {
     leaves.extend(state.lending_wit_leaves());
     leaves.extend(state.venue_wit_leaves());
     leaves.extend(state.trigger_wit_leaves());
+    leaves.extend(state.issue_wit_leaves());
     leaves.sort();
     if leaves.is_empty() {
         leaves.push(minuend_types::WIT_EMPTY_ELEMENT.to_string());

@@ -2,10 +2,10 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use minuend_types::{
     account_id_from_pubkey, sha256, AccountId, AssetId, Price, UnitId, Usd, ASSET_DEPOSIT_TAG,
     ASSET_WITHDRAW_TAG, BOND_EXECUTOR_TAG, BORROW_TAG, CANCEL_INTENT_TAG, CANCEL_TRIGGER_TAG,
-    CREATE_POOL_TAG, CREATE_PROPOSAL_TAG, LIQUIDATE_TAG, MAX_PARENTS, POOL_DEPOSIT_TAG,
-    POOL_WITHDRAW_TAG, REPAY_TAG, REPORT_PRICE_TAG, SET_CREDIT_LIMIT_TAG, SET_TRIGGER_TAG,
-    SLASH_ORACLE_TAG, SUBMIT_INTENT_TAG, UNBOND_EXECUTOR_TAG, UPDATE_EXTERNAL_PRICE_TAG,
-    VENUE_REPORT_TAG,
+    CREATE_POOL_TAG, CREATE_PROPOSAL_TAG, ISSUE_ASSET_TAG, LIQUIDATE_TAG, MAX_PARENTS, MINT_TAG,
+    POOL_DEPOSIT_TAG, POOL_WITHDRAW_TAG, REPAY_TAG, REPORT_PRICE_TAG, SET_CREDIT_LIMIT_TAG,
+    SET_TRIGGER_TAG, SLASH_ORACLE_TAG, SUBMIT_INTENT_TAG, TRANSFER_TAG, UNBOND_EXECUTOR_TAG,
+    UPDATE_EXTERNAL_PRICE_TAG, VENUE_REPORT_TAG,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -168,6 +168,29 @@ pub enum Op {
     },
     /// Remove trigger `id`.
     CancelTrigger { account: AccountId, id: u8 },
+    /// Issue a native asset: `symbol` (right-zero-padded), `decimals`,
+    /// supply cap, whether more may be minted, `initial` to the issuer.
+    IssueAsset {
+        issuer: AccountId,
+        symbol: [u8; 16],
+        decimals: u8,
+        max_supply: u128,
+        mintable: bool,
+        initial: u128,
+    },
+    /// Issuer mints `amount` more of a mintable native asset.
+    Mint {
+        issuer: AccountId,
+        asset: AssetId,
+        amount: u128,
+    },
+    /// Move `amount` of `asset` from `from` to `to`.
+    Transfer {
+        from: AccountId,
+        to: AccountId,
+        asset: AssetId,
+        amount: Usd,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -460,6 +483,44 @@ fn encode_op(b: &mut Vec<u8>, op: &Op) {
             b.extend_from_slice(&account.0);
             b.push(*id);
         }
+        Op::IssueAsset {
+            issuer,
+            symbol,
+            decimals,
+            max_supply,
+            mintable,
+            initial,
+        } => {
+            b.push(ISSUE_ASSET_TAG);
+            b.extend_from_slice(&issuer.0);
+            b.extend_from_slice(symbol);
+            b.push(*decimals);
+            b.extend_from_slice(&max_supply.to_le_bytes());
+            b.push(u8::from(*mintable));
+            b.extend_from_slice(&initial.to_le_bytes());
+        }
+        Op::Mint {
+            issuer,
+            asset,
+            amount,
+        } => {
+            b.push(MINT_TAG);
+            b.extend_from_slice(&issuer.0);
+            b.extend_from_slice(&asset.0.to_le_bytes());
+            b.extend_from_slice(&amount.to_le_bytes());
+        }
+        Op::Transfer {
+            from,
+            to,
+            asset,
+            amount,
+        } => {
+            b.push(TRANSFER_TAG);
+            b.extend_from_slice(&from.0);
+            b.extend_from_slice(&to.0);
+            b.extend_from_slice(&asset.0.to_le_bytes());
+            b.extend_from_slice(&amount.to_le_bytes());
+        }
     }
 }
 
@@ -556,6 +617,8 @@ fn account_matches(unit: &Unit) -> bool {
         | Op::CancelIntent { account, .. } => *account == expected,
         Op::VenueReport { executor, .. } => *executor == expected,
         Op::SetTrigger { account, .. } | Op::CancelTrigger { account, .. } => *account == expected,
+        Op::IssueAsset { issuer, .. } | Op::Mint { issuer, .. } => *issuer == expected,
+        Op::Transfer { from, .. } => *from == expected,
     }
 }
 

@@ -343,6 +343,40 @@ pub fn ops_element(unit_hex: &str, op: &minuend_dag::Op) -> String {
             c
         ),
         CancelTrigger { account, id } => format!("tc:{}:{}", hex::encode(account.0), id),
+        // Native assets (E5): F1 (transfer) and F2 (over-issuance) parse
+        // these; the new asset's id is the pre-state `nai:` leaf.
+        IssueAsset {
+            issuer,
+            decimals,
+            max_supply,
+            mintable,
+            initial,
+            ..
+        } => format!(
+            "ia:{}:{}:{}:{}:{}",
+            hex::encode(issuer.0),
+            decimals,
+            max_supply,
+            u8::from(*mintable),
+            initial
+        ),
+        Mint {
+            issuer,
+            asset,
+            amount,
+        } => format!("mi:{}:{}:{}", hex::encode(issuer.0), asset.0, amount),
+        Transfer {
+            from,
+            to,
+            asset,
+            amount,
+        } => format!(
+            "t:{}:{}:{}:{}",
+            hex::encode(from.0),
+            hex::encode(to.0),
+            asset.0,
+            amount
+        ),
         _ => format!("x:{unit_hex}"),
     }
 }
@@ -1876,6 +1910,25 @@ mod tests {
             ops_element("ff", &l),
             format!("L:{hexa}:{}:0:2:5", hex::encode([0xcdu8; 32]))
         );
+        let t = Op::Transfer {
+            from: a,
+            to: AccountId([0xcd; 32]),
+            asset: minuend_types::AssetId(3),
+            amount: 9,
+        };
+        assert_eq!(
+            ops_element("ff", &t),
+            format!("t:{hexa}:{}:3:9", hex::encode([0xcdu8; 32]))
+        );
+        let i = Op::IssueAsset {
+            issuer: a,
+            symbol: [b'X'; 16],
+            decimals: 2,
+            max_supply: 100,
+            mintable: false,
+            initial: 7,
+        };
+        assert_eq!(ops_element("ff", &i), format!("ia:{hexa}:2:100:0:7"));
         // Rejected: the op's fields are never committed, only the unit.
         assert_eq!(ops_element_for("ff", &w, false), "R:ff");
         assert_eq!(ops_element_for("ff", &w, true), ops_element("ff", &w));
