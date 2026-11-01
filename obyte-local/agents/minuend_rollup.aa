@@ -20,7 +20,7 @@
 	// (trace/ops/fills arrays); da_unit_<h> pins that unit. The AA does NOT
 	// inspect unit[trigger.unit].messages (fragile at eval time).
 	// State vars:
-	//   last_submitted, last_finalized, dispute_aa, dispute_fill_aa
+	//   last_submitted, last_finalized, dispute_aa, dispute2_aa
 	//   submitted_at_<h>, state_root_<h>, aa_forest_<h> (1024 hex),
 	//   prev_<h>, wit_root_<h>, trace_root_<h>, units_root_<h>,
 	//   units_set_root_<h>, ops_root_<h>, fills_root_<h>,
@@ -53,16 +53,19 @@
 				]
 			},
 			{
-				if: "{trigger.data.set_dispute_fill}",
+				// Second dispute-AA slot (was the fill-math dispute AA, removed
+				// in the unified-account refactor). Left unbound until a new
+				// dispute AA is deployed into it.
+				if: "{trigger.data.set_dispute2}",
 				init: "{
-					if (trigger.address != 'DISPUTE_FILL_AA_HERE' OR var['dispute_fill_aa'])
+					if (trigger.address != 'DISPUTE2_AA_HERE' OR var['dispute2_aa'])
 						bounce('not authorized');
 				}",
 				messages: [
 					{
 						app: "state",
 						state: "{
-							var['dispute_fill_aa'] = trigger.address;
+							var['dispute2_aa'] = trigger.address;
 						}"
 					}
 				]
@@ -263,7 +266,7 @@
 				if: "{trigger.data.verdict}",
 				init: "{
 					$da = (var['dispute_aa'] otherwise 0);
-					$df = (var['dispute_fill_aa'] otherwise 0);
+					$df = (var['dispute2_aa'] otherwise 0);
 					if (trigger.address != $da AND trigger.address != $df)
 						bounce('not dispute');
 					if (trigger.data.verdict != 'fraud')

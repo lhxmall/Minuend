@@ -178,7 +178,7 @@ operator。
    `data_root` 哈希按序直接拼接的原始 gunzip 包字节。新 watcher 先验原始 root，
    再只在解析副本中为旧包补缺失边界；新旧 producer/watcher 可兼容滚动，无需
    framing version。单包也校验原始 `data_root`。
-2. **揭发（dispute / dispute_fill）** — 窗内任何人提交一枪谓词（deposit/withdraw/omit/fill_math/ghost/skip）；P-omit 当前禁用并恒 bounce `no fraud`（#23），因此目前不能链上挑战漏单。其他谓词验不过也 bounce `no fraud`，高度不动；验过则 `{verdict:'fraud'}`，rollup 从 operator 常备池扣 5e11、高度重开。无应诉回合。
+2. **揭发（dispute）** — 窗内任何人提交一枪谓词（deposit/withdraw/escrow/omit；fill_math/ghost/skip 与 fill dispute AA 已在统一账户改造中删除，rollup 保留一个未绑定的「第二个 dispute AA」槽位 `set_dispute2`）；P-omit 当前禁用并恒 bounce `no fraud`（#23），因此目前不能链上挑战漏单。其他谓词验不过也 bounce `no fraud`，高度不动；验过则 `{verdict:'fraud'}`，rollup 从 operator 常备池扣 5e11、高度重开。无应诉回合。
 3. **finalize（rollup）** — `submitted_at+3600` 且未冻结 → `last_finalized=h`，竞速奖 20000 bytes，不再记 sbond。链空闲（`last_submitted==last_finalized`）时 `{claim:'pool'}` 取回池子。`{escape_finalize}` 为 7 天停滞门。
 4. **withdraw（vault）** — 只读 `var[ROLLUP]['aa_forest_'||last_finalized]`，原 16 深 Merkle 折叠与 W 防重放不变。`{escape_withdraw}` 在 vault AA 中无对应 case（vault 只有 `deposit` / `deposit_perp` / `withdraw`），按未匹配触发 bounce。
 5. **force（rollup inbox）** — `{force, unit_id}` 记录抗审查请求；P-omit 当前禁用，暂不能链上挑战漏收。
@@ -200,7 +200,6 @@ obyte-local/
   agents/minuend_vault.aa          金库（deposit/withdraw）
   agents/minuend_rollup.aa         主张链
   agents/minuend_dispute.aa        充提/漏单谓词
-  agents/minuend_dispute_fill.aa   成交谓词
   test_settlement_aa.js          三门 AA E2E（Linux/CI；win32 skip）
   deploy_mainnet.js / issue_perp.js  主网发 AA / 发 PERP
   post_batch.js                  本地 aa-testkit temp_data+submit → finalize → claim；未接生产

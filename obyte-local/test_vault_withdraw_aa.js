@@ -71,11 +71,11 @@ function writeResolved(file, subs, out) {
 const ROLLUP_ADDR = chashOf(
   readDef("minuend_rollup.aa")
     .split("DISPUTE_AA_HERE").join("00000000000000000000000000000000")
-    .split("DISPUTE_FILL_AA_HERE").join("00000000000000000000000000000000")
+    .split("DISPUTE2_AA_HERE").join("00000000000000000000000000000000")
 );
 const ROLLUP_SRC = writeResolved("minuend_rollup.aa", {
   DISPUTE_AA_HERE: "00000000000000000000000000000000",
-  DISPUTE_FILL_AA_HERE: "00000000000000000000000000000000",
+  DISPUTE2_AA_HERE: "00000000000000000000000000000000",
 }, ".e2e_vault_rollup.aa");
 const VAULT_SRC = writeResolved("minuend_vault.aa", { ROLLUP_AA_HERE: ROLLUP_ADDR, PERP_ASSET_ID_HERE: "base" }, ".e2e_vault_withdraw.aa");
 

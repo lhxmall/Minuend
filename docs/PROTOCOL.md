@@ -264,7 +264,7 @@ TooManyUnits 上限（200000）在 from_applied 就挡住超大批次。
 状态变量（rollup AA；`<h>` 为高度后缀）：
 
 ```
-last_submitted, last_finalized, dispute_aa, dispute_fill_aa
+last_submitted, last_finalized, dispute_aa, dispute2_aa
 submitted_at_h, state_root_h, aa_forest_h (1024 hex), prev_h,
   wit_root_h, trace_root_h, units_root_h, units_set_root_h,
   ops_root_h, fills_root_h, unit_count_h, wit_count_h, fill_count_h
@@ -295,8 +295,9 @@ submit(h)    h == last_submitted+1 ∧ chain_id='minuend-v2' ∧ 双根 + 六个
                欺诈重开的后续高度可自由覆盖；
                prev 必须等于上一高度 state_root（除非上一高度已 frozen=2）
 
-fraud(h)     窗内（submitted_at+3600）任何人打 dispute / dispute_fill：
-             deposit | withdraw | escrow(Cancel only) | fill_math | ghost | skip
+fraud(h)     窗内（submitted_at+3600）任何人打 dispute：
+             deposit | withdraw | escrow(Cancel only)
+             （fill_math / ghost / skip 已删除）
              当前 P-omit 不可用：force 只存时间戳，不能证明 unit 存在，
              omit case 恒 bounce('no fraud')
              P-escrow 仅用于 Cancel：post collateral 必须精确等于 pre

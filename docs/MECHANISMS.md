@@ -671,14 +671,14 @@ AA 只能做字符串拼接与 sha256——它无法解析 i128 LE、无法遍�
 
 ## 10. 结算 AA 状态机（CHAIN_ID=minuend-v2）
 
-三个 AA 分属三类职责：`minuend_rollup.aa`（主张链）、两个 dispute AA
-（`minuend_dispute.aa` 充提与 Cancel-only escrow；P-omit 禁用、`minuend_dispute_fill.aa` 成交）和
+三个 AA 分属三类职责：`minuend_rollup.aa`（主张链）、dispute AA
+（`minuend_dispute.aa` 充提与 Cancel-only escrow；P-omit 禁用；rollup 另留一个未绑定的第二 dispute 槽）和
 `minuend_vault.aa`（托管）。金库无 owner key，claim 在 rollup。
 
 rollup 状态变量（`<h>` 为高度后缀）：
 
 ```
-last_submitted, last_finalized, dispute_aa, dispute_fill_aa
+last_submitted, last_finalized, dispute_aa, dispute2_aa
 submitted_at_h, state_root_h, aa_forest_h(1024 hex), prev_h
 wit_root_h, trace_root_h, units_root_h, units_set_root_h
 ops_root_h, fills_root_h, unit_count_h, wit_count_h, fill_count_h
@@ -714,16 +714,15 @@ sbond_<addr>, reward_<addr>, slash_reward_<addr>（sbond 仅遗留 claim 路径�
   活高度重发（h ≤ last_submitted 且 frozen≠2）→ bounce('height taken')；
   frozen==2 高度原位重提复位 frozen=0。无 lock。
 
-### 10.2 谓词揭发 — dispute / dispute_fill
+### 10.2 谓词揭发 — dispute
 
 | 谓词 | AA | 证明什么 |
 |---|---|---|
 | deposit / withdraw（含 D/W gov） | dispute | op 前后余额算术（含 pre_absent 非成员） |
 | escrow（P-escrow） | dispute | 仅 Cancel：post collateral 必须精确等于 pre collateral + 被撤订单 pre-leaf 的 `margin_left`；Place escrow 没有此证明分支 |
 | omit | dispute | 当前禁用：force 只记录时间戳，不能证明 unit 存在；该 case 恒 bounce `no fraud` |
-| fill_math | dispute_fill | 普通受支持成交的账户/订单身份与 collateral 恒等式（含逐仓 post、释放、PnL、taker fee）；任何负的预期 collateral 都 bounce `no fraud`，不作欺诈判定；ADL kind-2 不在此证明路径内；仓位 entry 比较容差为 ±1 个最小单位 |
-| ghost | dispute_fill | 成交的 maker 订单 id 前缀区间不在 pre_wit |
-| skip | dispute_fill | pre_wit 中存在更优活单未成交 |
+
+fill_math / ghost / skip 三个成交谓词及 `minuend_dispute_fill.aa` 已在统一账户改造中删除。
 
 公共门：`frozen`/`submitted_at+3600`、stale-root 对比 rollup 变量、
 所有成员证明 `.root` 必须等于对应 pre_wit/post_wit/roots。
@@ -732,7 +731,7 @@ sbond_<addr>, reward_<addr>, slash_reward_<addr>（sbond 仅遗留 claim 路径�
 `{verdict:'fraud', height, challenger}` 给 rollup。
 ### 10.3 verdict(h) — rollup
 
-`trigger.address ∈ {dispute_aa, dispute_fill_aa}` ∧ verdict=='fraud'
+`trigger.address ∈ {dispute_aa, dispute2_aa}`（第二槽当前未绑定） ∧ verdict=='fraud'
 ∧ 高度 live ∧ 窗内 ∧ challenger 是合法 32 字符地址
 → frozen_h=2、清 state_root/aa_forest/aa_root/active_bond/fee_winner、
   last_submitted **保持为 h**（失败高度钉住，不再回退 h-1——回退会让

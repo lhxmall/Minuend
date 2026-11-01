@@ -382,7 +382,7 @@ fn check_height(
 /// If `MINUEND_WATCH_MNEMONIC` is set, spawn `obyte-local/post_challenge.js`.
 /// Unset mnemonic → print-only (caller already prints the alert).
 /// A built proof is written to a temp `proof.json` and passed as
-/// `--pred/--proof` (plus `--fill` for the fill AA); without a proof the
+/// `--pred/--proof`; without a proof the
 /// spawn is skipped — never post without `--pred` and `--proof`.
 fn maybe_post_challenge(
     config: &WatchConfig,
@@ -412,14 +412,13 @@ fn maybe_post_challenge(
         return;
     }
     eprintln!(
-        "spawning: node {} --height {} --pred {} --proof {} {}",
+        "spawning: node {} --height {} --pred {} --proof {}",
         script.display(),
         h,
         p.pred,
         path.display(),
-        if p.fill_aa { "--fill" } else { "" },
     );
-    let mut args: Vec<std::ffi::OsString> = vec![
+    let args: Vec<std::ffi::OsString> = vec![
         script.as_os_str().to_owned(),
         std::ffi::OsStr::new("--height").to_owned(),
         std::ffi::OsStr::new(&h_s).to_owned(),
@@ -430,9 +429,6 @@ fn maybe_post_challenge(
         std::ffi::OsStr::new("--hub").to_owned(),
         std::ffi::OsStr::new(&hub).to_owned(),
     ];
-    if p.fill_aa {
-        args.push(std::ffi::OsStr::new("--fill").to_owned());
-    }
     // Hub flag is accepted for log parity; the poster resolves addresses
     // from deployment.json / env like the other operator scripts.
     match Command::new("node").args(args).status() {

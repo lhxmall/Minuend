@@ -31,24 +31,18 @@ function arg(name, def) {
   const i = process.argv.indexOf("--" + name);
   return i > -1 && process.argv[i + 1] ? process.argv[i + 1] : def;
 }
-function flag(name) {
-  return process.argv.indexOf("--" + name) > -1;
-}
 
 let network;
 
 async function main() {
   const deploy = JSON.parse(fs.readFileSync(path.join(__dirname, "deployment.json"), "utf8"));
-  const useFill = flag("fill");
-  const dispute = useFill
-    ? deploy.dispute_fill_aa_address || process.env.MINUEND_DISPUTE_FILL_AA
-    : deploy.dispute_aa_address || process.env.MINUEND_DISPUTE_AA;
+  const dispute = deploy.dispute_aa_address || process.env.MINUEND_DISPUTE_AA;
   const rollup = deploy.rollup_aa_address || process.env.MINUEND_ROLLUP_AA;
   if (!dispute || !rollup) throw new Error("deployment.json dispute_aa_address/rollup_aa_address missing");
   const height = Number(arg("height"));
   const pred = arg("pred", "deposit");
   const proofFile = arg("proof");
-  if (!height || !proofFile) throw new Error("usage: node post_challenge.js --height N --pred deposit --proof proof.json [--fill]");
+  if (!height || !proofFile) throw new Error("usage: node post_challenge.js --height N --pred deposit --proof proof.json");
   // #37-2: the proof path used to be stored and never read — the script
   // then referenced an undefined `proof` and threw ReferenceError before
   // sending anything. Read and shape-check it here.
@@ -82,12 +76,12 @@ async function main() {
   // bind bounces 'not authorized' — the rollup keeps the first binder).
   const rv = await challenger.readAAStateVars(rollup);
   const rvars = rv.vars || rv;
-  const boundKey = useFill ? "dispute_fill_aa" : "dispute_aa";
+  const boundKey = "dispute_aa";
   if (!rvars[boundKey]) {
     const bind = await challenger.triggerAaWithData({
       toAddress: dispute,
       amount: 20000,
-      data: Object.assign({ rollup }, useFill ? { bind_fill: 1 } : { bind: 1 }),
+      data: { rollup, bind: 1 },
     });
     if (bind.error) throw new Error("bind failed: " + bind.error);
     await network.witnessUntilStable(bind.unit);

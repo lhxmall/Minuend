@@ -224,9 +224,11 @@ Three AA instances across three roles (`minuend_rollup`, two dispute AAs, and
    `h == last_submitted+1`; a live height re-submit bounces
    `height taken` (fraud-reopened successors overwrite freely). Window:
    `submitted_at + 3600 s`.
-2. **Fraud (dispute / dispute_fill)** — inside the window anyone submits a
-   one-shot predicates for deposit/withdraw, escrow (Cancel refunds only),
-   fill_math, ghost, and skip. P-omit is disabled. Failing predicates bounce
+2. **Fraud (dispute)** — inside the window anyone submits a
+   one-shot predicates for deposit/withdraw and escrow (Cancel refunds only).
+   P-omit is disabled. (fill_math/ghost/skip and the fill dispute AA were
+   removed in the unified-account refactor; the rollup keeps an unbound
+   second dispute-AA slot, `set_dispute2`.) Failing predicates bounce
    `no fraud` and leave the height alone; a proven one
    forwards `{verdict:'fraud'}` and the rollup slashes 5e11 off the
    operator's standing pool and reopens the height. No response rounds.
@@ -262,7 +264,6 @@ obyte-local/
   agents/minuend_vault.aa          custody (deposit/withdraw)
   agents/minuend_rollup.aa         assertion chain
   agents/minuend_dispute.aa        deposit/withdraw/Cancel-escrow; P-omit disabled
-  agents/minuend_dispute_fill.aa   fill predicates
   test_settlement_aa.js          three-AA E2E (Linux/CI; win32 skips)
   deploy_mainnet.js / issue_perp.js  mainnet AA deploy / PERP issuance
   post_batch.js                  local aa-testkit temp_data+submit → finalize → claim; not production-connected

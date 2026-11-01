@@ -5,7 +5,7 @@
 > challenge/respond/finalize/withdraw all inside `minuend_vault.aa`,
 > `SUBMIT_BOND_NET = 50 000` bytes, 64-hex `aa_root`). The code has since
 > been restructured to **settlement v2**: `chain_id = 'minuend-v2'`, four AAs
-> (`minuend_rollup` assertion log + `minuend_dispute`/`minuend_dispute_fill`
+> (`minuend_rollup` assertion log + `minuend_dispute` (fill dispute AA removed)
 > one-shot predicates + pure-custody `minuend_vault`), standing pool
 > (`pool >= 1e12`), no lock / no pay-to-kill, and a 1024-hex sharded
 > `aa_forest`. File:line references, AA variable names, bond amounts and
