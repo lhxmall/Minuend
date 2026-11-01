@@ -88,6 +88,19 @@
 			return $fmt($hi($a) - $hi($b) - $c, $l + $c * 10000000000000);
 		};
 		$lt = ($a, $b) => length($a) < length($b) OR (length($a) == length($b) AND $a < $b);
+		// Fields as strings: split(), array elements and trigger.data turn
+		// numeric-looking text into 15-digit numbers (a 20-digit balance
+		// comes back rounded), so big values are cut out of leaves and
+		// descriptors with index_of/substring. $f0: the first field;
+		// $cut: everything after the first ':'.
+		$f0 = ($s) => {
+			$i = index_of($s, ':');
+			return $i < 0 ? $s : substring($s, 0, $i);
+		};
+		$cut = ($s) => {
+			$i = index_of($s, ':');
+			return $i < 0 ? '' : substring($s, $i + 1);
+		};
 		// ---- end shared risk getters ----
 		// ---- shared chunk getters (borrow, repay, lpin, lpout AAs) ----
 		// Big decimals as 8 little-endian 7-digit chunks (up to 56
@@ -160,8 +173,8 @@
 				init: "{
 					$head(trigger.data);
 					$risk = trigger.data.risk;
-					if (typeof($risk) != 'string' OR length($risk) != 32 OR !is_valid_address($risk))
-						bounce('bad risk');
+					// is_valid_address is false for any non-address value.
+					if (!is_valid_address($risk)) bounce('bad risk');
 					$p = split(trigger.data.op, ':');
 					if (array_length($p) != 4 OR $p[0] != 'pw') bounce('no fraud');
 					$pp = 'pool:' || $p[2] || ':';
@@ -172,24 +185,36 @@
 					$Q1 = $get(trigger.data.lp1, $lq, trigger.data.post_wit);
 					if (typeof($P0) == 'boolean' OR typeof($Q0) == 'boolean' OR typeof($P1) == 'boolean' OR typeof($Q1) == 'boolean')
 						bounce('bad leaf proof');
-					$amt = $p[3];
-					$q = trigger.data.q;
+					$amt = $cut(substring(trigger.data.op, 68));
+					// q rides as 'q' || shares (trigger.data would turn a bare
+					// number into a 15-digit one). Any other shape only ever
+					// fails the exact q·D <= N < (q+1)·D test below.
+					$q = substring(trigger.data.q, 1);
 					// Lengths only: a non-canonical q or amount is numerically the
 					// same value in every use below (string tests compare with '0').
 					if (length($amt) > 26 OR length($q) > 26) bounce('out of range');
 					if ($P0 != '' AND $amt != '0'){
-						$f = split($P0, ':');
-						if (array_length($f) != 7 OR length($f[2]) > 26 OR length($f[3]) > 26 OR length($f[4]) > 26) bounce('out of range');
+						// pool:{asset}:{cash}:{lent}:{shares}:{rate}:{manager}:
+						// each field after the asset gets a 'q' so split() keeps
+						// it a string (cheaper here than $f0/$cut).
+						$f = split('q' || replace(substring($P0, length($pp)), ':', ':q'), ':');
+						if (array_length($f) != 5) bounce('out of range');
+						$cash = substring($f[0], 1);
+						$lent = substring($f[1], 1);
+						$shares = substring($f[2], 1);
+						// {rate}:{manager}, carried unchanged to the post row.
+						$tl = ':' || substring($f[3], 1) || ':' || substring($f[4], 1);
+						if (length($cash) > 26 OR length($lent) > 26 OR length($shares) > 26) bounce('out of range');
 						$held = $Q0 == '' ? '0' : $fld($Q0, $lq);
 						if (length($held) > 26) bounce('out of range');
-						$v = $add($f[2], $f[3]);
-						if (!$lt($held, $amt) AND $f[4] != '0'){
-							$D = $arr($f[4]);
+						$v = $add($cash, $lent);
+						if (!$lt($held, $amt) AND $shares != '0'){
+							$D = $arr($shares);
 							$N = $mul($arr($amt), $arr($v));
 							$qd = $mul($arr($q), $D);
 							if ($lta($N, $qd) OR !$lta($N, $adda($qd, $D))) bounce('bad q');
-							if ($q != '0' AND !$lt($f[2], $q) AND !$lt($f[4], $amt)
-								AND $P1 == ($pp || $sub($f[2], $q) || ':' || $f[3] || ':' || $sub($f[4], $amt) || ':' || $f[5] || ':' || $f[6])
+							if ($q != '0' AND !$lt($cash, $q) AND !$lt($shares, $amt)
+								AND $P1 == ($pp || $sub($cash, $q) || ':' || $lent || ':' || $sub($shares, $amt) || $tl)
 								AND $Q1 == ($held == $amt ? '' : $lq || $sub($held, $amt)))
 								bounce('no fraud');
 						}

@@ -88,6 +88,19 @@
 			return $fmt($hi($a) - $hi($b) - $c, $l + $c * 10000000000000);
 		};
 		$lt = ($a, $b) => length($a) < length($b) OR (length($a) == length($b) AND $a < $b);
+		// Fields as strings: split(), array elements and trigger.data turn
+		// numeric-looking text into 15-digit numbers (a 20-digit balance
+		// comes back rounded), so big values are cut out of leaves and
+		// descriptors with index_of/substring. $f0: the first field;
+		// $cut: everything after the first ':'.
+		$f0 = ($s) => {
+			$i = index_of($s, ':');
+			return $i < 0 ? $s : substring($s, 0, $i);
+		};
+		$cut = ($s) => {
+			$i = index_of($s, ':');
+			return $i < 0 ? '' : substring($s, $i + 1);
+		};
 		// ---- end shared risk getters ----
 		// ---- shared chunk getters (borrow, repay, lpin, lpout AAs) ----
 		// Big decimals as 8 little-endian 7-digit chunks (up to 56
@@ -179,25 +192,37 @@
 					if (typeof($P0) == 'boolean' OR typeof($L0) == 'boolean' OR typeof($C0) == 'boolean'
 						OR typeof($P1) == 'boolean' OR typeof($L1) == 'boolean')
 						bounce('bad leaf proof');
-					$amt = $p[3];
+					$amt = $cut(substring(trigger.data.op, 67));
 					if (length($amt) > 26) bounce('out of range');
 					// Pre-state values are canonical in any batch honest up
 					// to this op; only their length is checked here.
 					if ($P0 != '' AND $amt != '0' AND true){
-						$f = split($P0, ':');
-						if (array_length($f) != 7 OR length($f[2]) > 26 OR length($f[3]) > 26 OR length($f[5]) > 7)
+						// pool:{asset}:{cash}:{lent}:{shares}:{rate}:{manager},
+						// cut as strings (see $f0/$cut).
+						$t0 = substring($P0, length($pp));
+						$t1 = $cut($t0);
+						$t2 = $cut($t1);
+						$t3 = $cut($t2);
+						$cash = $f0($t0);
+						$lent = $f0($t1);
+						$shares = $f0($t2);
+						$rate = $f0($t3);
+						$mgr = $cut($t3);
+						if ($mgr == '' OR length($cash) > 26 OR length($lent) > 26 OR length($rate) > 7)
 							bounce('out of range');
-						$g = split($L0 == '' ? 'loan:x:x:0:' || ($h - 1) : $L0, ':');
-						if (array_length($g) != 5 OR length($g[3]) > 26) bounce('out of range');
-						$dh = $h - 1 - $g[4];
+						// loan:{acct}:{asset}:{debt}:{since}
+						$lt0 = $L0 == '' ? '0:' || ($h - 1) : substring($L0, length($lp));
+						$debt = $f0($lt0);
+						if (length($debt) > 26) bounce('out of range');
+						$dh = $h - 1 - $cut($lt0);
 						if ($dh < 0 OR $dh > 9999999) bounce('out of range');
-						$x = $str($mulsm($mulsm($arr($g[3]), 0 + $f[5]), $dh));
+						$x = $str($mulsm($mulsm($arr($debt), 0 + $rate), $dh));
 						$i = length($x) > 12 ? substring($x, 0, length($x) - 12) : '0';
 						if (length($i) > 26) bounce('out of range');
-						$owed = $add($g[3], $i);
+						$owed = $add($debt, $i);
 						$d1 = $add($owed, $amt);
-						if (!$lt($f[2], $amt) AND !$lt($C0 == '' ? '0' : $fld($C0, $cp), $d1)
-							AND $P1 == ($pp || $sub($f[2], $amt) || ':' || $add($add($f[3], $i), $amt) || ':' || $f[4] || ':' || $f[5] || ':' || $f[6])
+						if (!$lt($cash, $amt) AND !$lt($C0 == '' ? '0' : $fld($C0, $cp), $d1)
+							AND $P1 == ($pp || $sub($cash, $amt) || ':' || $add($add($lent, $i), $amt) || ':' || $shares || ':' || $rate || ':' || $mgr)
 							AND $L1 == ($lp || $d1 || ':' || ($h - 1)))
 							bounce('no fraud');
 					}

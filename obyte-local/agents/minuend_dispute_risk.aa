@@ -116,6 +116,19 @@
 			return $fmt($hi($a) - $hi($b) - $c, $l + $c * 10000000000000);
 		};
 		$lt = ($a, $b) => length($a) < length($b) OR (length($a) == length($b) AND $a < $b);
+		// Fields as strings: split(), array elements and trigger.data turn
+		// numeric-looking text into 15-digit numbers (a 20-digit balance
+		// comes back rounded), so big values are cut out of leaves and
+		// descriptors with index_of/substring. $f0: the first field;
+		// $cut: everything after the first ':'.
+		$f0 = ($s) => {
+			$i = index_of($s, ':');
+			return $i < 0 ? $s : substring($s, 0, $i);
+		};
+		$cut = ($s) => {
+			$i = index_of($s, ':');
+			return $i < 0 ? '' : substring($s, $i + 1);
+		};
 		// ---- end shared risk getters ----
 	}",
 	messages: {

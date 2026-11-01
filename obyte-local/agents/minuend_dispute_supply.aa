@@ -93,6 +93,19 @@
 			return $fmt($hi($a) - $hi($b) - $c, $l + $c * 10000000000000);
 		};
 		$lt = ($a, $b) => length($a) < length($b) OR (length($a) == length($b) AND $a < $b);
+		// Fields as strings: split(), array elements and trigger.data turn
+		// numeric-looking text into 15-digit numbers (a 20-digit balance
+		// comes back rounded), so big values are cut out of leaves and
+		// descriptors with index_of/substring. $f0: the first field;
+		// $cut: everything after the first ':'.
+		$f0 = ($s) => {
+			$i = index_of($s, ':');
+			return $i < 0 ? $s : substring($s, 0, $i);
+		};
+		$cut = ($s) => {
+			$i = index_of($s, ':');
+			return $i < 0 ? '' : substring($s, $i + 1);
+		};
 		// ---- end shared risk getters ----
 	}",
 	messages: {
@@ -116,27 +129,36 @@
 					$ia = $p[0] == 'ia';
 					if (!$ia AND $p[0] != 'mi') bounce('no fraud');
 					if (array_length($p) != ($ia ? 6 : 4)) bounce('no fraud');
+					// big fields as strings: {max} and {initial} of ia:, {amount}
+					// of mi: (after the 64-hex issuer at 3..66).
+					$t = substring(trigger.data.op, 68);
+					$m3 = $ia ? $f0($cut($t)) : $cut($t);
+					$m5 = $cut($cut($cut($t)));
 					if ($ia){
 						$nai = $get(trigger.data.nai, 'nai:', trigger.data.pre_wit);
 						if (typeof($nai) == 'boolean' OR $nai == '') bounce('bad leaf proof');
 						$pfx = 'sup:' || $fld($nai, 'nai:') || ':';
 						$l1 = $get(trigger.data.post, $pfx, trigger.data.post_wit);
 						if (typeof($l1) == 'boolean') bounce('bad leaf proof');
-						if (!$dig($p[3]) OR !$dig($p[5])) bounce('out of range');
-						if (length($p[3]) <= 26 AND $p[3] != '0' AND !$lt($p[3], $p[5])
-							AND $l1 == ($pfx || $p[5] || ':' || $p[3] || ':' || $p[4] || ':' || $p[1]))
+						if (!$dig($m3) OR !$dig($m5)) bounce('out of range');
+						if (length($m3) <= 26 AND $m3 != '0' AND !$lt($m3, $m5)
+							AND $l1 == ($pfx || $m5 || ':' || $m3 || ':' || $p[4] || ':' || $p[1]))
 							bounce('no fraud');
 					} else {
 						$pfx = 'sup:' || $p[2] || ':';
 						$l0 = $get(trigger.data.pre, $pfx, trigger.data.pre_wit);
 						$l1 = $get(trigger.data.post, $pfx, trigger.data.post_wit);
 						if (typeof($l0) == 'boolean' OR typeof($l1) == 'boolean') bounce('bad leaf proof');
-						if (!$dig($p[3])) bounce('out of range');
+						if (!$dig($m3)) bounce('out of range');
 						if ($l0 != ''){
 							$s = split($l0, ':');
-							if (!$num($s[2]) OR !$num($s[3]) OR $lt($s[3], $s[2])) bounce('out of range');
-							if ($s[4] == '1' AND $s[5] == $p[1] AND $p[3] != '0' AND !$lt($sub($s[3], $s[2]), $p[3])
-								AND $l1 == ($pfx || $add($s[2], $p[3]) || ':' || $s[3] || ':1:' || $s[5]))
+							// sup:{asset}:{supply}:{max}:{mintable}:{issuer}
+							$st = substring($l0, length($pfx));
+							$sup = $f0($st);
+							$max = $f0($cut($st));
+							if (!$num($sup) OR !$num($max) OR $lt($max, $sup)) bounce('out of range');
+							if ($s[4] == '1' AND $s[5] == $p[1] AND $m3 != '0' AND !$lt($sub($max, $sup), $m3)
+								AND $l1 == ($pfx || $add($sup, $m3) || ':' || $max || ':1:' || $s[5]))
 								bounce('no fraud');
 						}
 					}

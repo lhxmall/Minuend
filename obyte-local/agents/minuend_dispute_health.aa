@@ -115,6 +115,19 @@
 			return $fmt($hi($a) - $hi($b) - $c, $l + $c * 10000000000000);
 		};
 		$lt = ($a, $b) => length($a) < length($b) OR (length($a) == length($b) AND $a < $b);
+		// Fields as strings: split(), array elements and trigger.data turn
+		// numeric-looking text into 15-digit numbers (a 20-digit balance
+		// comes back rounded), so big values are cut out of leaves and
+		// descriptors with index_of/substring. $f0: the first field;
+		// $cut: everything after the first ':'.
+		$f0 = ($s) => {
+			$i = index_of($s, ':');
+			return $i < 0 ? $s : substring($s, 0, $i);
+		};
+		$cut = ($s) => {
+			$i = index_of($s, ':');
+			return $i < 0 ? '' : substring($s, $i + 1);
+		};
 		// ---- end shared risk getters ----
 	}",
 	messages: {
@@ -183,9 +196,13 @@
 					if (var[$rollup]['frozen_' || $h] OR timestamp >= (var[$rollup]['submitted_at_' || $h] otherwise 0) + 3600)
 						bounce('challenge not possible');
 					if (var[$rollup][(var['m_' || $c] == 2 ? 'wit_root_' : 'trace_root_') || $h] != var['t_' || $c]) bounce('stale roots');
-					if (length(trigger.data.ct) > 26 OR length(trigger.data.lt) > 26) bounce('out of range');
-					$cv = $add(var['cv_' || $c], trigger.data.ct);
-					$lv = $add(var['lv_' || $c], trigger.data.lt);
+					// ct/lt ride as 'q' || value (trigger.data would turn a
+					// bare number into a 15-digit one).
+					$ct = substring(trigger.data.ct, 1);
+					$lt1 = substring(trigger.data.lt, 1);
+					if (length($ct) > 26 OR length($lt1) > 26) bounce('out of range');
+					$cv = $add(var['cv_' || $c], $ct);
+					$lv = $add(var['lv_' || $c], $lt1);
 					if (length($cv) > 26 OR length($lv) > 26) bounce('out of range');
 				}",
 				messages: [
@@ -223,11 +240,14 @@
 					if ($inb AND $ph < 3) bounce('row AA');
 					if (!$inb AND $L < $P) bounce('bad row');
 					// ven:{acct}:{venue}:{exec}:{equity}:{mm}:{height}
-					$f = split($inb ? substring($L, length($P)) : 'x:x:0:0', ':');
-					$eneg = starts_with($f[2], '-');
-					$emag = $eneg ? substring($f[2], 1) : $f[2];
-					if (!$num($emag) OR !$num($f[3])) bounce('out of range');
-					$vt = $eneg ? $add($f[3], $emag) : ($lt($emag, $f[3]) ? $sub($f[3], $emag) : '0');
+					// cut as strings (see $f0/$cut).
+					$t = $cut($cut($inb ? substring($L, length($P)) : 'x:x:0:0'));
+					$eq = $f0($t);
+					$mm = $f0($cut($t));
+					$eneg = starts_with($eq, '-');
+					$emag = $eneg ? substring($eq, 1) : $eq;
+					if (!$num($emag) OR !$num($mm)) bounce('out of range');
+					$vt = $eneg ? $add($mm, $emag) : ($lt($emag, $mm) ? $sub($mm, $emag) : '0');
 					if (length($vt) > 26) bounce('out of range');
 					$lv = $add(var['lv_' || $c], $vt);
 					if (length($lv) > 26) bounce('out of range');

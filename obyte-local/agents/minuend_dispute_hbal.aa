@@ -90,6 +90,19 @@
 			return $fmt($hi($a) - $hi($b) - $c, $l + $c * 10000000000000);
 		};
 		$lt = ($a, $b) => length($a) < length($b) OR (length($a) == length($b) AND $a < $b);
+		// Fields as strings: split(), array elements and trigger.data turn
+		// numeric-looking text into 15-digit numbers (a 20-digit balance
+		// comes back rounded), so big values are cut out of leaves and
+		// descriptors with index_of/substring. $f0: the first field;
+		// $cut: everything after the first ':'.
+		$f0 = ($s) => {
+			$i = index_of($s, ':');
+			return $i < 0 ? $s : substring($s, 0, $i);
+		};
+		$cut = ($s) => {
+			$i = index_of($s, ':');
+			return $i < 0 ? '' : substring($s, $i + 1);
+		};
 		// ---- end shared risk getters ----
 		// ---- shared chunk getters (borrow, repay, lpin, lpout AAs) ----
 		// Big decimals as 8 little-endian 7-digit chunks (up to 56
@@ -172,15 +185,17 @@
 					$L = $d.leaf;
 					$P = 'bal:' || $acct || ':';
 					if (!$in($L, $d.proof, $wit) OR $d.proof.index != $n OR !starts_with($L, $P)) bounce('bad row');
-					$f = split(substring($L, length($P)), ':');
-					$asset = $f[0];
+					// {asset}:{balance}:{W}, cut as strings (see $f0/$cut).
+					$t = substring($L, length($P));
+					$asset = $f0($t);
+					$bal = $f0($cut($t));
 					$xp = 'px:' || $asset || ':';
 					$pxl = $get($d.px, $xp, $wit);
 					$al = $get($d.ast, 'ast:' || $asset || ':', $wit);
 					if (typeof($pxl) == 'boolean' OR typeof($al) == 'boolean')
 						bounce('bad leaf proof');
-					$neg = starts_with($f[1], '-');
-					$amt = $neg ? substring($f[1], 1) : $f[1];
+					$neg = starts_with($bal, '-');
+					$amt = $neg ? substring($bal, 1) : $bal;
 					if (!$num($amt)) bounce('out of range');
 					$px = $fld($pxl, $xp);
 					$priced = $pxl != '' AND $px != '0' AND !starts_with($px, '-');
@@ -213,8 +228,8 @@
 							term: 1,
 							challenger: "{$c}",
 							n: "{$n}",
-							ct: "{$ct}",
-							lt: "{$lt1}",
+							ct: "q{$ct}",
+							lt: "q{$lt1}",
 							unp: "{$unp ? 1 : 0}",
 							net: "{$net ? 1 : 0}"
 						}

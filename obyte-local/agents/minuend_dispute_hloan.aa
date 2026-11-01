@@ -90,6 +90,19 @@
 			return $fmt($hi($a) - $hi($b) - $c, $l + $c * 10000000000000);
 		};
 		$lt = ($a, $b) => length($a) < length($b) OR (length($a) == length($b) AND $a < $b);
+		// Fields as strings: split(), array elements and trigger.data turn
+		// numeric-looking text into 15-digit numbers (a 20-digit balance
+		// comes back rounded), so big values are cut out of leaves and
+		// descriptors with index_of/substring. $f0: the first field;
+		// $cut: everything after the first ':'.
+		$f0 = ($s) => {
+			$i = index_of($s, ':');
+			return $i < 0 ? $s : substring($s, 0, $i);
+		};
+		$cut = ($s) => {
+			$i = index_of($s, ':');
+			return $i < 0 ? '' : substring($s, $i + 1);
+		};
 		// ---- end shared risk getters ----
 		// ---- shared chunk getters (borrow, repay, lpin, lpout AAs) ----
 		// Big decimals as 8 little-endian 7-digit chunks (up to 56
@@ -172,8 +185,9 @@
 					$L = $d.leaf;
 					$P = 'loan:' || $acct || ':';
 					if (!$in($L, $d.proof, $wit) OR $d.proof.index != $n OR !starts_with($L, $P)) bounce('bad row');
-					$f = split(substring($L, length($P)), ':');
-					$asset = $f[0];
+					// {asset}:{debt}:{since}, cut as strings (see $f0/$cut).
+					$t = substring($L, length($P));
+					$asset = $f0($t);
 					$xp = 'px:' || $asset || ':';
 					$pxl = $get($d.px, $xp, $wit);
 					$al = $get($d.ast, 'ast:' || $asset || ':', $wit);
@@ -183,8 +197,8 @@
 						bounce('bad leaf proof');
 					$pg = split($po, ':');
 					$rate = $po == '' ? '0' : $pg[5];
-					$dh = (var[$hl]['m_' || $c] == 2 ? var[$hl]['h_' || $c] : var[$hl]['h_' || $c] - 1) - $f[2];
-					$mag = $f[1];
+					$dh = (var[$hl]['m_' || $c] == 2 ? var[$hl]['h_' || $c] : var[$hl]['h_' || $c] - 1) - $cut($cut($t));
+					$mag = $f0($cut($t));
 					if (!$num($mag) OR length($rate) > 7 OR $dh < 0 OR $dh > 9999999 OR length($mag) + length($rate) + length($dh || '') > 38)
 						bounce('out of range');
 					$x = $str($mulsm($mulsm($arr($mag), 0 + $rate), $dh));
@@ -222,8 +236,8 @@
 							term: 1,
 							challenger: "{$c}",
 							n: "{$n}",
-							ct: "{$ct}",
-							lt: "{$lt1}",
+							ct: "q{$ct}",
+							lt: "q{$lt1}",
 							unp: "{$unp ? 1 : 0}",
 							net: "{$net ? 1 : 0}"
 						}

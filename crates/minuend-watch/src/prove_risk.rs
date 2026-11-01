@@ -573,7 +573,9 @@ pub fn lp_claim(batch: &Batch, k: usize, op: &str, pre: &[String]) -> Option<Bui
     let (pool0, pool0_obj) = row_leaf(pre, &pool)?;
     let q = lp_quotient(op, &pool0).unwrap_or(0);
     let mut d = header(batch, k, op, pre)?;
-    d.insert("q".into(), q.to_string().into());
+    // `q` rides as "q" + quotient: the AA's trigger.data would turn a bare
+    // number into a 15-significant-digit one.
+    d.insert("q".into(), format!("q{q}").into());
     d.insert("pool0".into(), pool0_obj);
     d.insert("lp0".into(), row_leaf(pre, &lp)?.1);
     d.insert("pool1".into(), row_leaf(post, &pool)?.1);
@@ -596,7 +598,7 @@ fn lp_proof(batch: &Batch, k: usize, op: &str, pre: &[String]) -> Option<BuiltPr
     let (pool, lp) = (format!("pool:{}:", p[2]), format!("lp:{}:{}:", p[1], p[2]));
     let fraud = lp_is_fraud(
         op,
-        c.data["q"].as_str()?,
+        c.data["q"].as_str()?.strip_prefix('q')?,
         &row_leaf(pre, &pool)?.0,
         &row_leaf(pre, &lp)?.0,
         &row_leaf(post, &pool)?.0,

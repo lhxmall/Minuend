@@ -426,13 +426,21 @@ fn carol() -> [u8; 32] {
 /// pool, k=4 carol withdraws 500_000_000 shares, k=5 al borrows
 /// 2_000_000_000 (rejected: past the credit limit).
 pub fn lend_chain() -> Chain {
+    lend_chain_at(1, 20)
+}
+
+/// Every amount of [`lend_chain`] times `m` ([`BIG`] puts the pool past
+/// Oscript's 15 significant digits), `empty` heights between setup and
+/// the batch.
+pub fn lend_chain_at(m: i128, empty: u64) -> Chain {
+    let mu = m as u128;
     let mut c = Chain::new();
     c.eng
         .state
         .prices
         .insert(COLLATERAL_ASSET, minuend_types::PRICE_SCALE as i64);
-    c.deposit(&al(), COLLATERAL_ASSET, 1_000_000_000);
-    c.deposit(&carol(), COLLATERAL_ASSET, 5_000_000_000);
+    c.deposit(&al(), COLLATERAL_ASSET, 1_000_000_000 * m);
+    c.deposit(&carol(), COLLATERAL_ASSET, 5_000_000_000 * m);
     let (a_al, a_carol) = (acct_of(&al()), acct_of(&carol()));
     let a0 = COLLATERAL_ASSET;
     assert!(c.run(
@@ -447,7 +455,7 @@ pub fn lend_chain() -> Chain {
         Op::PoolDeposit {
             account: a_carol,
             asset: a0,
-            amount: 3_000_000_000
+            amount: 3_000_000_000 * m
         },
         &carol()
     ));
@@ -456,7 +464,7 @@ pub fn lend_chain() -> Chain {
             manager: a_carol,
             asset: a0,
             borrower: a_al,
-            limit: 1_000_000_000
+            limit: 1_000_000_000 * mu
         },
         &carol(),
     ));
@@ -464,17 +472,17 @@ pub fn lend_chain() -> Chain {
         Op::Borrow {
             account: a_al,
             asset: a0,
-            amount: 400_000_000
+            amount: 400_000_000 * m
         },
         &al()
     ));
-    c.seal(20);
+    c.seal(empty);
     c.deposit(&carol(), COLLATERAL_ASSET, 7);
     assert!(c.run(
         Op::Borrow {
             account: a_al,
             asset: a0,
-            amount: 100_000_000
+            amount: 100_000_000 * m
         },
         &al()
     ));
@@ -482,7 +490,7 @@ pub fn lend_chain() -> Chain {
         Op::Repay {
             account: a_al,
             asset: a0,
-            amount: 200_000_000
+            amount: 200_000_000 * m
         },
         &al()
     ));
@@ -490,7 +498,7 @@ pub fn lend_chain() -> Chain {
         Op::PoolDeposit {
             account: a_carol,
             asset: a0,
-            amount: 1_000_000_000
+            amount: 1_000_000_000 * m
         },
         &carol()
     ));
@@ -498,7 +506,7 @@ pub fn lend_chain() -> Chain {
         Op::PoolWithdraw {
             account: a_carol,
             asset: a0,
-            shares: 500_000_000
+            shares: 500_000_000 * mu
         },
         &carol()
     ));
@@ -506,7 +514,7 @@ pub fn lend_chain() -> Chain {
         Op::Borrow {
             account: a_al,
             asset: a0,
-            amount: 2_000_000_000
+            amount: 2_000_000_000 * m
         },
         &al()
     ));
@@ -632,6 +640,13 @@ pub fn tamper_row(b: &mut Batch, k: usize, pfx: &str, tail: &str) {
 /// deposits 7, k=1 al withdraws 150 (healthy), k=2 al withdraws 900
 /// (rejected: unhealthy), k=3 al transfers 100 to carol (healthy).
 pub fn health_chain() -> Chain {
+    health_chain_at(1, 30)
+}
+
+/// Every amount of [`health_chain`] times `m`, `empty` heights between
+/// setup and the batch.
+pub fn health_chain_at(m: i128, empty: u64) -> Chain {
+    let mu = m as u128;
     let mut c = Chain::new();
     c.eng
         .state
@@ -639,8 +654,8 @@ pub fn health_chain() -> Chain {
         .insert(COLLATERAL_ASSET, minuend_types::PRICE_SCALE as i64);
     let (a_al, a_carol) = (acct_of(&al()), acct_of(&carol()));
     let a0 = COLLATERAL_ASSET;
-    c.deposit(&al(), a0, 1_000_000_000);
-    c.deposit(&carol(), a0, 5_000_000_000);
+    c.deposit(&al(), a0, 1_000_000_000 * m);
+    c.deposit(&carol(), a0, 5_000_000_000 * m);
     for (op, who) in [
         (
             Op::CreatePool {
@@ -654,7 +669,7 @@ pub fn health_chain() -> Chain {
             Op::PoolDeposit {
                 account: a_carol,
                 asset: a0,
-                amount: 3_000_000_000,
+                amount: 3_000_000_000 * m,
             },
             carol(),
         ),
@@ -663,7 +678,7 @@ pub fn health_chain() -> Chain {
                 manager: a_carol,
                 asset: a0,
                 borrower: a_al,
-                limit: 1_000_000_000,
+                limit: 1_000_000_000 * mu,
             },
             carol(),
         ),
@@ -671,14 +686,14 @@ pub fn health_chain() -> Chain {
             Op::Borrow {
                 account: a_al,
                 asset: a0,
-                amount: 800_000_000,
+                amount: 800_000_000 * m,
             },
             al(),
         ),
     ] {
         assert!(c.run(op, &who));
     }
-    c.seal(30);
+    c.seal(empty);
     c.deposit(&carol(), a0, 7);
     let w = |amount, nonce| Op::AssetWithdraw {
         account: a_al,
@@ -686,14 +701,14 @@ pub fn health_chain() -> Chain {
         amount,
         nonce,
     };
-    assert!(c.run(w(150_000_000, 1), &al()));
-    assert!(!c.run(w(900_000_000, 2), &al()));
+    assert!(c.run(w(150_000_000 * m, 1), &al()));
+    assert!(!c.run(w(900_000_000 * m, 2), &al()));
     assert!(c.run(
         Op::Transfer {
             from: a_al,
             to: a_carol,
             asset: a0,
-            amount: 100_000_000
+            amount: 100_000_000 * m
         },
         &al()
     ));
@@ -857,6 +872,150 @@ pub fn end_scenarios() -> Vec<Scenario> {
     ]
 }
 
+/// Value of row `pfx` in the posted leaves at `k`.
+fn row_val(b: &Batch, k: usize, pfx: &str) -> u128 {
+    fld(&prove_risk::row_leaf(&b.leaf_trace[k], pfx).unwrap().0, pfx)
+        .parse()
+        .unwrap()
+}
+
+/// Scale of the big-value chains: pool cash, shares, loans and balances
+/// land at 18-19 digits with no trailing zeros, past Oscript's 15
+/// significant digits (a leaf field read as a number would come back
+/// rounded). The engine's u128 share math (amount × shares) caps how
+/// far the pool can go.
+pub const BIG: i128 = 1_234_567_891;
+
+/// F3 at 18-19 digits, batch at height 52: the honest borrow, repay and
+/// LP deposit/withdraw claims bounce; one unit off in the low digits of
+/// the loan, the pool cash or the LP shares is a verdict.
+pub fn big_lend_scenarios() -> Vec<Scenario> {
+    let mut out = Vec::new();
+    let c = lend_chain_at(BIG, 50);
+    let b = c.batch();
+    assert_eq!(b.checkpoint.height, 52);
+    assert!(
+        build_proof(&b, &mut c.replay(), &[], 0).is_none(),
+        "honest big lend batch"
+    );
+    assert!(row_val(&b, 3, "pool:0:") > 10u128.pow(18));
+    let lend = |b: &Batch, k| {
+        prove_risk::lend_claim(b, k, &b.ops[k], &b.leaf_trace[k - 1]).expect("claim")
+    };
+    let lp =
+        |b: &Batch, k| prove_risk::lp_claim(b, k, &b.ops[k], &b.leaf_trace[k - 1]).expect("claim");
+    let liar_at = |k: usize, pfx: &str, v: u128, pred: &str, name: &str| {
+        let mut liar = b.clone();
+        tamper(&mut liar, k, pfx, &v.to_string());
+        let p = proven(&c, &liar);
+        assert_eq!(p.pred, pred, "{name}");
+        Scenario::new(name, &liar, p, true)
+    };
+    // Height-bound verdicts first (each re-submits the frozen height 52).
+    let owed = row_val(&b, 1, &loan_pfx());
+    out.push(liar_at(
+        1,
+        &loan_pfx(),
+        owed - 1,
+        "borrow",
+        "F3 big borrow books 1 unit less debt",
+    ));
+    let cash = row_val(&b, 2, "pool:0:");
+    out.push(liar_at(
+        2,
+        "pool:0:",
+        cash - 1,
+        "repay",
+        "F3 big repay books 1 less pool cash",
+    ));
+    out.push(Scenario::new(
+        "F3 big honest borrow with interest",
+        &b,
+        lend(&b, 1),
+        false,
+    ));
+    out.push(Scenario::new("F3 big honest repay", &b, lend(&b, 2), false));
+    out.push(Scenario::new(
+        "F3 big honest LP deposit",
+        &b,
+        lp(&b, 3),
+        false,
+    ));
+    out.push(Scenario::new(
+        "F3 big honest LP withdraw",
+        &b,
+        lp(&b, 4),
+        false,
+    ));
+    let lp_pfx = format!("lp:{}:0:", hex::encode(acct_of(&carol()).0));
+    let held = row_val(&b, 3, &lp_pfx);
+    out.push(liar_at(
+        3,
+        &lp_pfx,
+        held + 1,
+        "lpin",
+        "F3 big LP deposit mints 1 extra share",
+    ));
+    let cash = row_val(&b, 4, "pool:0:");
+    out.push(liar_at(
+        4,
+        "pool:0:",
+        cash - 1,
+        "lpout",
+        "F3 big LP withdraw pays out 1 extra",
+    ));
+    out
+}
+
+/// F4 at 18-19 digits, batch at height 62: the refused withdrawal
+/// relabelled applied is a verdict; the honest withdrawal and transfer
+/// walks (bal: and loan: rows past 15 digits) bounce.
+pub fn big_health_scenarios() -> Vec<Scenario> {
+    let m = BIG as u128;
+    let mut out = Vec::new();
+    let c = health_chain_at(BIG, 60);
+    let b = c.batch();
+    assert_eq!(b.checkpoint.height, 62);
+    assert!(
+        build_proof(&b, &mut c.replay(), &[], 0).is_none(),
+        "honest big health batch"
+    );
+    let mut liar = b.clone();
+    relabel_applied(&mut liar, 2);
+    tamper_row(
+        &mut liar,
+        2,
+        &bal_pfx(&al(), 0),
+        &format!("{}:{}", 750_000_000 * m, 1_050_000_000 * m),
+    );
+    let p = proven(&c, &liar);
+    assert_eq!(p.pred, "health");
+    out.push(Scenario::new(
+        "F4 big withdrawal past the health line applied",
+        &liar,
+        p,
+        true,
+    ));
+    let honest = |k: usize| {
+        crate::prove_health::health_claim(&b, k, &b.ops[k], &b.leaf_trace[k - 1])
+            .expect("claim")
+            .0
+    };
+    out.push(Scenario::new(
+        "F4 big honest withdrawal walk",
+        &b,
+        honest(1),
+        false,
+    ));
+    out.push(Scenario::new(
+        "F4 big honest transfer walk",
+        &b,
+        honest(3),
+        false,
+    ));
+    out
+}
+
 /// Every risk scenario in E2E order (heights of height-bound claims grow).
 pub fn risk_scenarios() -> Vec<Scenario> {
     let mut all = transfer_scenarios();
@@ -864,6 +1023,8 @@ pub fn risk_scenarios() -> Vec<Scenario> {
     all.extend(lend_scenarios());
     all.extend(health_scenarios());
     all.extend(end_scenarios());
+    all.extend(big_lend_scenarios());
+    all.extend(big_health_scenarios());
     all
 }
 
@@ -1123,7 +1284,7 @@ pub fn aa_verdict_at(pred: &str, d: &Value, h: u64) -> Option<bool> {
                 let lp = format!("lp:{acct}:{asset}:");
                 lp_is_fraud(
                     op,
-                    d["q"].as_str()?,
+                    d["q"].as_str()?.strip_prefix('q')?,
                     &pool0,
                     &aa_get(&d["lp0"], &lp, pre_wit)?,
                     &pool1,
