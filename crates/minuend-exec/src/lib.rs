@@ -15,6 +15,9 @@ use std::path::{Path, PathBuf};
 /// pending, further withdrawals are rejected with Risk until entries clear.
 /// Keeps ChainState.withdrawals bounded.
 const WITHDRAWALS_CAP: usize = 65_536;
+/// Largest cumulative withdrawn total the vault AA can pay against: it caps
+/// the leaf's `withdrawn` column at 15 decimal digits (G1 native mirrors).
+pub const MAX_VAULT_W: i128 = 999_999_999_999_999;
 
 #[derive(Clone, Debug)]
 pub struct Engine {
@@ -647,12 +650,14 @@ impl Engine {
     }
 
     /// Registry gate shared by deposits and withdrawals: the asset must be
-    /// registered and vault-held (native assets have no Obyte backing, so
-    /// nothing can be paid in or out for them).
-    fn vault_asset(&self, asset: AssetId) -> Result<(), RejectReason> {
+    /// registered. Vault-held assets move as themselves; native assets
+    /// (G1) leave as the vault's Obyte mirror asset (issued on withdrawal)
+    /// and come back as that mirror (destroyed on receipt). Returns whether
+    /// the asset is native.
+    fn vault_asset(&self, asset: AssetId) -> Result<bool, RejectReason> {
         match self.state.assets.get(&asset) {
-            Some(info) if info.is_external() => Ok(()),
-            _ => Err(RejectReason::NotFound),
+            Some(info) => Ok(!info.is_external()),
+            None => Err(RejectReason::NotFound),
         }
     }
 
@@ -729,7 +734,7 @@ impl Engine {
         if amount <= 0 {
             return Err(RejectReason::Insufficient);
         }
-        self.vault_asset(asset)?;
+        let native = self.vault_asset(asset)?;
         // Strictly increasing nonce watermark per account, shared by every
         // asset: any nonce at or below the highest consumed one is a
         // replay, and gaps are allowed.
@@ -754,6 +759,18 @@ impl Engine {
             return Err(RejectReason::DuplicateNonce);
         }
         if self.state.withdrawals.len() >= WITHDRAWALS_CAP {
+            return Err(RejectReason::Risk);
+        }
+        // G1: a native asset's cumulative W must stay payable by the vault
+        // (15-digit decimal cap on `withdrawn`, below Obyte's 9e15 asset
+        // cap); a W past it would be debited here but never redeemable.
+        let w_prev = self
+            .state
+            .withdrawn_total
+            .get(&(account, asset))
+            .copied()
+            .unwrap_or(0);
+        if native && w_prev.saturating_add(amount) > MAX_VAULT_W {
             return Err(RejectReason::Risk);
         }
         // Debit a copy, then require the account to stay healthy (D2):
@@ -1305,32 +1322,49 @@ mod tests {
     }
 
     #[test]
-    fn unregistered_and_native_assets_cannot_move_through_the_vault() {
+    fn unregistered_assets_cannot_move_through_the_vault() {
         let mut eng = Engine::new();
         allow_all(&mut eng);
         let ghost = AssetId(77);
         eng.state.deposits_allowed.insert(([4; 32], ghost));
         let evs = eng.ingest(asset_dep(&sk(1), ghost, 10, 4)).unwrap();
         assert!(rejected_with(&evs, RejectReason::NotFound));
-        // A registered native asset has no vault backing either way.
-        let native = AssetId(2);
-        let mut info = minuend_types::genesis_assets()[&COLLATERAL_ASSET].clone();
-        info.origin = minuend_types::AssetOrigin::Native;
-        eng.state.assets.insert(native, info);
-        eng.state.deposits_allowed.insert(([5; 32], native));
-        let evs = eng.ingest(asset_dep(&sk(1), native, 10, 5)).unwrap();
-        assert!(rejected_with(&evs, RejectReason::NotFound));
-        eng.state
-            .account_mut(acct_of(&sk(1)))
-            .credit_asset(native, 10)
-            .unwrap();
-        let evs = eng.ingest(asset_wd(&sk(1), native, 5, 1)).unwrap();
-        assert!(rejected_with(&evs, RejectReason::NotFound));
         // Non-positive amounts bounce before anything else.
         let evs = eng
             .ingest(asset_dep(&sk(1), COLLATERAL_ASSET, 0, 6))
             .unwrap();
         assert!(rejected_with(&evs, RejectReason::Insufficient));
+    }
+
+    /// G1: a native asset leaves as the vault's Obyte mirror and comes back
+    /// as it; its W is capped where the vault can still pay it.
+    #[test]
+    fn native_assets_move_through_the_vault_mirror() {
+        let mut eng = Engine::new();
+        allow_all(&mut eng);
+        let native = AssetId(2);
+        let info = minuend_types::AssetInfo::native("NAT", 0, acct_of(&sk(9)), u128::MAX, true);
+        eng.state.assets.insert(native, info);
+        eng.state.deposits_allowed.insert(([5; 32], native));
+        eng.ingest(asset_dep(&sk(1), native, 10, 5)).unwrap();
+        assert_eq!(eng.state.accounts[&acct_of(&sk(1))].balance(native), 10);
+        eng.state
+            .account_mut(acct_of(&sk(1)))
+            .credit_asset(native, MAX_VAULT_W)
+            .unwrap();
+        eng.ingest(asset_wd(&sk(1), native, 5, 1)).unwrap();
+        assert_eq!(eng.state.withdrawn_total[&(acct_of(&sk(1)), native)], 5);
+        // W may reach the vault's 15-digit cap but not pass it.
+        let evs = eng
+            .ingest(asset_wd(&sk(1), native, MAX_VAULT_W - 4, 2))
+            .unwrap();
+        assert!(rejected_with(&evs, RejectReason::Risk));
+        eng.ingest(asset_wd(&sk(1), native, MAX_VAULT_W - 5, 3))
+            .unwrap();
+        assert_eq!(
+            eng.state.withdrawn_total[&(acct_of(&sk(1)), native)],
+            MAX_VAULT_W
+        );
     }
 
     #[test]
@@ -2616,7 +2650,8 @@ mod tests {
         )));
         assert_eq!(eng.state.accounts[&a_al].balance(gold), 70);
         assert_eq!(eng.state.accounts[&a_bob].balance(gold), 30);
-        let e = run(
+        // G1: a native asset withdraws to the vault's Obyte mirror.
+        assert!(ok(&run(
             &mut eng,
             Op::AssetWithdraw {
                 account: a_bob,
@@ -2625,13 +2660,8 @@ mod tests {
                 nonce: 1,
             },
             &bob,
-        );
-        assert!(matches!(
-            e,
-            ExecEvent::Rejected {
-                reason: RejectReason::NotFound,
-                ..
-            }
-        ));
+        )));
+        assert_eq!(eng.state.accounts[&a_bob].balance(gold), 29);
+        assert_eq!(eng.state.withdrawn_total[&(a_bob, gold)], 1);
     }
 }

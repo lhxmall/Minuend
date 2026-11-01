@@ -26,6 +26,14 @@
 //       asset-1 claim pays the ASSET (wd_1_ == 300, wd_0_ untouched);
 //       asset-1 claim built from the asset-0 row bounces 'bad merkle root';
 //       asset-1 replay bounces 'bad claim amount'.
+//   G1 native mirror: {define_mirror:5} defines the vault's mirror asset
+//       (table ids, bad ids, low fee and a second define bounce);
+//   h5: forest F5 adds (wdAcct, asset 5, bal=26 digits, W=400) → finalize
+//       asset-5 claim pays 400 of the MIRROR (issued) when the 26-digit
+//       balance rides as "q<digits>" (plain digits bounce: ocore reads
+//       them as a lossy number); replay bounces;
+//       the mirror deposited back credits dep_5_ (and is destroyed); the
+//       mirror declared as asset 1 bounces.
 //
 // The forests are built in JS with the SAME fold the vault AA runs
 // (leaf = sha256('bal:a:asset:b:w'), node = sha256_hex(left||right), odd
@@ -146,7 +154,7 @@ async function triggerBounce(wallet, to, data, amount, needle) {
     return r;
   }
   failures++;
-  console.error(`FAIL: expected bounce '${needle}' got response ${log.slice(0, 300)}`);
+  console.error(`FAIL: expected bounce '${needle}' got response ${log.slice(0, 1500)}`);
   return r;
 }
 async function vars(aa) {
@@ -392,6 +400,98 @@ async function main() {
     balance: "200", shard: f4.shard, proof: f4.sibs,
   }, 20000, "bad claim amount");
   console.log("  h4: asset-1 replay bounces");
+
+  // ---- G1: native asset 5 leaves as the vault's Obyte mirror ----
+  // Table ids (0 matches no case at all, being falsy), non-numbers and a
+  // short fee bounce. (ocore turns the digit string "5" in trigger.data
+  // into the number 5, so that one would define asset 5 like 5 does.)
+  await triggerBounce(operator, vault, { define_mirror: 1 }, 20000, "bad asset");
+  await triggerBounce(operator, vault, { define_mirror: 0 }, 20000, "bounce");
+  await triggerBounce(operator, vault, { define_mirror: "x5" }, 20000, "bad asset");
+  await triggerBounce(operator, vault, { define_mirror: 4294967296 }, 20000, "bad asset");
+  await triggerBounce(operator, vault, { define_mirror: 5 }, 15000, "fee");
+  const dm = await trigger(operator, vault, { define_mirror: 5 }, 20000);
+  let mirror;
+  {
+    const st = await vars(vault);
+    mirror = st.mir_5;
+    if (!mirror) throw new Error("mir_5 not recorded");
+    const res = await network.getAaResponseToUnit(dm.unit).catch(() => null);
+    const respUnit = res && (res.response_unit || (res.response && res.response.response_unit));
+    if (respUnit !== mirror) throw new Error(`mir_5 ${mirror} != response unit ${respUnit}`);
+    const { unitObj } = await operator.getUnitInfo({ unit: respUnit });
+    const msgs = unitObj.messages || [];
+    const def = msgs.find((m) => m.app === "asset");
+    const tag = msgs.find((m) => m.app === "data");
+    if (!def || !def.payload.auto_destroy || !def.payload.issued_by_definer_only || def.payload.cap)
+      throw new Error("mirror definition wrong: " + JSON.stringify(def));
+    if (!tag || Number(tag.payload.mirror) !== 5) throw new Error("mirror data tag wrong: " + JSON.stringify(tag));
+    console.log("  G1: mir_5 defined:", mirror);
+  }
+  await triggerBounce(operator, vault, { define_mirror: 5 }, 20000, "mirror exists");
+  await triggerBounce(operator, vault, { deposit: 1, asset: 6 }, 20000, "unknown asset");
+
+  // h5: native asset 5 row (bal 26 digits — only hashed, W=400) pays 400
+  // of the mirror (issued on the spot).
+  const BIG = "12345678901234567890123456";
+  const f5 = await submitForest(5, [[wdAcct, 0, 0, 1000000], [wdAcct, BIG, 5, 400], [DECOY, 500, 0, 0]], 5);
+  await finalize(5);
+  // Sent as a plain digit string, ocore reads the 26-digit balance as a
+  // lossy number and the leaf no longer matches; "q<digits>" is exact.
+  await triggerBounce(operator, vault, {
+    withdraw: 1, asset: 5, amount: 400, withdrawn: 400, leaf_account: wdAcct,
+    balance: BIG, shard: f5.shard, proof: f5.sibs,
+  }, 20000, "bad merkle root");
+  const mw = await withdrawOk(f5, 400, 400, "q" + BIG, 400, 5);
+  {
+    const res = await network.getAaResponseToUnit(mw.unit).catch(() => null);
+    const respUnit = res && (res.response_unit || (res.response && res.response.response_unit));
+    const { unitObj } = await operator.getUnitInfo({ unit: respUnit });
+    const paid = (unitObj.messages || []).some((m) =>
+      m.app === "payment" && m.payload && m.payload.asset === mirror
+      && (m.payload.outputs || []).some((o) => o.address === wdAcct && o.amount === 400));
+    if (!paid) throw new Error("native withdrawal did not pay 400 of the mirror: " + JSON.stringify(unitObj.messages).slice(0, 600));
+    console.log("  h5: native asset 5 paid 400 of its mirror");
+  }
+  await triggerBounce(operator, vault, {
+    withdraw: 1, asset: 5, amount: 1, withdrawn: 400, leaf_account: wdAcct,
+    balance: "q" + BIG, shard: f5.shard, proof: f5.sibs,
+  }, 20000, "bad claim amount");
+
+  // Deposit the mirror back: credited to dep_5_ and destroyed.
+  async function mirrorDeposit(amount, data) {
+    return operator.sendMulti({
+      asset: mirror,
+      asset_outputs: [{ address: vault, amount }],
+      base_outputs: [{ address: vault, amount: 10000 }],
+      messages: [{ app: "data", payload: data }],
+      change_address: wdAcct,
+      aa_addresses_checked: true,
+    });
+  }
+  {
+    const r = await mirrorDeposit(150, { deposit: 1, asset: 5 });
+    if (r.error) throw new Error("mirror deposit failed: " + r.error);
+    await network.witnessUntilStable(r.unit);
+    const res = await network.getAaResponseToUnit(r.unit).catch(() => null);
+    if (JSON.stringify(res || {}).includes('"bounced":true'))
+      throw new Error("mirror deposit bounced: " + bounceDetail(res));
+    const st = await vars(vault);
+    if (Number(st["dep_5_" + wdAcct] || 0) !== 150)
+      throw new Error("dep_5_ not credited: " + st["dep_5_" + wdAcct]);
+    console.log("  G1: mirror deposit credited dep_5_ = 150");
+  }
+  // The mirror declared as another asset bounces (amount 0 of that one).
+  {
+    const r = await mirrorDeposit(10, { deposit: 1, asset: 1 });
+    if (r.error) throw new Error("mirror send failed: " + r.error);
+    await network.witnessUntilStable(r.unit);
+    const res = await network.getAaResponseToUnit(r.unit).catch(() => null);
+    if (!JSON.stringify(res || {}).includes("deposit too small")) {
+      failures++;
+      console.error("FAIL: mirror declared as asset 1 did not bounce: " + JSON.stringify(res || {}).slice(0, 300));
+    } else console.log("  bounce ok: mirror cannot credit asset 1");
+  }
 
   await network.stop();
   process.exit(failures === 0 ? 0 : 1);

@@ -40,51 +40,117 @@ fn asset_matches(s: &str, want: &[u8; 32]) -> bool {
         .unwrap_or(false)
 }
 
-/// Finds the first output paying `vault` in the Obyte asset `origin`
-/// names; accepts an output to ANY address when `vault` is None (vault
-/// address not configured pre-deploy). The asset binding is enforced either
-/// way so an evidence can never ride a payment in a different asset.
-fn find_payment_output_opt(
+/// True when a payment message's asset is the Obyte asset `origin` names.
+fn payload_is(asset: Option<&str>, origin: &AssetOrigin) -> bool {
+    let is_base = matches!(asset, None | Some("base"));
+    match origin {
+        AssetOrigin::ObyteBase => is_base,
+        AssetOrigin::ObyteAsset(want) => !is_base && asset.is_some_and(|a| asset_matches(a, want)),
+        // Native assets travel as their mirror (resolved by the caller).
+        AssetOrigin::Native => false,
+    }
+}
+
+/// Total the joint pays `vault` in the Obyte asset `origin` names, summed
+/// over every payment message and output exactly like ocore's
+/// `trigger.output[[asset=..]]` (the vault AA's view of the deposit);
+/// any address counts when `vault` is None (pre-deploy). None when the
+/// joint is malformed or pays nothing in that asset.
+fn paid_to_vault(
     unit: &serde_json::Value,
     vault: Option<&str>,
     origin: &AssetOrigin,
-) -> Option<String> {
+) -> Option<u128> {
     let messages = unit.get("messages")?.as_array()?;
+    let mut total: u128 = 0;
+    let mut any = false;
     for msg in messages {
-        let payload = msg.get("payload")?;
-        let outputs = payload.get("outputs")?.as_array()?;
-        let asset = payload.get("asset").and_then(|v| v.as_str());
-        let is_base = matches!(asset, None | Some("base"));
-        let right_asset = match origin {
-            AssetOrigin::ObyteBase => is_base,
-            AssetOrigin::ObyteAsset(want) => !is_base && asset_matches(asset?, want),
-            // Native assets have no Obyte units to pay with.
-            AssetOrigin::Native => false,
-        };
-        if !right_asset {
+        if msg.get("app").and_then(|a| a.as_str()) != Some("payment") {
             continue;
         }
-        for out in outputs {
+        let payload = msg.get("payload")?;
+        let asset = payload.get("asset").and_then(|v| v.as_str());
+        if !payload_is(asset, origin) {
+            continue;
+        }
+        for out in payload.get("outputs")?.as_array()? {
             let addr = out.get("address")?.as_str()?;
-            if let Some(v) = vault {
-                if addr != v {
-                    continue;
-                }
-            }
-            let amount_val = out.get("amount")?;
-            let amount_str = if let Some(n) = amount_val.as_u64() {
-                n.to_string()
-            } else if let Some(n) = amount_val.as_i64() {
-                n.to_string()
-            } else if let Some(s) = amount_val.as_str() {
-                s.to_string()
-            } else {
+            if vault.is_some_and(|v| addr != v) {
                 continue;
+            }
+            let amount = out.get("amount")?;
+            let n: u128 = if let Some(n) = amount.as_u64() {
+                n.into()
+            } else {
+                amount.as_str()?.parse().ok()?
             };
-            return Some(amount_str);
+            total = total.checked_add(n)?;
+            any = true;
         }
     }
-    None
+    any.then_some(total)
+}
+
+/// The vault AA's deposit case runs on the joint's FIRST `data` message
+/// (ocore `getTrigger`): it needs a truthy `deposit` and reads
+/// `asset otherwise 0`. A joint whose data would route elsewhere or name
+/// another asset makes the vault bounce (refund) — crediting it on the
+/// sidechain too would pay the deposit twice. Accepted shapes: deposit
+/// 1/"1"/true; asset absent (= 0), a non-negative integer, or its
+/// canonical decimal string.
+fn data_routes_deposit(unit: &serde_json::Value, want: AssetId) -> bool {
+    let Some(data) = unit
+        .get("messages")
+        .and_then(|m| m.as_array())
+        .and_then(|m| {
+            m.iter()
+                .find(|msg| msg.get("app").and_then(|a| a.as_str()) == Some("data"))
+        })
+        .and_then(|msg| msg.get("payload"))
+    else {
+        return false;
+    };
+    let dep_ok = match data.get("deposit") {
+        Some(serde_json::Value::Number(n)) => n.as_u64() == Some(1),
+        Some(serde_json::Value::String(t)) => t == "1",
+        Some(serde_json::Value::Bool(b)) => *b,
+        _ => false,
+    };
+    let asset = match data.get("asset") {
+        None => Some(0u64),
+        Some(serde_json::Value::Number(n)) => n.as_u64(),
+        Some(serde_json::Value::String(t)) => t.parse::<u64>().ok().filter(|v| v.to_string() == *t),
+        _ => None,
+    };
+    dep_ok && asset == Some(u64::from(want.0))
+}
+
+/// G1: the Obyte mirror asset id of native asset `want`, read from the
+/// vault's mirror-definition response unit (see `DepositEvidence::mirror_def`).
+fn mirror_asset_of(def: &serde_json::Value, vault: &str, want: AssetId) -> Option<[u8; 32]> {
+    if vault.is_empty() {
+        return None;
+    }
+    let unit = def.get("unit").unwrap_or(def);
+    let author = unit.get("authors")?.get(0)?.get("address")?.as_str()?;
+    if author != vault {
+        return None;
+    }
+    let msgs = unit.get("messages")?.as_array()?;
+    let app = |m: &serde_json::Value, a: &str| m.get("app").and_then(|x| x.as_str()) == Some(a);
+    if !msgs.iter().any(|m| app(m, "asset")) {
+        return None;
+    }
+    let data = msgs.iter().find(|m| app(m, "data"))?.get("payload")?;
+    let id = match data.get("mirror")? {
+        serde_json::Value::Number(n) => n.as_u64()?,
+        serde_json::Value::String(t) => t.parse::<u64>().ok().filter(|v| v.to_string() == *t)?,
+        _ => return None,
+    };
+    if id != u64::from(want.0) {
+        return None;
+    }
+    get_unit_hash(def).ok()
 }
 
 /// Base-asset joint amount vs credited amount. Production rule: joint pays
@@ -144,11 +210,20 @@ fn verify_one(
     if ev.asset != op_asset {
         return Err(SettleError::DepositKindMismatch);
     }
-    let origin = assets
+    let mut origin = assets
         .get(&op_asset)
         .map(|i| i.origin)
         .ok_or(SettleError::DepositKindMismatch)?;
     if matches!(origin, AssetOrigin::Native) {
+        // G1: a native asset comes back as its vault-defined Obyte mirror.
+        let def = ev
+            .mirror_def
+            .as_ref()
+            .ok_or(SettleError::DepositKindMismatch)?;
+        let mirror = mirror_asset_of(def, expected_vault, op_asset)
+            .ok_or(SettleError::DepositKindMismatch)?;
+        origin = AssetOrigin::ObyteAsset(mirror);
+    } else if ev.mirror_def.is_some() {
         return Err(SettleError::DepositKindMismatch);
     }
     // amount string must match op amount
@@ -178,24 +253,34 @@ fn verify_one(
     } else {
         Some(expected_vault)
     };
-    let joint_amount_str = find_payment_output_opt(unit_obj, vault_arg, &origin)
-        .ok_or(SettleError::DepositContentMismatch)?;
+    // The vault's deposit case must actually run for this asset (it
+    // bounces, refunding everything, on any other routing).
+    if !data_routes_deposit(unit_obj, op_asset) {
+        return Err(SettleError::DepositContentMismatch);
+    }
+    let paid =
+        paid_to_vault(unit_obj, vault_arg, &origin).ok_or(SettleError::DepositContentMismatch)?;
+    let ev_amt: u128 = ev
+        .amount
+        .parse()
+        .map_err(|_| SettleError::DepositContentMismatch)?;
     if matches!(origin, AssetOrigin::ObyteBase) {
-        // For base, joint amount is ev.amount + 10000 bounce fee; see
+        // The vault credits total base - 10000 bounce fee; see
         // `base_amount_matches` (fixtures post without the fee).
-        let ev_amt: i128 = ev
-            .amount
-            .parse()
-            .map_err(|_| SettleError::DepositContentMismatch)?;
-        let joint_amt: i128 = joint_amount_str
-            .parse()
-            .map_err(|_| SettleError::DepositContentMismatch)?;
-        if !base_amount_matches(joint_amt, ev_amt) {
+        if !base_amount_matches(paid as i128, ev_amt as i128) {
             return Err(SettleError::DepositContentMismatch);
         }
-    } else if joint_amount_str != ev.amount {
-        // Asset payments carry the amount exactly (the fee rides in base).
-        return Err(SettleError::DepositContentMismatch);
+    } else {
+        // Asset payments carry the amount exactly; the vault bounces a
+        // deposit that also sends more base than its 10000 bounce fee
+        // ('mixed deposit').
+        if paid != ev_amt {
+            return Err(SettleError::DepositContentMismatch);
+        }
+        let base = paid_to_vault(unit_obj, vault_arg, &AssetOrigin::ObyteBase).unwrap_or(0);
+        if base > 10_000 {
+            return Err(SettleError::DepositContentMismatch);
+        }
     }
     Ok((ev_bytes, op_asset))
 }

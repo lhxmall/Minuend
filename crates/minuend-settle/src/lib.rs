@@ -57,6 +57,14 @@ pub struct DepositEvidence {
     pub payer: String,
     /// Full Obyte joint as returned by hub getJoint (unit + messages + authors).
     pub joint: serde_json::Value,
+    /// G1, native assets only: the vault AA's response unit that defined the
+    /// asset's Obyte mirror (its unit hash IS the mirror asset id). It must
+    /// be authored by the vault and carry an `asset` message plus a `data`
+    /// message `{mirror: <sidechain asset id>}`; the vault defines at most
+    /// one mirror per id, so this binds the paid Obyte asset to the op's
+    /// sidechain asset without trusting the operator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror_def: Option<serde_json::Value>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Checkpoint {
@@ -1254,15 +1262,27 @@ mod tests {
             "address": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
             "amount": amount,
         }]);
-        let payload = match asset {
-            None => serde_json::json!({ "outputs": outputs }),
-            Some(a) => serde_json::json!({ "outputs": outputs, "asset": a }),
+        // The vault's deposit case reads trigger.data: {deposit:1} for base,
+        // {deposit:1, asset:1} for the PERP stand-in (every asset-paying
+        // fixture here is asset 1).
+        let (payload, data) = match asset {
+            None => (
+                serde_json::json!({ "outputs": outputs }),
+                serde_json::json!({ "deposit": 1 }),
+            ),
+            Some(a) => (
+                serde_json::json!({ "outputs": outputs, "asset": a }),
+                serde_json::json!({ "deposit": 1, "asset": 1 }),
+            ),
         };
         serde_json::json!({
             "version": "4.0dev",
             "alt": "3",
             "authors": [{ "address": payer }],
-            "messages": [{ "app": "payment", "payload": payload }],
+            "messages": [
+                { "app": "payment", "payload": payload },
+                { "app": "data", "payload": data }
+            ],
             "parent_units": [
                 "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"
             ],
@@ -1295,6 +1315,7 @@ mod tests {
             vault_address: crate::TEST_VAULT_ADDRESS.to_string(),
             payer,
             joint: joint.clone(),
+            mirror_def: None,
         }
     }
 
@@ -1982,8 +2003,8 @@ mod tests {
             .collect();
         entries.sort();
         let table = format!("$assets = {{{}}};", entries.join(", "));
-        // Deposit and withdraw cases carry the same table.
-        assert_eq!(src.matches(&table).count(), 2, "vault table != {table}");
+        // Mirror-definition, deposit and withdraw cases carry the same table.
+        assert_eq!(src.matches(&table).count(), 3, "vault table != {table}");
     }
 
     #[test]
@@ -2037,6 +2058,181 @@ mod tests {
             ),
             Err(SettleError::DepositKindMismatch)
         );
+    }
+
+    /// Verifies one AssetDeposit of `amount` in `asset` backed by `joint`
+    /// (payer test_addr(4)), with an optional native-mirror definition.
+    fn verify_dep(
+        joint: &serde_json::Value,
+        asset: minuend_types::AssetId,
+        amount: u64,
+        mirror_def: Option<serde_json::Value>,
+        reg: &std::collections::BTreeMap<minuend_types::AssetId, minuend_types::AssetInfo>,
+    ) -> Result<(), SettleError> {
+        let secret = sk(4);
+        let a: [u8; 32] = obyte_hash::get_unit_hash(joint).unwrap();
+        let mut ev = evidence_from(joint, amount.to_string(), asset);
+        ev.mirror_def = mirror_def;
+        let u = sign_unit(
+            vec![genesis_id()],
+            Op::AssetDeposit {
+                asset,
+                account: acct_of(&secret),
+                addr: test_addr(4),
+                amount: amount as i128,
+                aa_unit: a,
+            },
+            &secret,
+        );
+        deposit_verify::verify_all(&[u], &[ev], crate::TEST_VAULT_ADDRESS, reg).map(|_| ())
+    }
+
+    /// A deposit joint with explicit payment messages `(asset, amount)` to
+    /// the vault and an optional first data message.
+    fn deposit_joint(
+        n: u8,
+        pays: &[(Option<&str>, u64)],
+        data: Option<serde_json::Value>,
+    ) -> serde_json::Value {
+        let mut msgs: Vec<serde_json::Value> = pays
+            .iter()
+            .map(|(asset, amount)| {
+                let outputs = serde_json::json!([{ "address": crate::TEST_VAULT_ADDRESS, "amount": amount }]);
+                match asset {
+                    None => serde_json::json!({ "app": "payment", "payload": { "outputs": outputs } }),
+                    Some(a) => serde_json::json!({ "app": "payment", "payload": { "outputs": outputs, "asset": a } }),
+                }
+            })
+            .collect();
+        if let Some(d) = data {
+            msgs.push(serde_json::json!({ "app": "data", "payload": d }));
+        }
+        serde_json::json!({
+            "version": "4.0dev",
+            "alt": "3",
+            "authors": [{ "address": test_addr(4) }],
+            "messages": msgs,
+            "parent_units": ["CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"],
+            "last_ball": "abc",
+            "last_ball_unit": "def",
+            "timestamp": 1_300_000_000u64 + u64::from(n)
+        })
+    }
+
+    /// Bug (found in the G-round audit): the sidechain credited any joint
+    /// that paid the vault, but the vault AA bounces — refunds — a deposit
+    /// whose data routes elsewhere (no `deposit`, or another asset id) or
+    /// that sends base beside an asset ('mixed deposit'). Crediting those
+    /// paid the deposit twice. Evidence must match the vault's own routing.
+    #[test]
+    fn deposits_the_vault_would_bounce_are_not_credited() {
+        let reg = minuend_types::genesis_assets();
+        let perp = hex::encode(minuend_types::PERP_ASSET);
+        let base = minuend_types::COLLATERAL_ASSET;
+        let p1 = minuend_types::PERP_ASSET_ID;
+        let dep = |a: serde_json::Value| Some(serde_json::json!({ "deposit": 1, "asset": a }));
+        // Honest shapes verify.
+        let ok = deposit_joint(
+            1,
+            &[(None, 15_000)],
+            Some(serde_json::json!({ "deposit": 1 })),
+        );
+        assert_eq!(verify_dep(&ok, base, 5_000, None, &reg), Ok(()));
+        let ok = deposit_joint(2, &[(Some(&perp), 700), (None, 10_000)], dep(1.into()));
+        assert_eq!(verify_dep(&ok, p1, 700, None, &reg), Ok(()));
+        let ok = deposit_joint(3, &[(Some(&perp), 700)], dep("1".into()));
+        assert_eq!(verify_dep(&ok, p1, 700, None, &reg), Ok(()));
+        // No data message / no deposit flag: the vault never credits it.
+        let bad = deposit_joint(4, &[(None, 15_000)], None);
+        assert!(verify_dep(&bad, base, 5_000, None, &reg).is_err());
+        let bad = deposit_joint(
+            5,
+            &[(None, 15_000)],
+            Some(serde_json::json!({ "withdraw": 1 })),
+        );
+        assert!(verify_dep(&bad, base, 5_000, None, &reg).is_err());
+        // PERP paid but data says asset 0: the vault computes base - fee <= 0
+        // and bounces, refunding the PERP.
+        let bad = deposit_joint(
+            6,
+            &[(Some(&perp), 700)],
+            Some(serde_json::json!({ "deposit": 1 })),
+        );
+        assert!(verify_dep(&bad, p1, 700, None, &reg).is_err());
+        let bad = deposit_joint(7, &[(Some(&perp), 700)], dep("01".into()));
+        assert!(verify_dep(&bad, p1, 700, None, &reg).is_err());
+        // Mixed deposit: asset plus more base than the bounce fee.
+        let bad = deposit_joint(8, &[(Some(&perp), 700), (None, 10_001)], dep(1.into()));
+        assert!(verify_dep(&bad, p1, 700, None, &reg).is_err());
+        // Amount is the vault's SUM over outputs, not the first output.
+        let two = deposit_joint(9, &[(Some(&perp), 700), (Some(&perp), 5)], dep(1.into()));
+        assert!(verify_dep(&two, p1, 700, None, &reg).is_err());
+        assert_eq!(verify_dep(&two, p1, 705, None, &reg), Ok(()));
+    }
+
+    /// The vault's response unit that defined native asset `id`'s mirror.
+    fn mirror_def_unit(author: &str, id: serde_json::Value, n: u8) -> serde_json::Value {
+        serde_json::json!({
+            "version": "4.0dev",
+            "alt": "3",
+            "authors": [{ "address": author }],
+            "messages": [
+                { "app": "asset", "payload": {
+                    "is_private": false, "is_transferrable": true, "auto_destroy": true,
+                    "fixed_denominations": false, "issued_by_definer_only": true,
+                    "cosigned_by_definer": false, "spender_attested": false } },
+                { "app": "data", "payload": { "mirror": id } }
+            ],
+            "parent_units": ["DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD"],
+            "last_ball": "abc",
+            "last_ball_unit": "def",
+            "timestamp": 1_400_000_000u64 + u64::from(n)
+        })
+    }
+
+    /// G1: a native asset is deposited back as its vault-defined mirror; the
+    /// evidence carries the mirror's definition unit, which must be the
+    /// vault's and name this asset.
+    #[test]
+    fn native_deposit_needs_the_vault_mirror_definition() {
+        let mut reg = minuend_types::genesis_assets();
+        let nat = minuend_types::AssetId(2);
+        reg.insert(
+            nat,
+            minuend_types::AssetInfo::native("NAT", 0, AccountId([3; 32]), 1_000, true),
+        );
+        let def = mirror_def_unit(crate::TEST_VAULT_ADDRESS, 2.into(), 1);
+        let mirror = {
+            use base64::Engine as _;
+            base64::engine::general_purpose::STANDARD
+                .encode(obyte_hash::get_unit_hash(&def).unwrap())
+        };
+        let data = Some(serde_json::json!({ "deposit": 1, "asset": 2 }));
+        let j = deposit_joint(20, &[(Some(&mirror), 40), (None, 10_000)], data.clone());
+        assert_eq!(verify_dep(&j, nat, 40, Some(def.clone()), &reg), Ok(()));
+        // No definition, or a definition the vault did not author.
+        assert!(verify_dep(&j, nat, 40, None, &reg).is_err());
+        let forged = mirror_def_unit(&test_addr(9), 2.into(), 1);
+        let fj = {
+            use base64::Engine as _;
+            let m = base64::engine::general_purpose::STANDARD
+                .encode(obyte_hash::get_unit_hash(&forged).unwrap());
+            deposit_joint(21, &[(Some(&m), 40)], data.clone())
+        };
+        assert!(verify_dep(&fj, nat, 40, Some(forged), &reg).is_err());
+        // The vault's mirror of ANOTHER native asset cannot credit this one.
+        let other = mirror_def_unit(crate::TEST_VAULT_ADDRESS, 3.into(), 2);
+        assert!(verify_dep(&j, nat, 40, Some(other), &reg).is_err());
+        // The right definition but a payment in some other asset.
+        let wrong = deposit_joint(22, &[(Some(&hex::encode([7u8; 32])), 40)], data);
+        assert!(verify_dep(&wrong, nat, 40, Some(def.clone()), &reg).is_err());
+        // A mirror definition never rides a vault-held asset's evidence.
+        let ok = deposit_joint(
+            23,
+            &[(None, 15_000)],
+            Some(serde_json::json!({ "deposit": 1 })),
+        );
+        assert!(verify_dep(&ok, minuend_types::COLLATERAL_ASSET, 5_000, Some(def), &reg).is_err());
     }
 
     #[test]

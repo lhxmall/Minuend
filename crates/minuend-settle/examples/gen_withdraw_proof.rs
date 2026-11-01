@@ -6,7 +6,7 @@
 //!   "height": <finalized height>,
 //!   "leaf_account": "<obyte address>",
 //!   "asset": <sidechain asset id>,
-//!   "balance": "<decimal balance string>",
+//!   "balance": "<decimal balance string; q-prefixed when over 15 digits>",
 //!   "withdrawn": "<decimal cumulative-withdrawn string for this asset>",
 //!   "shard": <shard index 0..15 of leaf_account>,
 //!   "aa_root": "<64-hex forest hash over the concatenated shard roots>",
@@ -107,7 +107,9 @@ fn main() {
         "height": 1,
         "leaf_account": addr,
         "asset": asset.0,
-        "balance": balance.to_string(),
+        // ocore reads a digit string in trigger.data as a 15-significant-
+        // digit number; the vault takes longer balances as "q<digits>".
+        "balance": if balance.to_string().len() > 15 { format!("q{balance}") } else { balance.to_string() },
         "withdrawn": withdrawn.to_string(),
         "shard": shard,
         "aa_root": minuend_state::aa_forest_hash(&roots),

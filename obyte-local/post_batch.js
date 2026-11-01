@@ -154,6 +154,22 @@ async function buildDepositEvidences(batchData, vaultAddress) {
         `deposit payer ${payer} != sidechain op addr ${dep.addr}: ` + aaUnit.slice(0, 16)
       );
     }
+    // G1: a native asset (id >= 2, not vault-held) comes back as the
+    // vault's Obyte mirror; the watcher binds the paid asset to the id via
+    // the mirror's definition unit (authored by the vault, data
+    // {mirror: id}), whose unit hash IS the mirror asset id.
+    let mirrorDef;
+    if (Number(dep.asset) >= 2) {
+      const pay = (joint.unit.messages || []).find((m) =>
+        m.app === "payment" && m.payload && m.payload.asset
+        && (m.payload.outputs || []).some((o) => o.address === vaultAddress));
+      if (!pay) throw new Error("native deposit pays no mirror asset: " + aaUnit.slice(0, 16));
+      const def = await new Promise((resolve, reject) => {
+        hub.getJoint(pay.payload.asset, (err, j) => (err ? reject(err) : resolve(j)));
+      });
+      if (!def || !def.unit) throw new Error("mirror definition missing: " + pay.payload.asset);
+      mirrorDef = def.unit;
+    }
     evidences.push({
       aa_unit: aaUnit,
       // Registry asset id (serde emits AssetId as a bare number).
@@ -162,6 +178,7 @@ async function buildDepositEvidences(batchData, vaultAddress) {
       vault_address: vaultAddress,
       payer,
       joint: joint.unit,
+      ...(mirrorDef ? { mirror_def: mirrorDef } : {}),
     });
   }
   evidences.sort((a, b) => (a.aa_unit < b.aa_unit ? -1 : 1));

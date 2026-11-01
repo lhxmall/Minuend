@@ -18,7 +18,8 @@
 	// asset in the vault's asset table can be deposited and is withdrawn
 	// against its OWN leaf and its OWN wd_ watermark. withdraw requires
 	// amount, withdrawn, leaf_account, balance, shard, proof and an
-	// optional asset (sidechain asset id, default 0). shard = the account
+	// optional asset (sidechain asset id, default 0); balance over 15 digits
+	// is sent as "q<digits>". shard = the account
 	// shard index 0..15; withdrawn = that asset leaf's cumulative
 	// withdrawal total W — the sidechain's own debit record and the ONLY
 	// payment authority
@@ -27,7 +28,7 @@
 	// replays, and later forests raise W so sequential withdrawals never
 	// dead-end (the old min(collateral, withdrawn) gate brick accounts
 	// whose W exceed their residual collateral; amount non-negative;
-	// decimal strings capped at 15 chars). proof = sibling list within the
+	// withdrawn capped at 15 chars, balance at 26). proof = sibling list within the
 	// shard tree (depth <= 16); the AA folds it, extracts the claimed
 	// shard root via substring(shard*64, 64) and compares.
 	// #37-4: the finalized forest must fold to the rollup's stored
@@ -44,12 +45,64 @@
 	// a table that maps any other id to base bounces every trigger for
 	// that id, so a mis-substituted placeholder can never pay base out
 	// against a non-base leaf.
-	// State vars: wd_<asset>_<addr> (cumulative paid out of that asset),
+	// G1 native mirrors: a sidechain asset id NOT in the table is a Minuend-
+	// native asset. Anyone may ask the vault to define its Obyte mirror
+	// once ({define_mirror: <id>}, id >= 2, paying >= 20000 base): the
+	// vault posts an uncapped asset it alone issues, auto_destroy (coins
+	// sent back to the vault are destroyed), records mir_<id> =
+	// response_unit and tags the definition with a data message
+	// {mirror: <id>} so the sidechain can bind the Obyte asset to the id
+	// from the definition unit alone. Withdrawals of a native asset pay
+	// (= issue) the mirror against the asset's own leaf W; deposits of the
+	// mirror ({deposit:1, asset:<id>}) are credited and destroyed. Ids
+	// without a mirror bounce 'unknown asset' like any unknown id.
+	// State vars: mir_<id> (mirror asset of native id), wd_<asset>_<addr> (cumulative paid out of that asset),
 	// dep_<asset>_<addr> (deposits received; reconciliation mirror of the
 	// sidechain's AssetDeposit credits, which key on the paying unit).
 	bounce_fees: { base: 10000 },
 	messages: {
 		cases: [
+			{
+				// G1: define the Obyte mirror of native sidechain asset <id>.
+				if: "{trigger.data.define_mirror}",
+				init: "{
+					$assets = {'0': 'base', '1': 'PERP_ASSET_ID_HERE'};
+					$n = trigger.data.define_mirror;
+					if (typeof($n) != 'number' OR !is_integer($n) OR $n < 2 OR $n > 4294967295)
+						bounce('bad asset');
+					$aid = $n || '';
+					if ($assets[$aid] OR var['mir_' || $aid])
+						bounce('mirror exists');
+					if (trigger.output[[asset=base]] < 20000)
+						bounce('fee');
+				}",
+				messages: [
+					{
+						app: "asset",
+						payload: {
+							is_private: false,
+							is_transferrable: true,
+							auto_destroy: true,
+							fixed_denominations: false,
+							issued_by_definer_only: true,
+							cosigned_by_definer: false,
+							spender_attested: false
+						}
+					},
+					{
+						app: "data",
+						payload: {
+							mirror: "{$n}"
+						}
+					},
+					{
+						app: "state",
+						state: "{
+							var['mir_' || $aid] = response_unit;
+						}"
+					}
+				]
+			},
 			{
 				// Deposit of any table asset: {deposit:1[, asset:<id>]}.
 				// Base deposits pay amount + the 10000 bounce fee; asset
@@ -60,7 +113,7 @@
 				init: "{
 					$assets = {'0': 'base', '1': 'PERP_ASSET_ID_HERE'};
 					$aid = (trigger.data.asset otherwise 0) || '';
-					$obyte = $assets[$aid];
+					$obyte = $assets[$aid] otherwise var['mir_' || $aid];
 					if (!$obyte OR ($aid != '0' AND $obyte == 'base'))
 						bounce('unknown asset');
 					$amt = $obyte == 'base' ? trigger.output[[asset=base]] - 10000 : trigger.output[[asset=$obyte]];
@@ -85,7 +138,7 @@
 				init: "{
 					$assets = {'0': 'base', '1': 'PERP_ASSET_ID_HERE'};
 					$aid = (trigger.data.asset otherwise 0) || '';
-					$obyte = $assets[$aid];
+					$obyte = $assets[$aid] otherwise var['mir_' || $aid];
 					if (!$obyte OR ($aid != '0' AND $obyte == 'base'))
 						bounce('unknown asset');
 					$wd = 'wd_' || $aid || '_' || trigger.address;
@@ -150,15 +203,23 @@
 					//   • later finalized forests raise W, so sequential
 					//     honest withdrawals (700 then the residual 300)
 					//     each pay out without dead-ending.
+					// `balance` is only hashed into the leaf (never used in
+					// arithmetic), so its cap is the sidechain's 26-digit
+					// native supply bound rather than 15 (G1). ocore turns a
+					// digit string in trigger.data into a 15-significant-digit
+					// number, so a longer balance rides letter-prefixed
+					// ("q<digits>") and is used as the exact text after the q.
+					$bal = (typeof(trigger.data.balance) == 'string' AND starts_with(trigger.data.balance, 'q'))
+						? substring(trigger.data.balance, 1) : trigger.data.balance;
 					if (trigger.data.leaf_account != trigger.address
-						OR length(trigger.data.balance) > 15 OR length(trigger.data.withdrawn) > 15
+						OR length($bal) > 26 OR length(trigger.data.withdrawn) > 15
 						OR trigger.data.amount < 0
 						OR trigger.data.amount + (var[$wd] otherwise 0) > trigger.data.withdrawn)
 						bounce('bad claim amount');
 					$fold = ($acc, $i, $sib) => (!$acc OR !$sib.hash) ? false
 						: sha256(($sib.right ? $acc || $sib.hash : $sib.hash || $acc), 'hex');
 					$root = reduce(trigger.data.proof, 16, $fold,
-						sha256('bal:' || trigger.data.leaf_account || ':' || $aid || ':' || trigger.data.balance || ':' || trigger.data.withdrawn, 'hex'));
+						sha256('bal:' || trigger.data.leaf_account || ':' || $aid || ':' || $bal || ':' || trigger.data.withdrawn, 'hex'));
 					// Extract the claimed shard's root from the 1024-hex forest.
 					if ($root != substring($src, $shard * 64, 64))
 						bounce('bad merkle root');
