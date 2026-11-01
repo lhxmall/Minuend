@@ -1,14 +1,12 @@
 use minuend_account::AccountError;
-use minuend_book::{BookError, Fill, Order};
 use minuend_dag::{unit_id, Dag, DagError, Op, SigVerifier, Unit};
 use minuend_state::journal::{GovNonceJournal, GovNonceRecord};
 use minuend_state::persist;
 use minuend_state::{ChainState, Proposal};
 use minuend_types::{
-    bps, liq_order_id, notional_usd, order_id, risk_params_ok, valid_obyte_addr, AccountId,
-    ExecStatus, MarketId, MarketParams, OrderId, OrderType, ParamKey, Price, Qty, Seq, Side,
-    TimeInForce, UnitId, Usd, INSURANCE_ACCOUNT, MAX_LIVE_ORDERS_PER_ACCOUNT, MIN_OPEN_EQUITY,
-    PROPOSAL_DURATION_SEQS, PROPOSAL_MIN_STAKE_PERP, PROPOSAL_QUORUM_DEN, PROPOSAL_QUORUM_NUM,
+    risk_params_ok, valid_obyte_addr, AccountId, ExecStatus, MarketId, MarketParams, ParamKey,
+    Price, Seq, UnitId, Usd, PROPOSAL_DURATION_SEQS, PROPOSAL_MIN_STAKE_PERP, PROPOSAL_QUORUM_DEN,
+    PROPOSAL_QUORUM_NUM,
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -55,10 +53,6 @@ pub struct Engine {
     /// entries as `leaf_trace` DA for watcher proof building. Unbounded
     /// per-unit growth is capped by pruning alongside `wit_trace`.
     pub wit_leaf_trace: Vec<Vec<String>>,
-    /// Reentrancy guard: set while `liquidate` is mid-flight so a nested
-    /// call (force-sell from `place`) returns no fills without touching
-    /// state. Cleared on every exit path including `Err`.
-    liquidating: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -66,7 +60,6 @@ pub enum ExecEvent {
     Applied {
         unit: UnitId,
         seq: Seq,
-        fills: Vec<Fill>,
         status: ExecStatus,
     },
     Rejected {
@@ -79,13 +72,11 @@ pub enum ExecEvent {
 pub enum RejectReason {
     BadSig,
     BadAccount,
-    DuplicateClientSeq,
     DuplicateDeposit,
     /// Deposit op referencing an AA unit not in the batch's on-chain deposit set.
     UnbackedDeposit,
     DuplicateNonce,
     Risk,
-    Book(BookError),
     Insufficient,
     NotFound,
     NotLiquidatable,
@@ -125,7 +116,6 @@ impl Engine {
             wit_trace: Vec::new(),
             wit_count_trace: Vec::new(),
             wit_leaf_trace: Vec::new(),
-            liquidating: false,
         }
     }
 
@@ -171,7 +161,6 @@ impl Engine {
             wit_trace: Vec::new(),
             wit_count_trace: Vec::new(),
             wit_leaf_trace: Vec::new(),
-            liquidating: false,
         })
     }
 
@@ -332,14 +321,13 @@ impl Engine {
         // counter and it advances solely on success, so a rejected unit never
         // consumes a sequence number (deterministic across replays — every
         // validator rejects identically). last_unit updates either way.
-        let event = match self.dispatch(id, self.state.seq, &unit.op) {
-            Ok(fills) => {
+        let event = match self.dispatch(self.state.seq, &unit.op) {
+            Ok(()) => {
                 let seq = self.state.seq;
                 self.state.seq += 1;
                 ExecEvent::Applied {
                     unit: id,
                     seq,
-                    fills,
                     status: ExecStatus::Optimistic,
                 }
             }
@@ -355,34 +343,8 @@ impl Engine {
         event
     }
 
-    fn dispatch(&mut self, id: UnitId, seq: Seq, op: &Op) -> Result<Vec<Fill>, RejectReason> {
+    fn dispatch(&mut self, seq: Seq, op: &Op) -> Result<(), RejectReason> {
         match op {
-            Op::Place {
-                account,
-                market,
-                side,
-                typ,
-                tif,
-                price,
-                qty,
-                client_seq,
-                isolated,
-                margin,
-            } => self.place(
-                *account,
-                *market,
-                *side,
-                *typ,
-                *tif,
-                *price,
-                *qty,
-                *client_seq,
-                id,
-                seq,
-                *isolated,
-                *margin,
-            ),
-            Op::Cancel { account, order_id } => self.cancel(*account, *order_id),
             Op::Deposit {
                 account,
                 addr,
@@ -394,11 +356,10 @@ impl Engine {
                 amount,
                 nonce,
             } => self.withdraw(*account, *amount, *nonce),
-            Op::Liquidate {
-                caller,
-                target,
-                market,
-            } => self.liquidate(id, seq, *caller, *target, *market),
+            // The order-book liquidation engine is gone (unified account
+            // phase 1). The op stays in the wire format and is rejected
+            // until the health-factor liquidation (E3) replaces it.
+            Op::Liquidate { .. } => Err(RejectReason::NotLiquidatable),
             Op::ReportPrice {
                 oracle,
                 market,
@@ -418,7 +379,7 @@ impl Engine {
                 self.state
                     .apply_report(*oracle, *market, *price, caller_seq)
                     .map_err(map_state)?;
-                Ok(Vec::new())
+                Ok(())
             }
             Op::GovDeposit {
                 account,
@@ -465,471 +426,13 @@ impl Engine {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn place(
-        &mut self,
-        account: AccountId,
-        market: minuend_types::MarketId,
-        side: Side,
-        typ: OrderType,
-        tif: TimeInForce,
-        price: minuend_types::Price,
-        qty: Qty,
-        client_seq: u64,
-        unit: UnitId,
-        seq: Seq,
-        isolated: bool,
-        margin: u64,
-    ) -> Result<Vec<Fill>, RejectReason> {
-        let last = self
-            .state
-            .seen_client_seq
-            .get(&account)
-            .copied()
-            .unwrap_or(0);
-        let ok_seq = if last == 0 {
-            client_seq == 1
-        } else {
-            client_seq == last + 1
-        };
-        if !ok_seq {
-            return Err(RejectReason::DuplicateClientSeq);
-        }
-
-        // Intake overflow guards (DoS): qty must fit i64 for positions, and the
-        // price*qty product must fit i128 before signed notional math (blocks
-        // u64::MAX-style inputs that would wrap notional_usd / bps).
-        if qty > i64::MAX as u64 {
-            return Err(RejectReason::Risk);
-        }
-        let mark = *self.state.marks.get(&market).unwrap_or(&0);
-        let px_for_notional = if typ == OrderType::Limit && price != 0 {
-            price
-        } else {
-            mark
-        };
-        // Worst-case bound: estimate notional at max(limit/mark, mark) for
-        // both sides. Previously Ask used max but Bid used mark alone, under-
-        // estimating margin for Market Bids. Also gate unknown market.
-        match self.state.markets.get(&market) {
-            Some(p) if !p.delisted => {}
-            _ => return Err(RejectReason::Risk),
-        }
-        // Live-order count cap across every book: applies even to an IOC
-        // that would never rest — otherwise a spam loop of IOC places is
-        // unbounded even though resting state stays bounded.
-        let live_count = self
-            .state
-            .books
-            .values()
-            .map(|b| b.live_orders().filter(|o| o.account == account).count())
-            .sum::<usize>();
-        if live_count >= MAX_LIVE_ORDERS_PER_ACCOUNT {
-            return Err(RejectReason::Risk);
-        }
-        // Signed prices: margin must cover the larger *magnitude* — a plain
-        // max() would let a short at -100 post margin against mark -1.
-        let px_est = if px_for_notional.abs() >= mark.abs() {
-            px_for_notional
-        } else {
-            mark
-        };
-        // unsigned_abs is exact (no MIN-wrap): negative estimates feed the
-        // guard as magnitudes.
-        let px_abs: u128 = px_est.unsigned_abs() as u128;
-        if px_abs
-            .checked_mul(qty as u128)
-            .map(|n| n > i128::MAX as u128)
-            .unwrap_or(true)
-        {
-            return Err(RejectReason::Risk);
-        }
-        // Tick alignment: limit orders must sit on the market's price grid.
-        // Market orders (price = 0) are exempt by construction; unknown or
-        // delisted markets were rejected above.
-        if typ == OrderType::Limit && price != 0 {
-            if let Some(p) = self.state.markets.get(&market) {
-                if p.tick_size != 0 && price % p.tick_size != 0 {
-                    return Err(RejectReason::Risk);
-                }
-            }
-        }
-
-        let snap = {
-            let acct = self.state.accounts.get(&account);
-            match acct {
-                Some(a) => a.snapshot(&self.state.marks, &self.state.markets),
-                None => minuend_account::Account::new(account)
-                    .snapshot(&self.state.marks, &self.state.markets),
-            }
-        };
-        let pos_qty = self
-            .state
-            .accounts
-            .get(&account)
-            .and_then(|a| a.positions.get(&market))
-            .map(|p| p.qty)
-            .unwrap_or(0);
-        // Mode gate: an account's exposure to one market has one mode —
-        // the position's if it exists, else its first live order's. A
-        // mismatched order would let cross losses leak into a bucket (or
-        // vice versa), so it is rejected before any risk math.
-        let pos_mode = if qty != 0 {
-            self.state
-                .accounts
-                .get(&account)
-                .and_then(|a| a.positions.get(&market))
-                .map(|p| p.isolated)
-        } else {
-            None
-        };
-        let order_mode = self.own_live_order_mode(account, market);
-        if let Some(m) = pos_mode.or(order_mode) {
-            if m != isolated {
-                return Err(RejectReason::Risk);
-            }
-        }
-        // Reduce-only gate: isolated positions are judged on their own
-        // bucket risk, cross positions on the pooled snapshot as today.
-        let reduce_only = if isolated {
-            self.state
-                .accounts
-                .get(&account)
-                .map(|a| a.isolated_risk(market, &self.state.marks, &self.state.markets))
-                .map(|r| r.reduce_only)
-                .unwrap_or(false)
-        } else {
-            snap.reduce_only
-        };
-        if reduce_only {
-            let reducing = match side {
-                Side::Bid => pos_qty < 0,
-                Side::Ask => pos_qty > 0,
-            };
-            if !reducing {
-                return Err(RejectReason::Risk);
-            }
-        }
-
-        // Open-quantity IM gate: the part of the order that closes existing
-        // position is reduce-exempt; only the remainder that opens or flips
-        // past zero must post initial margin. A flat-out direction check
-        // would let undercollateralized accounts flip positions for free.
-        let signed = match side {
-            Side::Bid => qty as i64,
-            Side::Ask => -(qty as i64),
-        };
-        let open_qty = if pos_qty != 0 && signed.signum() != pos_qty.signum() {
-            signed + pos_qty.abs().min(signed.abs()) * pos_qty.signum()
-        } else {
-            signed
-        };
-        // Margin-field rules (before the open block: they apply to pure
-        // reduces too). Cross orders carry no margin; an isolated pure
-        // reduce has no opening exposure to back, so escrow there is
-        // meaningless and rejected.
-        if margin != 0 && !isolated {
-            return Err(RejectReason::Risk);
-        }
-        if isolated && open_qty == 0 && margin != 0 {
-            return Err(RejectReason::Risk);
-        }
-        if open_qty != 0 {
-            // Unmarked-market hole: with no mark and no limit price, px_est
-            // is 0, so the IM estimate below is 0 and a zero-collateral
-            // account walks straight through the gate.
-            if px_est == 0 {
-                return Err(RejectReason::Risk);
-            }
-            let params = self.state.market_params(market);
-            let open_notional = notional_usd(open_qty.unsigned_abs(), px_est);
-            // An opening order must carry real notional; a zero-notional
-            // *reduce* order may still close an unmarked position.
-            if open_notional == 0 {
-                return Err(RejectReason::Risk);
-            }
-            let extra_im = bps(open_notional, params.im_bps);
-            let resting = self.resting_open_im(account);
-            if isolated {
-                // Isolated floor: the bucket must cover this order's own IM
-                // (at least 1 USD unit — a zero bucket would be free
-                // exposure), fit inside spendable collateral, and leave the
-                // cross pool healthy after escrow. No MIN_OPEN_EQUITY: the
-                // margin floor is its equivalent.
-                if i128::from(margin) < extra_im.max(1) {
-                    return Err(RejectReason::Risk);
-                }
-                if i128::from(margin) > self.collateral_of(account) {
-                    return Err(RejectReason::Risk);
-                }
-                if snap.equity - i128::from(margin) < snap.im + resting {
-                    return Err(RejectReason::Risk);
-                }
-            } else {
-                // Equity must cover position IM + the IM reserved for resting
-                // opening orders + this order's own opening IM. `snapshot` only
-                // sees booked positions, not the margin pending openings will
-                // demand once they fill; the order being placed is not in the
-                // book yet, so it is not double-counted. Reduce-only orders
-                // cannot grow exposure, so they are not subject to this check.
-                if snap.equity < snap.im + resting + extra_im {
-                    return Err(RejectReason::Risk);
-                }
-                if snap.equity < MIN_OPEN_EQUITY {
-                    return Err(RejectReason::Risk);
-                }
-            }
-        }
-
-        // Escrow: margin leaves collateral while the order lives in the
-        // book; it returns via fills (bucket), cancel, or the unfilled
-        // remainder. An escrowed own maker is rejected outright
-        // (SelfTrade::Reject): canceling it would refund its margin_left
-        // to collateral inside this same unit — a cash leg no fill
-        // predicate can model, so the dispute's exact identity would
-        // false-verdict the honest batch.
-        let escrow = if isolated { i128::from(margin) } else { 0 };
-        // Matching may mutate earlier makers before a later fill fails.
-        // Stage book, escrow, account fills and refunds together so an Err
-        // discards the entire candidate state.
-        let mut candidate = self.state.clone();
-        if escrow != 0 {
-            candidate.account_mut(account).collateral -= escrow;
-        }
-        let oid = order_id(account, market, client_seq);
-        let order = Order {
-            id: oid,
-            account,
-            market,
-            side,
-            typ,
-            tif,
-            price,
-            qty,
-            remaining: qty,
-            seq,
-            isolated,
-            margin_left: if isolated { margin } else { 0 },
-        };
-        let result = match candidate
-            .book_mut(market)
-            .submit_with(order, minuend_book::SelfTrade::Reject)
-        {
-            Ok(r) => r,
-            Err(e) => return Err(RejectReason::Book(e)),
-        };
-        for fill in &result.fills {
-            candidate.apply_fill_pair(fill).map_err(map_acct)?;
-        }
-        // Refunds: STP-canceled makers' escrow and the taker's unfilled
-        // remainder (when it did not rest) return to collateral.
-        for (acct, amt) in &result.refunds {
-            if *amt > 0 {
-                candidate.account_mut(*acct).collateral += i128::from(*amt);
-            }
-        }
-        if !result.taker_resting && result.taker_margin_left > 0 {
-            candidate.account_mut(account).collateral += i128::from(result.taker_margin_left);
-        }
-        // Force-sell: any fill party still liquidatable after this fill is
-        // closed in the same unit (book IOC, then ADL inside `liquidate`).
-        // The user fill is already applied, so a nested liquidation Err is
-        // ignored — never fail the place over it. Returned fills join this
-        // unit's fill list; fill_math bounces a multi-fill unit, so they
-        // must not become a second op.
-        let mut fills = result.fills;
-        candidate.seen_client_seq.insert(account, client_seq);
-        self.state = candidate;
-        let extra = self.force_sell_fill_parties(&fills, unit, seq);
-        fills.extend(extra);
-        Ok(fills)
-    }
-
-    /// Force-sell every fill party that is still liquidatable after a user
-    /// fill, in the same unit. The other fill party is the liquidation
-    /// caller; insurance is never a caller or target. `liquidate` does the
-    /// book IOC first, then ADL onto opposite positions — no insurance
-    /// buyer anywhere. Err (e.g. the snapshot flipped after the claw) is
-    /// ignored: the user fill already applied and there is no retry.
-    fn force_sell_fill_parties(&mut self, fills: &[Fill], unit: UnitId, seq: Seq) -> Vec<Fill> {
-        let mut extra = Vec::new();
-        for fill in fills {
-            for (target, caller) in [(fill.taker, fill.maker), (fill.maker, fill.taker)] {
-                if target == caller || target == INSURANCE_ACCOUNT {
-                    continue;
-                }
-                // Same liquidatable fork as `liquidate`: an isolated
-                // position is judged on its bucket risk, everything else
-                // on the pooled account snapshot.
-                let liquidatable = match self
-                    .state
-                    .accounts
-                    .get(&target)
-                    .and_then(|a| a.positions.get(&fill.market))
-                {
-                    Some(p) if p.isolated => self
-                        .state
-                        .accounts
-                        .get(&target)
-                        .map(|a| {
-                            a.isolated_risk(fill.market, &self.state.marks, &self.state.markets)
-                                .liquidatable
-                        })
-                        .unwrap_or(false),
-                    _ => self
-                        .state
-                        .accounts
-                        .get(&target)
-                        .map(|a| {
-                            a.snapshot(&self.state.marks, &self.state.markets)
-                                .liquidatable
-                        })
-                        .unwrap_or(false),
-                };
-                if !liquidatable {
-                    continue;
-                }
-                if let Ok(fs) = self.liquidate(unit, seq, caller, target, fill.market) {
-                    extra.extend(fs);
-                }
-            }
-        }
-        extra
-    }
-
-    /// First live order of `account` on `books[market]`'s margin mode, if
-    /// any: orders from the same account on one market must share a mode.
-    fn own_live_order_mode(&self, account: AccountId, market: MarketId) -> Option<bool> {
-        self.state
-            .books
-            .get(&market)
-            .and_then(|b| b.live_orders().find(|o| o.account == account))
-            .map(|o| o.isolated)
-    }
-
-    fn collateral_of(&self, account: AccountId) -> Usd {
-        self.state
-            .accounts
-            .get(&account)
-            .map(|a| a.collateral)
-            .unwrap_or(0)
-    }
-
-    /// IM that the account's currently resting orders will demand once they
-    /// fill and open (or add to) positions. `snapshot` cannot see these —
-    /// booked positions only materialize at fill time — so `place` reserves
-    /// them on top. Per market, only the larger side can ultimately be
-    /// open (fills net the book against the position), so reserve
-    /// `max(bid_im, ask_im)`, not the sum.
-    ///
-    /// #37-19: the OPENING quantity is what costs margin, so the notional is
-    /// priced on the open-only qty difference, not the whole resting side.
-    /// Bids reduce a short and asks reduce a long, so the reservable qty on
-    /// each side is `resting - reducible`; the whole-side qty (and notional)
-    /// was over-reserving IM and rejecting legitimate reduce-only style
-    /// resting orders. Per-order notional still uses each order's own price,
-    /// so the per-qty rate is a weighted average across the side.
-    fn resting_open_im(&self, account: AccountId) -> Usd {
-        let mut total: Usd = 0;
-        for (market, book) in &self.state.books {
-            let mut bid_qty: i64 = 0;
-            let mut ask_qty: i64 = 0;
-            let mut bid_notional: Usd = 0;
-            let mut ask_notional: Usd = 0;
-            for o in book
-                .live_orders()
-                .filter(|o| o.account == account && !o.isolated)
-            {
-                // Isolated orders are skipped: their margin already left
-                // collateral at place time — counting it here would
-                // double-reserve.
-                let px = if o.price != 0 {
-                    o.price
-                } else {
-                    self.state.marks.get(market).copied().unwrap_or(0)
-                };
-                let n = notional_usd(o.remaining, px);
-                match o.side {
-                    Side::Bid => {
-                        bid_qty += o.remaining as i64;
-                        bid_notional += n;
-                    }
-                    Side::Ask => {
-                        ask_qty += o.remaining as i64;
-                        ask_notional += n;
-                    }
-                }
-            }
-            if bid_qty == 0 && ask_qty == 0 {
-                continue;
-            }
-            let pos_qty = self
-                .state
-                .accounts
-                .get(&account)
-                .and_then(|a| a.positions.get(market))
-                .map(|p| p.qty)
-                .unwrap_or(0);
-            // Bids reduce only a short, asks reduce only a long: only the qty
-            // beyond what the position absorbs actually opens.
-            let short = (-pos_qty).max(0);
-            let long = pos_qty.max(0);
-            let im_bps = self.state.market_params(*market).im_bps;
-            // Open-only notional: the reducible slice is priced out, the rest
-            // keeps the side's per-qty rate. A side with nothing to reduce
-            // prices the whole side; one that only reduces prices zero.
-            let bid_open_qty = bid_qty - short;
-            let ask_open_qty = ask_qty - long;
-            let bid_im = if bid_qty > 0 && bid_open_qty > 0 {
-                bps(
-                    bid_notional / (bid_qty as Usd) * (bid_open_qty as Usd),
-                    im_bps,
-                )
-            } else {
-                0
-            };
-            let ask_im = if ask_qty > 0 && ask_open_qty > 0 {
-                bps(
-                    ask_notional / (ask_qty as Usd) * (ask_open_qty as Usd),
-                    im_bps,
-                )
-            } else {
-                0
-            };
-            total += bid_im.max(ask_im);
-        }
-        total
-    }
-
-    fn cancel(&mut self, account: AccountId, order_id: OrderId) -> Result<Vec<Fill>, RejectReason> {
-        // Cross-market lookup: order ids bind account+market+client_seq, so the
-        // id alone identifies the market. books is bounded by listed markets.
-        let market = self
-            .state
-            .books
-            .iter()
-            .find(|(_, book)| book.get(order_id).map(|o| o.account) == Some(account))
-            .map(|(m, _)| *m)
-            .ok_or(RejectReason::NotFound)?;
-        let canceled = self
-            .state
-            .book_mut(market)
-            .cancel(order_id)
-            .map_err(RejectReason::Book)?;
-        // Isolated escrow rides on the order: cancel returns its remainder.
-        if canceled.margin_left > 0 {
-            self.state.account_mut(account).collateral += i128::from(canceled.margin_left);
-        }
-        Ok(Vec::new())
-    }
-
     fn deposit(
         &mut self,
         account: AccountId,
         addr: &str,
         amount: Usd,
         aa_unit: [u8; 32],
-    ) -> Result<Vec<Fill>, RejectReason> {
+    ) -> Result<(), RejectReason> {
         if self.state.seen_aa_units.contains_key(&aa_unit)
             || self.state.consumed_deposits.contains(&aa_unit)
         {
@@ -960,7 +463,7 @@ impl Engine {
             .map_err(map_acct)?;
         self.state.seen_aa_units.insert(aa_unit, self.state.height);
         self.state.consumed_deposits.insert(aa_unit);
-        Ok(Vec::new())
+        Ok(())
     }
 
     fn withdraw(
@@ -968,7 +471,7 @@ impl Engine {
         account: AccountId,
         amount: Usd,
         nonce: u64,
-    ) -> Result<Vec<Fill>, RejectReason> {
+    ) -> Result<(), RejectReason> {
         if self.state.withdrawals.contains_key(&(account, nonce)) {
             return Err(RejectReason::DuplicateNonce);
         }
@@ -992,259 +495,7 @@ impl Engine {
                 height: self.state.height,
             },
         );
-        Ok(Vec::new())
-    }
-
-    /// Guarded entry — dispatch and force-sell both land here. A nested
-    /// call (one made while another `liquidate` is mid-flight) returns no
-    /// fills before touching any state, so an outer call's book submit,
-    /// fills, and ADL never interleave with a second cascade. The flag is
-    /// cleared on every exit path, `Err` included.
-    fn liquidate(
-        &mut self,
-        unit: UnitId,
-        seq: Seq,
-        caller: AccountId,
-        target: AccountId,
-        market: minuend_types::MarketId,
-    ) -> Result<Vec<Fill>, RejectReason> {
-        if self.liquidating {
-            return Ok(Vec::new());
-        }
-        self.liquidating = true;
-        let out = self.liquidate_inner(unit, seq, caller, target, market);
-        self.liquidating = false;
-        out
-    }
-
-    fn liquidate_inner(
-        &mut self,
-        unit: UnitId,
-        seq: Seq,
-        caller: AccountId,
-        target: AccountId,
-        market: minuend_types::MarketId,
-    ) -> Result<Vec<Fill>, RejectReason> {
-        // Self-liquidation is banned: a keeper must not trigger its own account.
-        if caller == target {
-            return Err(RejectReason::BadAccount);
-        }
-        if target == INSURANCE_ACCOUNT || caller == INSURANCE_ACCOUNT {
-            // Insurance fund never liquidates or is liquidated.
-            return Err(RejectReason::NotLiquidatable);
-        }
-        let pos = self
-            .state
-            .accounts
-            .get(&target)
-            .and_then(|a| a.positions.get(&market))
-            .cloned();
-        // Isolation fork: an isolated position is liquidatable on its own
-        // bucket risk (`isolated_risk`), a cross one on the pooled account
-        // snapshot as today.
-        let liquidatable = match &pos {
-            Some(p) if p.isolated => self
-                .state
-                .accounts
-                .get(&target)
-                .map(|a| {
-                    a.isolated_risk(market, &self.state.marks, &self.state.markets)
-                        .liquidatable
-                })
-                .unwrap_or(false),
-            _ => {
-                self.state
-                    .accounts
-                    .get(&target)
-                    .ok_or(RejectReason::NotFound)?
-                    .snapshot(&self.state.marks, &self.state.markets)
-                    .liquidatable
-            }
-        };
-        if !liquidatable {
-            return Err(RejectReason::NotLiquidatable);
-        }
-        let pos_qty = pos.as_ref().map(|p| p.qty).unwrap_or(0);
-        let target_isolated_pos = pos.as_ref().map(|p| p.isolated).unwrap_or(false);
-        if pos_qty == 0 {
-            return Err(RejectReason::NotLiquidatable);
-        }
-        let side = if pos_qty > 0 { Side::Ask } else { Side::Bid };
-        let qty = pos_qty.unsigned_abs();
-        let oid = liq_order_id(unit);
-        let order = Order {
-            id: oid,
-            account: target,
-            market,
-            side,
-            typ: OrderType::Market,
-            tif: TimeInForce::Ioc,
-            price: 0,
-            qty,
-            remaining: qty,
-            seq,
-            isolated: false,
-            margin_left: 0,
-        };
-        let result = self
-            .state
-            .book_mut(market)
-            .submit(order)
-            .map_err(RejectReason::Book)?;
-        // Default self-trade policy: cancel-maker-continue (the target's
-        // book must clear for the close to execute; kind 3's identity is
-        // unchanged by this PR).
-        let mut fills = result.fills;
-        // Liquidation book fills carry the keeper reward, distinct from a
-        // plain place (kind 0/1): the AA subtracts the reward on taker legs.
-        for f in &mut fills {
-            f.kind = 3;
-        }
-        for fill in &fills {
-            // Invariant: AccountError from apply_fill_pair is unreachable here
-            // by construction — the liquidation order's qty comes from the
-            // target's i64 position at a u64 price, so qty·price fits i128 and
-            // positions fit i64; its checked arithmetic cannot overflow.
-            // Should it ever fire anyway, this unit would surface as Rejected
-            // with partially-applied state; that is a documented known
-            // limitation, not a handled case.
-            self.state.apply_fill_pair(fill).map_err(map_acct)?;
-        }
-        // Escrow returns (#10): STP refunds and the liquidation IOC's
-        // unfilled remainder are the target's own money — mirror place().
-        for (acct, amt) in &result.refunds {
-            if *amt > 0 {
-                self.state.account_mut(*acct).collateral += i128::from(*amt);
-            }
-        }
-        if !result.taker_resting && result.taker_margin_left > 0 {
-            self.state.account_mut(target).collateral += i128::from(result.taker_margin_left);
-        }
-        let still = if target_isolated_pos {
-            self.state
-                .accounts
-                .get(&target)
-                .map(|a| {
-                    a.isolated_risk(market, &self.state.marks, &self.state.markets)
-                        .liquidatable
-                })
-                .unwrap_or(false)
-        } else {
-            self.state
-                .accounts
-                .get(&target)
-                .map(|a| {
-                    a.snapshot(&self.state.marks, &self.state.markets)
-                        .liquidatable
-                })
-                .unwrap_or(false)
-        };
-        let remaining_pos = self
-            .state
-            .accounts
-            .get(&target)
-            .and_then(|a| a.positions.get(&market))
-            .map(|p| p.qty)
-            .unwrap_or(0);
-        let mut keeper_paid = Usd::from(0u64);
-        if still && remaining_pos != 0 {
-            // ADL remainder: the book did not finish the close, so the
-            // still-liquidatable remainder is walked onto opposite-sign
-            // positions at the current mark — insurance is never the
-            // buyer of last resort. Each take is a zero-sum kind-2 fill
-            // (the dispute AA always bounces kind 2; no haircut formula
-            // here). Candidates exhausted → the unsold qty stays:
-            // negative collateral remains, the target is not credited,
-            // nothing is printed.
-            let mark = *self.state.marks.get(&market).unwrap_or(&0);
-            let close_side = if remaining_pos > 0 {
-                Side::Ask
-            } else {
-                Side::Bid
-            };
-            let mut remaining = remaining_pos.unsigned_abs();
-            // Opposite-sign holders only, excluding the target and
-            // insurance. Larger |qty| first, AccountId ascending on ties
-            // (explicit tie-break keeps the order deterministic).
-            let mut candidates: Vec<(AccountId, Qty)> = self
-                .state
-                .accounts
-                .iter()
-                .filter(|(id, a)| {
-                    **id != target
-                        && **id != INSURANCE_ACCOUNT
-                        && a.positions
-                            .get(&market)
-                            .is_some_and(|p| p.qty.signum() == -remaining_pos.signum())
-                })
-                .map(|(id, a)| (*id, a.positions[&market].qty.unsigned_abs()))
-                .collect();
-            candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            let target_isolated = self
-                .state
-                .accounts
-                .get(&target)
-                .and_then(|a| a.positions.get(&market))
-                .map(|p| p.isolated)
-                .unwrap_or(false);
-            for (maker_acct, maker_qty) in candidates {
-                if remaining == 0 {
-                    break;
-                }
-                let take = remaining.min(maker_qty);
-                if take == 0 {
-                    continue;
-                }
-                let fill = Fill {
-                    taker_id: oid,
-                    maker_id: OrderId([0u8; 32]),
-                    taker: target,
-                    maker: maker_acct,
-                    market,
-                    price: mark,
-                    qty: take,
-                    seq,
-                    taker_side: close_side,
-                    taker_post: 0,
-                    maker_post: 0,
-                    taker_isolated: target_isolated,
-                    maker_isolated: false,
-                    kind: 2,
-                };
-                self.state.apply_fill_pair(&fill).map_err(map_acct)?;
-                fills.push(fill);
-                remaining -= take;
-            }
-        }
-        // Keeper reward: bps of filled notional, seized from the
-        // liquidatee's own collateral — insurance never funds the reward.
-        // A target with no positive collateral leaves the keeper with
-        // nothing.
-        for f in &fills {
-            let keeper_bps = self.state.market_params(market).keeper_reward_bps;
-            keeper_paid += bps(notional_usd(f.qty, f.price), keeper_bps);
-        }
-        if keeper_paid > 0 {
-            // Realized PnL settles into collateral, so the target's spendable
-            // balance is just its collateral.
-            let bal = self
-                .state
-                .accounts
-                .get(&target)
-                .map(|a| a.collateral)
-                .unwrap_or(0);
-            let pay = keeper_paid.min(bal.max(0));
-            if pay > 0 {
-                if let Some(a) = self.state.accounts.get_mut(&target) {
-                    a.collateral -= pay;
-                }
-                self.state
-                    .account_mut(caller)
-                    .credit(pay)
-                    .map_err(map_acct)?;
-            }
-        }
-        Ok(fills)
+        Ok(())
     }
 
     fn gov_deposit(
@@ -1253,7 +504,7 @@ impl Engine {
         addr: &str,
         amount: u128,
         aa_unit: [u8; 32],
-    ) -> Result<Vec<Fill>, RejectReason> {
+    ) -> Result<(), RejectReason> {
         if self.state.seen_aa_units.contains_key(&aa_unit)
             || self.state.consumed_deposits.contains(&aa_unit)
         {
@@ -1293,7 +544,7 @@ impl Engine {
         self.state.perp_supply = new_supply;
         self.state.seen_aa_units.insert(aa_unit, self.state.height);
         self.state.consumed_deposits.insert(aa_unit);
-        Ok(Vec::new())
+        Ok(())
     }
 
     fn gov_withdraw(
@@ -1301,7 +552,7 @@ impl Engine {
         account: AccountId,
         amount: u128,
         nonce: u64,
-    ) -> Result<Vec<Fill>, RejectReason> {
+    ) -> Result<(), RejectReason> {
         // Strictly increasing nonce watermark per account: any nonce at or
         // below the highest consumed one is a replay, and gaps are allowed.
         let watermark = if self.validating {
@@ -1341,7 +592,7 @@ impl Engine {
         self.state.perp_balances.insert(account, bal - amount);
         self.state.perp_supply -= amount;
         self.state.seen_gov_nonces.insert(account, nonce);
-        Ok(Vec::new())
+        Ok(())
     }
 
     fn create_proposal(
@@ -1351,7 +602,7 @@ impl Engine {
         key: u8,
         value: u64,
         seq: Seq,
-    ) -> Result<Vec<Fill>, RejectReason> {
+    ) -> Result<(), RejectReason> {
         let key = ParamKey::from_u8(key).ok_or(RejectReason::Risk)?;
         if key == ParamKey::Delist {
             // Delist carries no value.
@@ -1415,7 +666,7 @@ impl Engine {
                     .collect(),
             },
         );
-        Ok(Vec::new())
+        Ok(())
     }
 
     fn vote(
@@ -1424,7 +675,7 @@ impl Engine {
         proposal_id: u64,
         approve: bool,
         seq: Seq,
-    ) -> Result<Vec<Fill>, RejectReason> {
+    ) -> Result<(), RejectReason> {
         let p = self
             .state
             .proposals
@@ -1445,7 +696,7 @@ impl Engine {
         } else {
             p.no += w;
         }
-        Ok(Vec::new())
+        Ok(())
     }
 
     fn finalize_proposal(
@@ -1453,7 +704,7 @@ impl Engine {
         caller: AccountId,
         proposal_id: u64,
         seq: Seq,
-    ) -> Result<Vec<Fill>, RejectReason> {
+    ) -> Result<(), RejectReason> {
         // Permissionless finalization: `caller` only signs the unit.
         let _ = caller;
         let (pass, market, key, value) = {
@@ -1491,17 +742,17 @@ impl Engine {
         // re-finalized. Ids are never reused: next_proposal_id is monotonic
         // and committed inside meta_leaf.
         self.state.proposals.remove(&proposal_id);
-        Ok(Vec::new())
+        Ok(())
     }
 
-    fn stake_oracle(&mut self, account: AccountId) -> Result<Vec<Fill>, RejectReason> {
+    fn stake_oracle(&mut self, account: AccountId) -> Result<(), RejectReason> {
         self.state.apply_stake(account).map_err(map_state)?;
-        Ok(Vec::new())
+        Ok(())
     }
 
-    fn unstake_oracle(&mut self, account: AccountId) -> Result<Vec<Fill>, RejectReason> {
+    fn unstake_oracle(&mut self, account: AccountId) -> Result<(), RejectReason> {
         self.state.apply_unstake(account).map_err(map_state)?;
-        Ok(Vec::new())
+        Ok(())
     }
 
     fn slash_oracle(
@@ -1509,11 +760,11 @@ impl Engine {
         challenger: AccountId,
         target: AccountId,
         market: MarketId,
-    ) -> Result<Vec<Fill>, RejectReason> {
+    ) -> Result<(), RejectReason> {
         self.state
             .apply_slash(challenger, target, market)
             .map_err(map_state)?;
-        Ok(Vec::new())
+        Ok(())
     }
 
     /// External keeper price intake (doc 06 §2.6): gated on the
@@ -1526,7 +777,7 @@ impl Engine {
         price: Price,
         source_id: u8,
         caller_seq: Seq,
-    ) -> Result<Vec<Fill>, RejectReason> {
+    ) -> Result<(), RejectReason> {
         if self.state.funding_source != minuend_types::FundingSourceKind::AggregatedExternal {
             return Err(RejectReason::NotFound);
         }
@@ -1538,7 +789,7 @@ impl Engine {
         }
         self.state
             .apply_external_price(source, market, price, source_id, caller_seq);
-        Ok(Vec::new())
+        Ok(())
     }
 }
 
@@ -1579,7 +830,7 @@ mod tests {
     use ed25519_dalek::SigningKey;
     use minuend_dag::{genesis_id, sign_unit, unit_id, Op};
     use minuend_types::{
-        account_id_from_pubkey, BTC_USD, ORACLE_BOND_PERP, PRICE_SCALE, QTY_SCALE, USD_SCALE,
+        account_id_from_pubkey, BTC_USD, ORACLE_BOND_PERP, PRICE_SCALE, USD_SCALE,
     };
 
     /// Tests/examples run standalone (no AA feed): admit every deposit of
@@ -1625,196 +876,6 @@ mod tests {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn place_on(
-        parents: Vec<UnitId>,
-        secret: &[u8; 32],
-        market: MarketId,
-        side: Side,
-        typ: OrderType,
-        tif: TimeInForce,
-        price: minuend_types::Price,
-        qty: Qty,
-        client_seq: u64,
-    ) -> Unit {
-        let account = acct_of(secret);
-        sign_unit(
-            parents,
-            Op::Place {
-                account,
-                market,
-                side,
-                typ,
-                tif,
-                price,
-                qty,
-                client_seq,
-                isolated: false,
-                margin: 0,
-            },
-            secret,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn place(
-        parents: Vec<UnitId>,
-        secret: &[u8; 32],
-        side: Side,
-        typ: OrderType,
-        tif: TimeInForce,
-        price: minuend_types::Price,
-        qty: Qty,
-        client_seq: u64,
-    ) -> Unit {
-        let account = acct_of(secret);
-        sign_unit(
-            parents,
-            Op::Place {
-                account,
-                market: BTC_USD,
-                side,
-                typ,
-                tif,
-                price,
-                qty,
-                client_seq,
-                isolated: false,
-                margin: 0,
-            },
-            secret,
-        )
-    }
-
-    /// Isolated-mode place; `margin` in USD_SCALE units.
-    #[allow(clippy::too_many_arguments)]
-    fn place_iso(
-        parents: Vec<UnitId>,
-        secret: &[u8; 32],
-        market: MarketId,
-        side: Side,
-        typ: OrderType,
-        tif: TimeInForce,
-        price: minuend_types::Price,
-        qty: Qty,
-        client_seq: u64,
-        margin: u64,
-    ) -> Unit {
-        let account = acct_of(secret);
-        sign_unit(
-            parents,
-            Op::Place {
-                account,
-                market,
-                side,
-                typ,
-                tif,
-                price,
-                qty,
-                client_seq,
-                isolated: true,
-                margin,
-            },
-            secret,
-        )
-    }
-
-    #[test]
-    fn two_crossing_orders_fill() {
-        let mut eng = Engine::new();
-        allow_all(&mut eng);
-        let g = genesis_id();
-        let alice = sk(1);
-        let bob = sk(2);
-        let d1 = deposit(vec![g], &alice, 10_000 * USD_SCALE as i128, 1);
-        let id1 = unit_id(&d1);
-        eng.ingest(d1).unwrap();
-        let d2 = deposit(vec![id1], &bob, 10_000 * USD_SCALE as i128, 2);
-        let id2 = unit_id(&d2);
-        eng.ingest(d2).unwrap();
-        let px = 100_000 * PRICE_SCALE as i64;
-        let qty = QTY_SCALE;
-        let ask = place(
-            vec![id2],
-            &bob,
-            Side::Ask,
-            OrderType::Limit,
-            TimeInForce::Gtc,
-            px,
-            qty,
-            1,
-        );
-        let id3 = unit_id(&ask);
-        eng.ingest(ask).unwrap();
-        let bid = place(
-            vec![id3],
-            &alice,
-            Side::Bid,
-            OrderType::Limit,
-            TimeInForce::Gtc,
-            px,
-            qty,
-            1,
-        );
-        let evs = eng.ingest(bid).unwrap();
-        let fills: Vec<_> = evs
-            .iter()
-            .filter_map(|e| match e {
-                ExecEvent::Applied { fills, .. } if !fills.is_empty() => Some(fills.clone()),
-                _ => None,
-            })
-            .flatten()
-            .collect();
-        assert_eq!(fills.len(), 1);
-        let _a = acct_of(&alice);
-        let b = acct_of(&bob);
-        assert_eq!(
-            eng.state.accounts.get(&b).unwrap().positions[&BTC_USD].qty,
-            -(qty as i64)
-        );
-    }
-
-    #[test]
-    fn duplicate_client_seq_rejected() {
-        let mut eng = Engine::new();
-        allow_all(&mut eng);
-        let g = genesis_id();
-        let alice = sk(1);
-        let d1 = deposit(vec![g], &alice, 10_000 * USD_SCALE as i128, 1);
-        let id1 = unit_id(&d1);
-        eng.ingest(d1).unwrap();
-        let p1 = place(
-            vec![id1],
-            &alice,
-            Side::Bid,
-            OrderType::Limit,
-            TimeInForce::Gtc,
-            90_000 * PRICE_SCALE as i64,
-            QTY_SCALE,
-            1,
-        );
-        let id2 = unit_id(&p1);
-        eng.ingest(p1).unwrap();
-        let p2 = place(
-            vec![id2],
-            &alice,
-            Side::Bid,
-            OrderType::Limit,
-            TimeInForce::Gtc,
-            91_000 * PRICE_SCALE as i64,
-            QTY_SCALE,
-            1,
-        );
-        let evs = eng.ingest(p2).unwrap();
-        assert!(evs.iter().any(|e| matches!(
-            e,
-            ExecEvent::Rejected {
-                reason: RejectReason::DuplicateClientSeq,
-                ..
-            }
-        )));
-    }
-
     #[test]
     fn deposit_then_withdraw() {
         let mut eng = Engine::new();
@@ -1843,67 +904,20 @@ mod tests {
     }
 
     #[test]
-    fn liquidate_underwater() {
+    fn liquidate_always_rejected() {
         let mut eng = Engine::new();
         allow_all(&mut eng);
         let g = genesis_id();
         let alice = sk(1);
-        let bob = sk(2);
         let d1 = deposit(vec![g], &alice, 15_000 * USD_SCALE as i128, 1);
         let id1 = unit_id(&d1);
         eng.ingest(d1).unwrap();
-        let d2 = deposit(vec![id1], &bob, 1_000_000 * USD_SCALE as i128, 2);
-        let id2 = unit_id(&d2);
-        eng.ingest(d2).unwrap();
-        let px = 100_000 * PRICE_SCALE as i64;
-        let ask = place(
-            vec![id2],
-            &bob,
-            Side::Ask,
-            OrderType::Limit,
-            TimeInForce::Gtc,
-            px,
-            QTY_SCALE,
-            1,
-        );
-        let id3 = unit_id(&ask);
-        eng.ingest(ask).unwrap();
-        let bid = place(
-            vec![id3],
-            &alice,
-            Side::Bid,
-            OrderType::Limit,
-            TimeInForce::Gtc,
-            px,
-            QTY_SCALE,
-            1,
-        );
-        let id4 = unit_id(&bid);
-        eng.ingest(bid).unwrap();
-        eng.state.marks.insert(BTC_USD, PRICE_SCALE as i64);
         let a = acct_of(&alice);
-        assert!(
-            eng.state
-                .accounts
-                .get(&a)
-                .unwrap()
-                .snapshot(&eng.state.marks, &eng.state.markets)
-                .liquidatable
-        );
-        let ask2 = place(
-            vec![id4],
-            &bob,
-            Side::Bid,
-            OrderType::Limit,
-            TimeInForce::Gtc,
-            PRICE_SCALE as i64,
-            QTY_SCALE,
-            2,
-        );
-        let id5 = unit_id(&ask2);
-        eng.ingest(ask2).unwrap();
+        // The order-book liquidation engine is gone: every Liquidate op is
+        // rejected (self or not) until health-factor liquidation lands.
+        let bob = sk(2);
         let liq = sign_unit(
-            vec![id5],
+            vec![id1],
             Op::Liquidate {
                 caller: acct_of(&bob),
                 target: a,
@@ -1914,372 +928,15 @@ mod tests {
         let evs = eng.ingest(liq).unwrap();
         assert!(evs.iter().any(|e| matches!(
             e,
-            ExecEvent::Applied { fills, .. } if !fills.is_empty()
-        )));
-    }
-
-    /// Empty book: the liquidation IOC fills nothing, so the still-
-    /// liquidatable remainder is ADL'd onto the opposite holder in the
-    /// same unit — its maker is that counterparty, never
-    /// INSURANCE_ACCOUNT, priced at the current mark.
-    #[test]
-    fn liquidate_adl_remainder_uses_counterparty() {
-        let mut eng = Engine::new();
-        allow_all(&mut eng);
-        let g = genesis_id();
-        let alice = sk(1);
-        let bob = sk(2);
-        let keeper = sk(3);
-        let d1 = deposit(vec![g], &alice, 15_000 * USD_SCALE as i128, 1);
-        let id1 = unit_id(&d1);
-        eng.ingest(d1).unwrap();
-        let d2 = deposit(vec![id1], &bob, 1_000_000 * USD_SCALE as i128, 2);
-        let id2 = unit_id(&d2);
-        eng.ingest(d2).unwrap();
-        let px = 100_000 * PRICE_SCALE as i64;
-        // Bob rests the ask; alice crosses it: alice long 1 @ 100k, bob
-        // short 1 @ 100k — both orders consumed, book empty afterwards.
-        let ask = place(
-            vec![id2],
-            &bob,
-            Side::Ask,
-            OrderType::Limit,
-            TimeInForce::Gtc,
-            px,
-            QTY_SCALE,
-            1,
-        );
-        let id3 = unit_id(&ask);
-        eng.ingest(ask).unwrap();
-        let bid = place(
-            vec![id3],
-            &alice,
-            Side::Bid,
-            OrderType::Limit,
-            TimeInForce::Gtc,
-            px,
-            QTY_SCALE,
-            1,
-        );
-        let id4 = unit_id(&bid);
-        eng.ingest(bid).unwrap();
-        assert_eq!(
-            eng.state
-                .books
-                .get(&BTC_USD)
-                .map(|b| b.live_orders().count())
-                .unwrap_or(0),
-            0,
-            "book is empty"
-        );
-        // Crash the mark: alice is liquidatable with nothing to trade into.
-        eng.state.marks.insert(BTC_USD, PRICE_SCALE as i64);
-        let a = acct_of(&alice);
-        let b = acct_of(&bob);
-        // Baseline AFTER the opening book trade (which paid its own taker
-        // fees): the ADL leg below must not move insurance at all.
-        let ins_before = eng
-            .state
-            .accounts
-            .get(&INSURANCE_ACCOUNT)
-            .map(|a| a.collateral)
-            .unwrap_or(0);
-        let liq = sign_unit(
-            vec![id4],
-            Op::Liquidate {
-                caller: acct_of(&keeper),
-                target: a,
-                market: BTC_USD,
-            },
-            &keeper,
-        );
-        let evs = eng.ingest(liq).unwrap();
-        let fills: Vec<Fill> = evs
-            .iter()
-            .filter_map(|e| match e {
-                ExecEvent::Applied { fills, .. } => Some(fills.clone()),
-                _ => None,
-            })
-            .flatten()
-            .collect();
-        assert!(!fills.is_empty(), "ADL remainder fill expected");
-        assert!(
-            fills.iter().all(|f| f.maker != INSURANCE_ACCOUNT),
-            "insurance is never the buyer of last resort"
-        );
-        assert_eq!(
-            fills[0].maker, b,
-            "remainder ADL'd onto the short counterparty"
-        );
-        assert_eq!(fills[0].kind, 2, "ADL fill kind");
-        assert_eq!(
-            fills[0].price, PRICE_SCALE as i64,
-            "ADL closes at the current mark"
-        );
-        assert!(
-            eng.state.accounts[&a].positions.is_empty(),
-            "position fully ADL'd away"
-        );
-        // #37-16: kind 2 is a transfer, not a trade — the ADL fill itself
-        // charges no taker fee, so the insurance seed is untouched by the
-        // fill leg (keeper reward below is a separate seize from the
-        // target, capped by its positive collateral).
-        let ins = eng
-            .state
-            .accounts
-            .get(&INSURANCE_ACCOUNT)
-            .map(|a| a.collateral)
-            .unwrap_or(0);
-        // #37-16 (corrected baseline): kind 2 is a transfer, not a trade —
-        // the ADL fill itself charges no taker fee, so insurance is
-        // unchanged across the liquidation leg (keeper reward is a
-        // separate seize from the target, capped by its collateral).
-        assert_eq!(ins, ins_before, "ADL leg must not move insurance");
-    }
-
-    /// #37-19: resting IM was priced on the WHOLE resting side's notional
-    /// even though the open/reduce BOOLEAN already used the open-only
-    /// quantity. A long holder resting an ask for half its position therefore
-    /// reserved the IM of a full short-sized open, and the order was rejected
-    /// as under-collateralized. Reserve the open-only quantity difference.
-    #[test]
-    fn resting_im_prices_open_only_not_reduce_only_quantity() {
-        let mut eng = Engine::new();
-        allow_all(&mut eng);
-        let g = genesis_id();
-        let alice = sk(1);
-        let a = acct_of(&alice);
-        let d1 = deposit(vec![g], &alice, 100_000 * USD_SCALE as i128, 1);
-        let id1 = unit_id(&d1);
-        eng.ingest(d1).unwrap();
-        let px = 100_000 * PRICE_SCALE as i64;
-        // Alice opens long 2 @ 100k. Collateral is sized so the position IM
-        // (2 x 100k x 5% = 10k) plus the open IM of ONE more unit fits, but
-        // not the IM of the whole 2-unit resting side (which is what the old
-        // whole-side notional would reserve for a HALF-size ask).
-        // sk(2) needs collateral to rest the ask; give it a deposit first.
-        let d2 = deposit(vec![id1], &sk(2), 100_000 * USD_SCALE as i128, 2);
-        let id_d2 = unit_id(&d2);
-        eng.ingest(d2).unwrap();
-        let ask = place(
-            vec![id_d2],
-            &sk(2),
-            Side::Ask,
-            OrderType::Limit,
-            TimeInForce::Gtc,
-            px,
-            2 * QTY_SCALE,
-            1,
-        );
-        let id2 = unit_id(&ask);
-        eng.ingest(ask).unwrap();
-        let bid = place(
-            vec![id2],
-            &alice,
-            Side::Bid,
-            OrderType::Limit,
-            TimeInForce::Gtc,
-            px,
-            2 * QTY_SCALE,
-            1,
-        );
-        let id3 = unit_id(&bid);
-        let evs = eng.ingest(bid).unwrap();
-        assert!(
-            evs.iter().any(|e| matches!(
-                e,
-                ExecEvent::Applied { fills, .. } if !fills.is_empty()
-            )),
-            "opening fill expected: {evs:?}"
-        );
-        assert_eq!(
-            eng.state.accounts[&a].positions[&BTC_USD].qty,
-            2 * QTY_SCALE as i64
-        );
-        // Now Alice rests an ask for ONE unit against her 2-unit long: it can
-        // only reduce, so it must reserve NO opening IM. Under the old
-        // whole-side notional it reserved the IM of a full 1-unit open.
-        let reduce_ask = place(
-            vec![id3],
-            &alice,
-            Side::Ask,
-            OrderType::Limit,
-            TimeInForce::Gtc,
-            px,
-            QTY_SCALE,
-            2,
-        );
-        let evs2 = eng.ingest(reduce_ask).unwrap();
-        assert!(
-            evs2.iter().any(|e| matches!(e, ExecEvent::Applied { .. })),
-            "reduce-only resting ask rejected by whole-side IM: {evs2:?}"
-        );
-        // And the reserve really is zero for a fully-reducing side, non-zero
-        // once the same side would open.
-        assert_eq!(eng.resting_open_im(a), 0, "reducing side reserved IM");
-        // Resting one unit on a fresh account reserves exactly that unit's
-        // IM (1 x 100k x 10% = 10k), not a larger reserve.
-        // sk(3) has no position and no resting order, so nothing reduces.
-        let d3 = deposit(vec![id3], &sk(3), 100_000 * USD_SCALE as i128, 3);
-        let id5 = unit_id(&d3);
-        eng.ingest(d3).unwrap();
-        // Priced above the resting ask so it RESTS instead of trading into
-        // alice's reduce order.
-        // An ask rests against nothing (no bid is on the book), so it cannot
-        // trade and sk(3) has no position to reduce: the whole side opens.
-        let open_ask = place(
-            vec![id5],
-            &sk(3),
-            Side::Ask,
-            OrderType::Limit,
-            TimeInForce::Gtc,
-            px,
-            QTY_SCALE,
-            1,
-        );
-        let evs4 = eng.ingest(open_ask).unwrap();
-        assert!(
-            evs4.iter().any(|e| matches!(e, ExecEvent::Applied { .. })),
-            "opening ask rejected: {evs4:?}"
-        );
-        let b3 = acct_of(&sk(3));
-        let resting: Usd = eng
-            .state
-            .books
-            .get(&BTC_USD)
-            .map(|bk| {
-                bk.live_orders()
-                    .filter(|o| o.account == b3)
-                    .map(|o| o.remaining as Usd)
-                    .sum()
-            })
-            .unwrap_or(0);
-        assert_eq!(
-            resting, QTY_SCALE as Usd,
-            "sk(3) should rest exactly 1 unit"
-        );
-        assert_eq!(
-            eng.resting_open_im(b3),
-            10_000 * USD_SCALE as i128,
-            "open-only resting IM mismatch"
-        );
-    }
-
-    /// No opposite-sign holder exists: the ADL candidate list is empty, so
-    /// the liquidatable position stays on the account — the target is not
-    /// credited, nothing is printed, and insurance is unchanged.
-    #[test]
-    fn liquidate_remainder_stays_without_counterparty() {
-        let mut eng = Engine::new();
-        allow_all(&mut eng);
-        let g = genesis_id();
-        let alice = sk(1);
-        let keeper = sk(2);
-        let d1 = deposit(vec![g], &alice, 15_000 * USD_SCALE as i128, 1);
-        let id1 = unit_id(&d1);
-        eng.ingest(d1).unwrap();
-        let a = acct_of(&alice);
-        // Lone long — synthetic state: a real fill would mint a short on
-        // the counterparty, and this scenario needs none to exist.
-        eng.state
-            .account_mut(a)
-            .apply_fill(
-                Side::Bid,
-                true,
-                100_000 * PRICE_SCALE as i64,
-                QTY_SCALE,
-                BTC_USD,
-                0,
-                false,
-            )
-            .unwrap();
-        eng.state.marks.insert(BTC_USD, PRICE_SCALE as i64);
-        let ins_before = eng.state.accounts[&INSURANCE_ACCOUNT].collateral;
-        let liq = sign_unit(
-            vec![id1],
-            Op::Liquidate {
-                caller: acct_of(&keeper),
-                target: a,
-                market: BTC_USD,
-            },
-            &keeper,
-        );
-        let evs = eng.ingest(liq).unwrap();
-        assert!(
-            evs.iter().any(|e| matches!(e, ExecEvent::Applied { .. })),
-            "{evs:?}"
-        );
-        assert_eq!(
-            eng.state.accounts[&a]
-                .positions
-                .get(&BTC_USD)
-                .map(|p| p.qty),
-            Some(QTY_SCALE as i64),
-            "position stays — nobody could take the other side"
-        );
-        assert_eq!(
-            eng.state.accounts[&INSURANCE_ACCOUNT].collateral, ins_before,
-            "insurance unchanged"
-        );
-    }
-
-    #[test]
-    fn overflow_place_rejected() {
-        let mut eng = Engine::new();
-        allow_all(&mut eng);
-        let g = genesis_id();
-        let alice = sk(1);
-        let d1 = deposit(vec![g], &alice, 10_000 * USD_SCALE as i128, 1);
-        let id1 = unit_id(&d1);
-        eng.ingest(d1).unwrap();
-        // qty near u64::MAX: must be Rejected(Risk), never panic/wrap
-        let p = place(
-            vec![id1],
-            &alice,
-            Side::Bid,
-            OrderType::Limit,
-            TimeInForce::Gtc,
-            i64::MAX / 2,
-            u64::MAX,
-            1,
-        );
-        let evs = eng.ingest(p).unwrap();
-        assert!(evs.iter().any(|e| matches!(
-            e,
             ExecEvent::Rejected {
-                reason: RejectReason::Risk,
+                reason: RejectReason::NotLiquidatable,
                 ..
             }
         )));
-    }
-
-    #[test]
-    fn self_liquidate_rejected() {
-        let mut eng = Engine::new();
-        allow_all(&mut eng);
-        let g = genesis_id();
-        let alice = sk(1);
-        let d1 = deposit(vec![g], &alice, 15_000 * USD_SCALE as i128, 1);
-        let id1 = unit_id(&d1);
-        eng.ingest(d1).unwrap();
-        let a = acct_of(&alice);
-        let liq = sign_unit(
-            vec![id1],
-            Op::Liquidate {
-                caller: a,
-                target: a,
-                market: BTC_USD,
-            },
-            &alice,
+        assert_eq!(
+            eng.state.accounts[&a].collateral,
+            15_000 * USD_SCALE as i128
         );
-        let evs = eng.ingest(liq).unwrap();
-        assert!(evs.iter().any(|e| matches!(
-            e,
-            ExecEvent::Rejected {
-                reason: RejectReason::BadAccount,
-                ..
-            }
-        )));
     }
 
     #[test]
@@ -2343,118 +1000,6 @@ mod tests {
     }
 
     #[test]
-    fn keeper_reward_paid_on_liquidation() {
-        let mut eng = Engine::new();
-        allow_all(&mut eng);
-        let g = genesis_id();
-        let alice = sk(1);
-        let bob = sk(2);
-        let keeper = sk(3);
-        let d1 = deposit(vec![g], &alice, 15_000 * USD_SCALE as i128, 1);
-        let id1 = unit_id(&d1);
-        eng.ingest(d1).unwrap();
-        let d2 = deposit(vec![id1], &bob, 1_000_000 * USD_SCALE as i128, 2);
-        let id2 = unit_id(&d2);
-        eng.ingest(d2).unwrap();
-        let px = 100_000 * PRICE_SCALE as i64;
-        let ask = place(
-            vec![id2],
-            &bob,
-            Side::Ask,
-            OrderType::Limit,
-            TimeInForce::Gtc,
-            px,
-            QTY_SCALE,
-            1,
-        );
-        let id3 = unit_id(&ask);
-        eng.ingest(ask).unwrap();
-        let bid = place(
-            vec![id3],
-            &alice,
-            Side::Bid,
-            OrderType::Limit,
-            TimeInForce::Gtc,
-            px,
-            QTY_SCALE,
-            1,
-        );
-        let id4 = unit_id(&bid);
-        eng.ingest(bid).unwrap();
-        // Crash to 89k: alice (long 1 @ 100k, 15k deposit) still has 4k
-        // collateral and 4k equity against mm 4.45k → liquidatable. The
-        // closing fill realizes -11k and pays a 5 bps taker fee (44.5 USD),
-        // leaving 3,955.5 USD — comfortably above the 1% keeper reward of
-        // 890 USD, which must come out of HER collateral, not the fund's.
-        eng.state.marks.insert(BTC_USD, 89_000 * PRICE_SCALE as i64);
-        let a = acct_of(&alice);
-        let ask2 = place(
-            vec![id4],
-            &bob,
-            Side::Bid,
-            OrderType::Limit,
-            TimeInForce::Gtc,
-            89_000 * PRICE_SCALE as i64,
-            QTY_SCALE,
-            2,
-        );
-        let id5 = unit_id(&ask2);
-        eng.ingest(ask2).unwrap();
-        let ins_before = eng
-            .state
-            .accounts
-            .get(&INSURANCE_ACCOUNT)
-            .unwrap()
-            .collateral;
-        let liq = sign_unit(
-            vec![id5],
-            Op::Liquidate {
-                caller: acct_of(&keeper),
-                target: a,
-                market: BTC_USD,
-            },
-            &keeper,
-        );
-        let evs = eng.ingest(liq).unwrap();
-        assert!(evs.iter().any(|e| matches!(
-            e,
-            ExecEvent::Applied { fills, .. } if !fills.is_empty()
-        )));
-        // Exact money trail: opening taker fee 50 (5 bps of 100k), realize
-        // -11k, closing taker fee 44.5 (5 bps of 89k), seize 890.
-        let fee = 44_500_000i128; // 5 bps of 89k USD
-        let open_fee = 50 * USD_SCALE as i128; // 5 bps of 100k USD
-        let reward = 890 * USD_SCALE as i128; // 100 bps of 89k USD
-        let alice_acct = acct_of(&alice);
-        let target_bal = eng.state.accounts[&alice_acct].collateral;
-        assert_eq!(
-            target_bal,
-            15_000 * USD_SCALE as i128 - open_fee - 11_000 * USD_SCALE as i128 - fee - reward
-        );
-        // Pre-reward balance (3,955.5 after open fee) exceeded the reward:
-        // the seizure was capped at exactly the keeper bps, not at some
-        // fund balance.
-        assert!(3_955_500_000i128 - open_fee > reward);
-        let keeper_acct = acct_of(&keeper);
-        let keeper_bal = eng
-            .state
-            .accounts
-            .get(&keeper_acct)
-            .map(|x| x.collateral)
-            .unwrap_or(0);
-        assert_eq!(keeper_bal, reward, "keeper paid exactly the reward bps");
-        let ins_after = eng
-            .state
-            .accounts
-            .get(&INSURANCE_ACCOUNT)
-            .unwrap()
-            .collateral;
-        // Insurance gained only the taker fee: the reward line is absent
-        // from its balance (fee income in, no payout out).
-        assert_eq!(ins_after, ins_before + fee);
-    }
-
-    #[test]
     fn finalize_promotes_log_status() {
         let mut eng = Engine::new();
         allow_all(&mut eng);
@@ -2505,67 +1050,6 @@ mod tests {
                 ..
             }
         )));
-    }
-
-    #[test]
-    fn bonded_oracle_median_and_fill_mark_gated() {
-        let mut eng = Engine::new();
-        allow_all(&mut eng);
-        let oa = acct_of(&sk(5));
-        let ob = acct_of(&sk(6));
-        eng.state
-            .oracle_bonds
-            .insert(oa, minuend_types::ORACLE_BOND_PERP);
-        eng.state
-            .oracle_bonds
-            .insert(ob, minuend_types::ORACLE_BOND_PERP);
-        let g = genesis_id();
-        let mk = |secret: &[u8; 32], px: Price| {
-            sign_unit(
-                vec![g],
-                Op::ReportPrice {
-                    oracle: acct_of(secret),
-                    market: BTC_USD,
-                    price: px,
-                },
-                secret,
-            )
-        };
-        eng.ingest(mk(&sk(5), 100_000 * PRICE_SCALE as i64))
-            .unwrap();
-        eng.ingest(mk(&sk(6), 110_000 * PRICE_SCALE as i64))
-            .unwrap();
-        // Effective mark = median across reporters; median of two is the
-        // lower middle, i.e. 100_000 (which equals the genesis mark, so the
-        // clamp keeps it).
-        assert_eq!(
-            eng.state.marks.get(&BTC_USD).copied().unwrap(),
-            100_000 * PRICE_SCALE as i64
-        );
-        // Once an oracle has spoken, fills must NOT move the mark.
-        let alice = sk(1);
-        eng.state
-            .accounts
-            .entry(acct_of(&alice))
-            .or_insert_with(|| minuend_account::Account::new(acct_of(&alice)))
-            .credit(10_000_000 * USD_SCALE as i128)
-            .unwrap();
-        let p = place(
-            vec![g],
-            &alice,
-            Side::Bid,
-            OrderType::Limit,
-            TimeInForce::Gtc,
-            150_000 * PRICE_SCALE as i64,
-            QTY_SCALE,
-            1,
-        );
-        eng.ingest(p).unwrap();
-        assert_eq!(
-            eng.state.marks.get(&BTC_USD).copied().unwrap(),
-            100_000 * PRICE_SCALE as i64,
-            "oracle-authoritative mark must ignore fills"
-        );
     }
 
     fn gov_dep(parents: Vec<UnitId>, secret: &[u8; 32], amount: u128, aa: u8) -> Unit {
@@ -2789,415 +1273,6 @@ mod tests {
     }
 
     #[test]
-    fn zero_mark_market_order_rejected() {
-        let mut eng = Engine::new();
-        allow_all(&mut eng);
-        let g = genesis_id();
-        // Market 2 seeded directly into state (CreateMarket was removed);
-        // it has no mark (genesis marks BTC_USD only).
-        let tip = g;
-        let meme = MarketId(2);
-        eng.state
-            .markets
-            .insert(meme, minuend_types::genesis_params());
-        assert!(!eng.state.marks.contains_key(&meme));
-        // Zero deposit: px_est = 0 would previously estimate IM as 0 and
-        // pass the margin gate.
-        let p = place_on(
-            vec![tip],
-            &sk(2),
-            meme,
-            Side::Bid,
-            OrderType::Market,
-            TimeInForce::Ioc,
-            0,
-            QTY_SCALE,
-            1,
-        );
-        let evs = eng.ingest(p).unwrap();
-        assert!(evs.iter().any(|e| matches!(
-            e,
-            ExecEvent::Rejected {
-                reason: RejectReason::Risk,
-                ..
-            }
-        )));
-        // With exactly MIN_OPEN_EQUITY ($1) deposited the same market order
-        // must still bounce: the $1 deposit is not what blocks it — the
-        // missing mark is.
-        let d2 = deposit(vec![tip], &sk(2), MIN_OPEN_EQUITY, 2);
-        let tip2 = unit_id(&d2);
-        eng.ingest(d2).unwrap();
-        let p2 = place_on(
-            vec![tip2],
-            &sk(2),
-            meme,
-            Side::Bid,
-            OrderType::Market,
-            TimeInForce::Ioc,
-            0,
-            QTY_SCALE,
-            1,
-        );
-        let evs = eng.ingest(p2).unwrap();
-        assert!(evs.iter().any(|e| matches!(
-            e,
-            ExecEvent::Rejected {
-                reason: RejectReason::Risk,
-                ..
-            }
-        )));
-        assert!(eng
-            .state
-            .accounts
-            .get(&acct_of(&sk(2)))
-            .map(|a| a.positions.is_empty())
-            .unwrap_or(true));
-    }
-
-    #[test]
-    fn live_order_cap() {
-        let mut eng = Engine::new();
-        allow_all(&mut eng);
-        let g = genesis_id();
-        let alice = sk(1);
-        let d = deposit(vec![g], &alice, 10_000 * USD_SCALE as i128, 1);
-        let mut tip = unit_id(&d);
-        eng.ingest(d).unwrap();
-        // 64 small resting limits on the marked BTC market: bid under the
-        // mark, so they rest without crossing.
-        let px = 50_000 * PRICE_SCALE as i64;
-        let qty = QTY_SCALE / 100;
-        for seq in 1..=MAX_LIVE_ORDERS_PER_ACCOUNT as u64 {
-            let o = place(
-                vec![tip],
-                &alice,
-                Side::Bid,
-                OrderType::Limit,
-                TimeInForce::Gtc,
-                px,
-                qty,
-                seq,
-            );
-            tip = unit_id(&o);
-            let evs = eng.ingest(o).unwrap();
-            assert!(evs.iter().all(|e| matches!(e, ExecEvent::Applied { .. })));
-        }
-        let live = |eng: &Engine| {
-            eng.state
-                .books
-                .values()
-                .map(|b| {
-                    b.live_orders()
-                        .filter(|o| o.account == acct_of(&alice))
-                        .count()
-                })
-                .sum::<usize>()
-        };
-        assert_eq!(live(&eng), 64);
-        // The 65th is Risk even though it would never rest (cap applies
-        // before submission, not to resting state only).
-        let o65 = place(
-            vec![tip],
-            &alice,
-            Side::Bid,
-            OrderType::Limit,
-            TimeInForce::Gtc,
-            px,
-            qty,
-            65,
-        );
-        let evs = eng.ingest(o65).unwrap();
-        assert!(evs.iter().any(|e| matches!(
-            e,
-            ExecEvent::Rejected {
-                reason: RejectReason::Risk,
-                ..
-            }
-        )));
-        assert_eq!(live(&eng), 64);
-    }
-
-    #[test]
-    fn passed_delist_blocks_place_but_not_cancel() {
-        let mut eng = Engine::new();
-        allow_all(&mut eng);
-        let g = genesis_id();
-        let alice = sk(1);
-        eng.state
-            .accounts
-            .entry(acct_of(&alice))
-            .or_insert_with(|| minuend_account::Account::new(acct_of(&alice)))
-            .credit(1_000_000 * USD_SCALE as i128)
-            .unwrap();
-        // Resting limit bid far below the mark survives untouched.
-        eng.ingest(place(
-            vec![g],
-            &alice,
-            Side::Bid,
-            OrderType::Limit,
-            TimeInForce::Gtc,
-            50_000 * PRICE_SCALE as i64,
-            QTY_SCALE,
-            1,
-        ))
-        .unwrap();
-        // Full-supply yes vote passes the delist proposal.
-        let d = gov_dep(vec![g], &alice, 100_000, 7);
-        let tip = unit_id(&d);
-        eng.ingest(d).unwrap();
-        let p = propose(vec![tip], &alice, 4, 0);
-        let tip = unit_id(&p);
-        eng.ingest(p).unwrap();
-        let v = cast_vote(vec![tip], &alice, 1, true);
-        eng.ingest(v).unwrap();
-        assert_eq!(eng.state.proposals[&1].supply_at_create, 100_000);
-        eng.state.seq = eng.state.proposals[&1].deadline_seq;
-        let fin = finalize(vec![g], &alice, 1);
-        let evs = eng.ingest(fin).unwrap();
-        assert!(evs.iter().all(|e| matches!(e, ExecEvent::Applied { .. })));
-        // The passed proposal is consumed; the delist itself is applied.
-        assert!(!eng.state.proposals.contains_key(&1));
-        assert!(eng.state.markets[&BTC_USD].delisted);
-        // New orders on a delisted market bounce.
-        let reentry = place(
-            vec![g],
-            &alice,
-            Side::Bid,
-            OrderType::Limit,
-            TimeInForce::Gtc,
-            51_000 * PRICE_SCALE as i64,
-            QTY_SCALE,
-            2,
-        );
-        let evs = eng.ingest(reentry).unwrap();
-        assert!(evs.iter().any(|e| matches!(
-            e,
-            ExecEvent::Rejected {
-                reason: RejectReason::Risk,
-                ..
-            }
-        )));
-        // Cancelling the pre-delist order still works.
-        let c = sign_unit(
-            vec![g],
-            Op::Cancel {
-                account: acct_of(&alice),
-                order_id: order_id(acct_of(&alice), BTC_USD, 1),
-            },
-            &alice,
-        );
-        let evs = eng.ingest(c).unwrap();
-        assert!(evs
-            .iter()
-            .all(|e| matches!(e, ExecEvent::Applied { fills, .. } if fills.is_empty())));
-    }
-
-    #[test]
-    fn flip_position_requires_full_im() {
-        let mut eng = Engine::new();
-        allow_all(&mut eng);
-        let g = genesis_id();
-        let alice = sk(1);
-        let bob = sk(2);
-        let d1 = deposit(vec![g], &alice, 15_000 * USD_SCALE as i128, 1);
-        let mut tip = unit_id(&d1);
-        eng.ingest(d1).unwrap();
-        let d2 = deposit(vec![tip], &bob, 1_000_000 * USD_SCALE as i128, 2);
-        tip = unit_id(&d2);
-        eng.ingest(d2).unwrap();
-        let px = 100_000 * PRICE_SCALE as i64;
-        let ask = place(
-            vec![tip],
-            &bob,
-            Side::Ask,
-            OrderType::Limit,
-            TimeInForce::Gtc,
-            px,
-            QTY_SCALE,
-            1,
-        );
-        tip = unit_id(&ask);
-        eng.ingest(ask).unwrap();
-        // Alice is long 1 BTC with just enough margin for that position.
-        let bid = place(
-            vec![tip],
-            &alice,
-            Side::Bid,
-            OrderType::Limit,
-            TimeInForce::Gtc,
-            px,
-            QTY_SCALE,
-            1,
-        );
-        tip = unit_id(&bid);
-        eng.ingest(bid).unwrap();
-        // Flipping to short 2 BTC opens 1 net BTC: it must post full IM for
-        // the opened leg, which her ~15k equity cannot cover (10k IM on the
-        // open + maintenance on the existing one) → Risk.
-        let evs = eng
-            .ingest(place(
-                vec![tip],
-                &alice,
-                Side::Ask,
-                OrderType::Limit,
-                TimeInForce::Gtc,
-                px,
-                2 * QTY_SCALE,
-                2,
-            ))
-            .unwrap();
-        assert!(evs.iter().any(|e| matches!(
-            e,
-            ExecEvent::Rejected {
-                reason: RejectReason::Risk,
-                ..
-            }
-        )));
-    }
-
-    #[test]
-    fn negative_price_short_lifecycle_pnl_sign() {
-        // Short 1 @ -100k, cover @ -110k: falling deeper-negative is a
-        // profit for the short, +10k into the maker's collateral exactly
-        // (maker pays no taker fee).
-        let mut eng = activated_engine();
-        let g = genesis_id();
-        // Fresh plain market (id 2, no genesis mark): the first negative
-        // fill sets the mark unconditionally; stepping from the +100k
-        // mkt genesis mark would need dozens of capped reports.
-        // (seeded directly into state; CreateMarket was removed)
-        let mut tip = g;
-        let mkt = MarketId(2);
-        eng.state
-            .markets
-            .insert(mkt, minuend_types::genesis_params());
-        let alice = sk(1);
-        let bob = sk(2);
-        let d1 = deposit(vec![tip], &alice, 1_000_000 * USD_SCALE as i128, 1);
-        tip = unit_id(&d1);
-        eng.ingest(d1).unwrap();
-        let d2 = deposit(vec![tip], &bob, 1_000_000 * USD_SCALE as i128, 2);
-        tip = unit_id(&d2);
-        eng.ingest(d2).unwrap();
-        let open = -100_000 * PRICE_SCALE as i64;
-        let ask = place_on(
-            vec![tip],
-            &bob,
-            mkt,
-            Side::Ask,
-            OrderType::Limit,
-            TimeInForce::Gtc,
-            open,
-            QTY_SCALE,
-            1,
-        );
-        tip = unit_id(&ask);
-        eng.ingest(ask).unwrap();
-        let bid = place_on(
-            vec![tip],
-            &alice,
-            mkt,
-            Side::Bid,
-            OrderType::Limit,
-            TimeInForce::Gtc,
-            open,
-            QTY_SCALE,
-            1,
-        );
-        tip = unit_id(&bid);
-        eng.ingest(bid).unwrap();
-        assert_eq!(eng.state.marks.get(&mkt).copied(), Some(open));
-        // Cover leg 10k lower (more negative).
-        let cover = -110_000 * PRICE_SCALE as i64;
-        // Bob rests the cover bid first so he stays maker on both legs;
-        // alice takes twice.
-        let bid2 = place_on(
-            vec![tip],
-            &bob,
-            mkt,
-            Side::Bid,
-            OrderType::Limit,
-            TimeInForce::Gtc,
-            cover,
-            QTY_SCALE,
-            2,
-        );
-        tip = unit_id(&bid2);
-        eng.ingest(bid2).unwrap();
-        let ask2 = place_on(
-            vec![tip],
-            &alice,
-            mkt,
-            Side::Ask,
-            OrderType::Limit,
-            TimeInForce::Gtc,
-            cover,
-            QTY_SCALE,
-            2,
-        );
-        eng.ingest(ask2).unwrap();
-        // Unoracled freeze: once a non-zero mark exists with no reporter
-        // index, a further fill must not walk it — the mark stays at the
-        // first print. Realization uses fill price, not mark, so PnL below
-        // is unaffected.
-        assert_eq!(eng.state.marks.get(&mkt).copied(), Some(open));
-        assert!(eng.state.accounts[&acct_of(&bob)].positions.is_empty());
-        assert!(eng.state.accounts[&acct_of(&alice)].positions.is_empty());
-        // Bob (maker both legs): 1M + 10k realized, no fee legs.
-        assert_eq!(
-            eng.state.accounts[&acct_of(&bob)].collateral,
-            1_010_000 * USD_SCALE as i128
-        );
-        // Alice (taker both legs): 1M - 10k PnL - both taker fees.
-        assert!(eng.state.accounts[&acct_of(&alice)].collateral < 990_000 * USD_SCALE as i128);
-    }
-
-    #[test]
-    fn misaligned_tick_limit_rejected() {
-        let mut eng = Engine::new();
-        allow_all(&mut eng);
-        eng.state.markets.insert(
-            BTC_USD,
-            minuend_types::MarketParams {
-                symbol: [0u8; 16],
-                tick_size: 100 * minuend_types::PRICE_SCALE as i64,
-                im_bps: minuend_types::IM_RATE_BPS,
-                mm_bps: minuend_types::MM_RATE_BPS,
-                taker_fee_bps: minuend_types::TAKER_FEE_BPS,
-                keeper_reward_bps: minuend_types::KEEPER_REWARD_BPS,
-                delisted: false,
-            },
-        );
-        eng.state
-            .accounts
-            .entry(acct_of(&sk(1)))
-            .or_insert_with(|| minuend_account::Account::new(acct_of(&sk(1))))
-            .credit(1_000_000 * USD_SCALE as i128)
-            .unwrap();
-        // 150.5 is off the 100-grid → Risk; Market orders stay exempt.
-        let evs = eng
-            .ingest(place(
-                vec![genesis_id()],
-                &sk(1),
-                Side::Bid,
-                OrderType::Limit,
-                TimeInForce::Gtc,
-                150_500 * PRICE_SCALE as i64 / 1000,
-                QTY_SCALE,
-                1,
-            ))
-            .unwrap();
-        assert!(evs.iter().any(|e| matches!(
-            e,
-            ExecEvent::Rejected {
-                reason: RejectReason::Risk,
-                ..
-            }
-        )));
-    }
-
-    #[test]
     fn rejected_unit_does_not_consume_seq() {
         let mut eng = Engine::new();
         allow_all(&mut eng);
@@ -3207,44 +1282,30 @@ mod tests {
         let mut tip = unit_id(&d);
         eng.ingest(d).unwrap();
         let applied_before = eng.state.seq;
-        // A place with a stale client_seq is rejected...
+        // A withdrawal larger than the balance is rejected...
         let bad = sign_unit(
             vec![tip],
-            Op::Place {
+            Op::Withdraw {
                 account: acct_of(&alice),
-                market: BTC_USD,
-                side: Side::Bid,
-                typ: OrderType::Limit,
-                tif: TimeInForce::Gtc,
-                price: 90_000 * PRICE_SCALE as i64,
-                qty: QTY_SCALE,
-                client_seq: 99,
-                isolated: false,
-                margin: 0,
+                amount: 20_000 * USD_SCALE as i128,
+                nonce: 1,
             },
             &alice,
         );
         tip = unit_id(&bad);
         let evs = eng.ingest(bad).unwrap();
-        assert!(evs.iter().any(|e| matches!(
-            e,
-            ExecEvent::Rejected {
-                reason: RejectReason::DuplicateClientSeq,
-                ..
-            }
-        )));
+        assert!(evs.iter().any(|e| matches!(e, ExecEvent::Rejected { .. })));
         // ...and must not advance the sequence counter.
         assert_eq!(eng.state.seq, applied_before);
         // The next valid unit still gets exactly the next seq number.
-        let good = place(
+        let good = sign_unit(
             vec![tip],
+            Op::Withdraw {
+                account: acct_of(&alice),
+                amount: 1_000 * USD_SCALE as i128,
+                nonce: 2,
+            },
             &alice,
-            Side::Bid,
-            OrderType::Limit,
-            TimeInForce::Gtc,
-            90_000 * PRICE_SCALE as i64,
-            QTY_SCALE,
-            1,
         );
         eng.ingest(good).unwrap();
         assert_eq!(eng.state.seq, applied_before + 1);
@@ -3668,17 +1729,10 @@ mod tests {
                 let account = acct_of(&secret);
                 let u = sign_unit(
                     vec![prev],
-                    Op::Place {
+                    Op::Withdraw {
                         account,
-                        market: BTC_USD,
-                        side: Side::Bid,
-                        typ: OrderType::Limit,
-                        tif: TimeInForce::Gtc,
-                        price: minuend_types::PRICE_SCALE as i64 * i64::from(n),
-                        qty: QTY_SCALE,
-                        client_seq: u64::from(n),
-                        isolated: false,
-                        margin: 0,
+                        amount: i128::from(n),
+                        nonce: u64::from(n),
                     },
                     &secret,
                 );
@@ -3875,1178 +1929,5 @@ mod tests {
             })
         ));
         assert!(eng2.state.external_price_ring.is_empty());
-    }
-
-    #[test]
-    fn e2e_funding_pays_via_external_anchored_index_through_units() {
-        let mut eng = activated_engine();
-        eng.state.height = minuend_types::FUNDING_TWAP_ACTIVATION_HEIGHT;
-        eng.state.funding_source = minuend_types::FundingSourceKind::AggregatedExternal;
-        let alice = sk(1);
-        let bob = sk(2);
-        let oa = sk(5);
-        let ob = sk(6);
-        let keeper = sk(9);
-        eng.state
-            .oracle_bonds
-            .insert(acct_of(&oa), ORACLE_BOND_PERP);
-        eng.state
-            .oracle_bonds
-            .insert(acct_of(&ob), ORACLE_BOND_PERP);
-        eng.state.external_sources.insert(acct_of(&keeper));
-        // Collateral + opposite positions via deposits/places.
-        let d1 = deposit(vec![genesis_id()], &alice, 1_000_000 * USD_SCALE as i128, 1);
-        let mut tip = unit_id(&d1);
-        eng.ingest(d1).unwrap();
-        let d2 = deposit(vec![tip], &bob, 1_000_000 * USD_SCALE as i128, 2);
-        tip = unit_id(&d2);
-        eng.ingest(d2).unwrap();
-        let px = 100_000 * PRICE_SCALE as i64;
-        let ask = place(
-            vec![tip],
-            &bob,
-            Side::Ask,
-            OrderType::Limit,
-            TimeInForce::Gtc,
-            px,
-            QTY_SCALE / 1000,
-            1,
-        );
-        tip = unit_id(&ask);
-        eng.ingest(ask).unwrap();
-        let bid = place(
-            vec![tip],
-            &alice,
-            Side::Bid,
-            OrderType::Limit,
-            TimeInForce::Gtc,
-            px,
-            QTY_SCALE / 1000,
-            1,
-        );
-        tip = unit_id(&bid);
-        eng.ingest(bid).unwrap();
-
-        // External keepers anchor the index at 50k while bonded reports push
-        // medians (and thus the capped mark) to 100k: longs must pay shorts.
-        let e1 = external_price_unit(vec![tip], &keeper, 50_000 * PRICE_SCALE as i64, 0);
-        tip = unit_id(&e1);
-        eng.ingest(e1).unwrap();
-        let e2 = external_price_unit(vec![tip], &keeper, 50_000 * PRICE_SCALE as i64, 0);
-        tip = unit_id(&e2);
-        eng.ingest(e2).unwrap();
-        prime_bonded_twap(
-            &mut eng,
-            &mut tip,
-            &oa,
-            &ob,
-            100_000 * PRICE_SCALE as i64,
-            3,
-        );
-
-        let pre_long = eng.state.accounts[&acct_of(&alice)].collateral;
-        let pre_short = eng.state.accounts[&acct_of(&bob)].collateral;
-        // One more report tick fires funding against the external index.
-        eng.state.height += 1;
-        let r = report_unit(vec![tip], &oa, 100_000 * PRICE_SCALE as i64);
-        let _ = unit_id(&r);
-        let events = eng.ingest(r).unwrap();
-        assert!(matches!(events.last(), Some(ExecEvent::Applied { .. })));
-        assert!(
-            eng.state.accounts[&acct_of(&alice)].collateral < pre_long,
-            "long pays when capped mark > external-anchored index"
-        );
-        assert!(
-            eng.state.accounts[&acct_of(&bob)].collateral > pre_short,
-            "short receives when capped mark > external-anchored index"
-        );
-        let moved = pre_long - eng.state.accounts[&acct_of(&alice)].collateral;
-        // Per-tick cap: 50 bps of notional(qty, 50k).
-        let cap = minuend_types::bps(
-            i128::from(QTY_SCALE / 1000) * (50_000 * PRICE_SCALE as i64 as i128),
-            minuend_types::FUNDING_CAP_BPS as u64,
-        );
-        assert!(moved <= cap as i128 + USD_SCALE as i128, "cap holds");
-    }
-
-    #[test]
-    fn funding_pays_once_per_height() {
-        let mut eng = activated_engine();
-        eng.state.height = minuend_types::FUNDING_TWAP_ACTIVATION_HEIGHT;
-        eng.state.funding_source = minuend_types::FundingSourceKind::AggregatedExternal;
-        let alice = sk(1);
-        let bob = sk(2);
-        let oa = sk(5);
-        let ob = sk(6);
-        let keeper = sk(9);
-        eng.state
-            .oracle_bonds
-            .insert(acct_of(&oa), ORACLE_BOND_PERP);
-        eng.state
-            .oracle_bonds
-            .insert(acct_of(&ob), ORACLE_BOND_PERP);
-        eng.state.external_sources.insert(acct_of(&keeper));
-        let d1 = deposit(vec![genesis_id()], &alice, 1_000_000 * USD_SCALE as i128, 1);
-        let mut tip = unit_id(&d1);
-        eng.ingest(d1).unwrap();
-        let d2 = deposit(vec![tip], &bob, 1_000_000 * USD_SCALE as i128, 2);
-        tip = unit_id(&d2);
-        eng.ingest(d2).unwrap();
-        // Open a long/short pair at 100k.
-        let px = 100_000 * PRICE_SCALE as i64;
-        let ask = place(
-            vec![tip],
-            &bob,
-            Side::Ask,
-            OrderType::Limit,
-            TimeInForce::Gtc,
-            px,
-            QTY_SCALE / 1000,
-            1,
-        );
-        tip = unit_id(&ask);
-        eng.ingest(ask).unwrap();
-        let bid = place(
-            vec![tip],
-            &alice,
-            Side::Bid,
-            OrderType::Limit,
-            TimeInForce::Gtc,
-            px,
-            QTY_SCALE / 1000,
-            1,
-        );
-        tip = unit_id(&bid);
-        eng.ingest(bid).unwrap();
-        // External index 50k vs bonded reports 100k: non-zero premium.
-        let e1 = external_price_unit(vec![tip], &keeper, 50_000 * PRICE_SCALE as i64, 0);
-        tip = unit_id(&e1);
-        eng.ingest(e1).unwrap();
-        let e2 = external_price_unit(vec![tip], &keeper, 50_000 * PRICE_SCALE as i64, 0);
-        tip = unit_id(&e2);
-        eng.ingest(e2).unwrap();
-        prime_bonded_twap(&mut eng, &mut tip, &oa, &ob, px, 3);
-
-        // Fresh height: the first report with prices.len() >= 2 pays…
-        eng.state.height += 1;
-        let h = eng.state.height;
-        let pre_long = eng.state.accounts[&acct_of(&alice)].collateral;
-        let r1 = report_unit(vec![tip], &oa, px);
-        tip = unit_id(&r1);
-        eng.ingest(r1).unwrap();
-        let after_first = eng.state.accounts[&acct_of(&alice)].collateral;
-        assert!(
-            after_first < pre_long,
-            "first same-height report with prices.len() >= 2 pays"
-        );
-        assert_eq!(
-            eng.state.last_funding_height.get(&BTC_USD).copied(),
-            Some(h)
-        );
-        // …the second report at the same height must not pay again.
-        let r2 = report_unit(vec![tip], &ob, px);
-        eng.ingest(r2).unwrap();
-        assert_eq!(
-            eng.state.accounts[&acct_of(&alice)].collateral,
-            after_first,
-            "second report at the same height does not move collateral"
-        );
-        assert_eq!(
-            eng.state.last_funding_height.get(&BTC_USD).copied(),
-            Some(h)
-        );
-    }
-
-    /// Escrow lifecycle: collateral + buckets + live order margin only move
-    /// between the three pots, never out of them (no fills' PnL here).
-    #[test]
-    fn isolated_escrow_conserved() {
-        let usd = |v: i128| v * USD_SCALE as i128;
-        let mut eng = activated_engine();
-        let g = genesis_id();
-        let alice = sk(1);
-        let bob = sk(2);
-        let a = acct_of(&alice);
-        let pots = |eng: &Engine, who: AccountId| -> i128 {
-            let acct = &eng.state.accounts[&who];
-            let bucket: i128 = acct.isolated_margin.values().sum();
-            let live: i128 = eng
-                .state
-                .books
-                .values()
-                .flat_map(|b| b.live_orders())
-                .filter(|o| o.account == who)
-                .map(|o| i128::from(o.margin_left))
-                .sum();
-            acct.collateral + bucket + live
-        };
-
-        let d1 = deposit(vec![g], &alice, usd(10_000), 1);
-        let mut tip = unit_id(&d1);
-        eng.ingest(d1).unwrap();
-        let d2 = deposit(vec![tip], &bob, usd(1_000_000), 2);
-        tip = unit_id(&d2);
-        eng.ingest(d2).unwrap();
-        assert_eq!(pots(&eng, a), usd(10_000));
-
-        // Isolated open escrows the margin out of collateral.
-        let px = 100_000 * PRICE_SCALE as i64;
-        let qty = QTY_SCALE / 1000;
-        let p1 = place_iso(
-            vec![tip],
-            &alice,
-            BTC_USD,
-            Side::Bid,
-            OrderType::Limit,
-            TimeInForce::Gtc,
-            px,
-            qty,
-            1,
-            4_000 * USD_SCALE,
-        );
-        tip = unit_id(&p1);
-        let evs = eng.ingest(p1).unwrap();
-        assert!(
-            evs.iter().any(|e| matches!(e, ExecEvent::Applied { .. })),
-            "{evs:?}"
-        );
-        assert_eq!(eng.state.accounts[&a].collateral, usd(6_000));
-        assert_eq!(pots(&eng, a), usd(10_000));
-
-        // Cancel refunds the whole escrow.
-        let c = sign_unit(
-            vec![tip],
-            Op::Cancel {
-                account: a,
-                order_id: order_id(a, BTC_USD, 1),
-            },
-            &alice,
-        );
-        tip = unit_id(&c);
-        let evs = eng.ingest(c).unwrap();
-        assert!(
-            evs.iter().any(|e| matches!(e, ExecEvent::Applied { .. })),
-            "{evs:?}"
-        );
-        assert_eq!(eng.state.accounts[&a].collateral, usd(10_000));
-        assert_eq!(pots(&eng, a), usd(10_000));
-
-        // Re-place: escrow leaves collateral again.
-        let p2 = place_iso(
-            vec![tip],
-            &alice,
-            BTC_USD,
-            Side::Bid,
-            OrderType::Limit,
-            TimeInForce::Gtc,
-            px,
-            qty,
-            2,
-            4_000 * USD_SCALE,
-        );
-        tip = unit_id(&p2);
-        eng.ingest(p2).unwrap();
-        assert_eq!(eng.state.accounts[&a].collateral, usd(6_000));
-        assert_eq!(pots(&eng, a), usd(10_000));
-
-        // Counter-taker fills it completely: escrow moves into the bucket.
-        let t = place(
-            vec![tip],
-            &bob,
-            Side::Ask,
-            OrderType::Limit,
-            TimeInForce::Gtc,
-            px,
-            qty,
-            1,
-        );
-        let evs = eng.ingest(t).unwrap();
-        assert!(
-            evs.iter().any(|e| matches!(
-                e,
-                ExecEvent::Applied { fills, .. } if !fills.is_empty()
-            )),
-            "{evs:?}"
-        );
-        let acct = &eng.state.accounts[&a];
-        assert_eq!(acct.collateral, usd(6_000));
-        assert_eq!(
-            acct.isolated_margin.get(&BTC_USD).copied().unwrap_or(0),
-            usd(4_000)
-        );
-        assert_eq!(pots(&eng, a), usd(10_000));
-    }
-
-    /// Pins the dispute AA's taker collateral identity against the engine
-    /// for an honest isolated open, both fill shapes:
-    ///
-    ///   post = old_col - taker_post - still - tfee
-    ///     (release = pnl = post_back = 0 for an open)
-    ///
-    /// where `taker_post` is the fill's escrow share (into the bucket) and
-    /// `still` the taker order's post-unit margin_left. The escrow `margin`
-    /// itself cancels algebraically: net = -taker_post - still = -margin
-    /// when the order fully fills, -margin when it rests (still holds the
-    /// remainder), -taker_post on a non-resting partial (refund returns
-    /// margin - taker_post). The plan's shorthand `old - margin + still`
-    /// only coincides at full fill; this test pins the engine so the AA
-    /// formula is never guessed.
-    #[test]
-    fn isolated_open_collateral_identity() {
-        let usd = |v: i128| v * USD_SCALE as i128;
-        let taker_fee = |notional_usd: i128| notional_usd * 5 / 10_000; // 5 bps
-
-        // --- Shape A: full fill — order consumed, no post ord leaf -------
-        let mut eng = activated_engine();
-        let g = genesis_id();
-        let alice = sk(1);
-        let bob = sk(2);
-        let a = acct_of(&alice);
-        let px = 100_000 * PRICE_SCALE as i64;
-        let qty = QTY_SCALE / 1000; // 0.001 BTC = $100 notional
-        let margin = 40 * USD_SCALE; // >= extra_im (10% of $100)
-        let d1 = deposit(vec![g], &alice, usd(10_000), 1);
-        let mut tip = unit_id(&d1);
-        eng.ingest(d1).unwrap();
-        let d2 = deposit(vec![tip], &bob, usd(1_000_000), 2);
-        tip = unit_id(&d2);
-        eng.ingest(d2).unwrap();
-        let old_col = eng.state.accounts[&a].collateral;
-        let ask = place(
-            vec![tip],
-            &bob,
-            Side::Ask,
-            OrderType::Limit,
-            TimeInForce::Gtc,
-            px,
-            qty,
-            1,
-        );
-        tip = unit_id(&ask);
-        eng.ingest(ask).unwrap();
-        let bid = place_iso(
-            vec![tip],
-            &alice,
-            BTC_USD,
-            Side::Bid,
-            OrderType::Limit,
-            TimeInForce::Gtc,
-            px,
-            qty,
-            1,
-            margin,
-        );
-        let evs = eng.ingest(bid).unwrap();
-        let fills = evs
-            .iter()
-            .find_map(|e| match e {
-                ExecEvent::Applied { fills, .. } if !fills.is_empty() => Some(fills.clone()),
-                _ => None,
-            })
-            .expect("isolated open filled");
-        assert_eq!(fills.len(), 1, "single fill");
-        let fee = taker_fee(100 * USD_SCALE as i128); // $100 notional, 5 bps
-                                                      // still: the taker order is gone (full fill, not resting) -> 0.
-        let still = 0;
-        assert_eq!(
-            eng.state.accounts[&a].collateral,
-            old_col - fills[0].taker_post - still - fee,
-            "A: full fill — identity old - taker_post - still - fee"
-        );
-        assert_eq!(
-            eng.state.accounts[&a]
-                .isolated_margin
-                .get(&BTC_USD)
-                .copied()
-                .unwrap_or(0),
-            fills[0].taker_post,
-            "A: taker_post moved to the bucket (produced_open)"
-        );
-        // Plan shorthand coincidence at full fill: taker_post == margin.
-        assert_eq!(fills[0].taker_post, i128::from(margin));
-        assert_eq!(
-            eng.state.accounts[&a].collateral,
-            old_col - i128::from(margin) - fee
-        );
-
-        // --- Shape B: partial fill, order rests — still > 0 ---------------
-        let mut eng = activated_engine();
-        let mut tip = {
-            let d1 = deposit(vec![g], &alice, usd(10_000), 1);
-            let id = unit_id(&d1);
-            eng.ingest(d1).unwrap();
-            id
-        };
-        let d2 = deposit(vec![tip], &bob, usd(1_000_000), 2);
-        tip = unit_id(&d2);
-        eng.ingest(d2).unwrap();
-        let old_col = eng.state.accounts[&a].collateral;
-        let qty_small = QTY_SCALE / 2000; // resting ask: 0.0005 BTC
-        let qty_big = QTY_SCALE / 1000; // crossing bid: 0.001 BTC -> rests
-        let ask = place(
-            vec![tip],
-            &bob,
-            Side::Ask,
-            OrderType::Limit,
-            TimeInForce::Gtc,
-            px,
-            qty_small,
-            1,
-        );
-        tip = unit_id(&ask);
-        eng.ingest(ask).unwrap();
-        let bid = place_iso(
-            vec![tip],
-            &alice,
-            BTC_USD,
-            Side::Bid,
-            OrderType::Limit,
-            TimeInForce::Gtc,
-            px,
-            qty_big,
-            1,
-            margin,
-        );
-        let evs = eng.ingest(bid).unwrap();
-        let fills = evs
-            .iter()
-            .find_map(|e| match e {
-                ExecEvent::Applied { fills, .. } if !fills.is_empty() => Some(fills.clone()),
-                _ => None,
-            })
-            .expect("partial isolated fill");
-        assert_eq!(fills.len(), 1, "single fill");
-        let taker_post = fills[0].taker_post;
-        // pro-rata: margin * fill/remaining = 40 * (0.0005/0.001) = 20.
-        assert_eq!(taker_post, 20 * USD_SCALE as i128);
-        let still: i128 = eng
-            .state
-            .books
-            .values()
-            .flat_map(|b| b.live_orders())
-            .filter(|o| o.account == a)
-            .map(|o| i128::from(o.margin_left))
-            .sum();
-        assert_eq!(
-            still,
-            20 * USD_SCALE as i128,
-            "resting remainder stays escrowed"
-        );
-        let fee = taker_fee(50 * USD_SCALE as i128); // fill notional $50
-        assert_eq!(
-            eng.state.accounts[&a].collateral,
-            old_col - taker_post - still - fee,
-            "B: partial resting — identity old - taker_post - still - fee"
-        );
-        assert_eq!(
-            eng.state.accounts[&a]
-                .isolated_margin
-                .get(&BTC_USD)
-                .copied()
-                .unwrap_or(0),
-            taker_post,
-            "B: only the fill's escrow share reached the bucket"
-        );
-        // The plan's literal `old - margin + still` disagrees here
-        // (old - 40 + 20 != old - 20 - 20): -taker_post - still is the
-        // engine-exact net escrow effect the AA must use.
-        assert_ne!(
-            eng.state.accounts[&a].collateral,
-            old_col - i128::from(margin) + still - fee
-        );
-    }
-
-    /// Place-path self-trade against an ESCROWED own order is rejected
-    /// outright: canceling that maker would refund its margin_left into
-    /// collateral inside the same fill-bearing unit — a cash leg no fill
-    /// predicate can model, so the dispute's exact identity would
-    /// false-verdict the honest batch. Cross self-trades still take the
-    /// cancel-maker-continue path (book tests pin both modes), and
-    /// liquidation keeps it.
-    #[test]
-    fn isolated_self_trade_place_rejected() {
-        let usd = |v: i128| v * USD_SCALE as i128;
-        let mut eng = activated_engine();
-        let g = genesis_id();
-        let alice = sk(1);
-        let a = acct_of(&alice);
-        let px = 100_000 * PRICE_SCALE as i64;
-        let qty = QTY_SCALE / 1000;
-        let margin = 40 * USD_SCALE;
-        let pots = |eng: &Engine| -> i128 {
-            let acct = &eng.state.accounts[&a];
-            let bucket: i128 = acct.isolated_margin.values().sum();
-            let live: i128 = eng
-                .state
-                .books
-                .values()
-                .flat_map(|b| b.live_orders())
-                .filter(|o| o.account == a)
-                .map(|o| i128::from(o.margin_left))
-                .sum();
-            acct.collateral + bucket + live
-        };
-        let d1 = deposit(vec![g], &alice, usd(10_000), 1);
-        let mut tip = unit_id(&d1);
-        eng.ingest(d1).unwrap();
-        // Rest an isolated bid (escrowed own maker).
-        let bid = place_iso(
-            vec![tip],
-            &alice,
-            BTC_USD,
-            Side::Bid,
-            OrderType::Limit,
-            TimeInForce::Gtc,
-            px,
-            qty,
-            1,
-            margin,
-        );
-        tip = unit_id(&bid);
-        eng.ingest(bid).unwrap();
-        let col_before = eng.state.accounts[&a].collateral;
-        let pots_before = pots(&eng);
-        assert_eq!(col_before, usd(10_000) - i128::from(margin));
-        // The same account now crosses its own isolated bid with an
-        // isolated ask at the same price: place must reject.
-        let ask = place_iso(
-            vec![tip],
-            &alice,
-            BTC_USD,
-            Side::Ask,
-            OrderType::Limit,
-            TimeInForce::Gtc,
-            px,
-            qty,
-            2,
-            margin,
-        );
-        let evs = eng.ingest(ask).unwrap();
-        assert!(
-            evs.iter().any(|e| matches!(
-                e,
-                ExecEvent::Rejected {
-                    reason: RejectReason::Book(BookError::SelfTrade),
-                    ..
-                }
-            )),
-            "escrowed self-trade must reject: {evs:?}"
-        );
-        // The rejection unwound the new escrow before touching the book:
-        // collateral, the live maker and the pots are as before the try.
-        assert_eq!(eng.state.accounts[&a].collateral, col_before);
-        assert_eq!(pots(&eng), pots_before);
-        let live: Vec<_> = eng
-            .state
-            .books
-            .values()
-            .flat_map(|b| b.live_orders())
-            .filter(|o| o.account == a)
-            .collect();
-        assert_eq!(live.len(), 1, "own maker untouched");
-        assert_eq!(i128::from(live[0].margin_left), i128::from(margin));
-    }
-
-    #[test]
-    fn place_reject_after_prior_maker_match_is_atomic() {
-        let mut eng = activated_engine();
-        let alice = AccountId([1; 32]);
-        let bob = AccountId([2; 32]);
-        let px = 100_000 * PRICE_SCALE as i64;
-        let qty = QTY_SCALE / 1000;
-        let maker_margin = 40 * USD_SCALE;
-        for id in [alice, bob] {
-            eng.state
-                .account_mut(id)
-                .credit(10_000 * USD_SCALE as i128)
-                .unwrap();
-        }
-
-        // Bob is first in the ask queue; Alice's escrowed ask follows it.
-        eng.place(
-            bob,
-            BTC_USD,
-            Side::Ask,
-            OrderType::Limit,
-            TimeInForce::Gtc,
-            px,
-            qty,
-            1,
-            minuend_types::UnitId([11; 32]),
-            1,
-            false,
-            0,
-        )
-        .unwrap();
-        eng.place(
-            alice,
-            BTC_USD,
-            Side::Ask,
-            OrderType::Limit,
-            TimeInForce::Gtc,
-            px,
-            qty,
-            1,
-            minuend_types::UnitId([12; 32]),
-            2,
-            true,
-            maker_margin,
-        )
-        .unwrap();
-        let before = eng.state.state_root();
-
-        let err = eng.place(
-            alice,
-            BTC_USD,
-            Side::Bid,
-            OrderType::Limit,
-            TimeInForce::Gtc,
-            px,
-            2 * qty,
-            2,
-            minuend_types::UnitId([13; 32]),
-            3,
-            true,
-            80 * USD_SCALE,
-        );
-        assert_eq!(err, Err(RejectReason::Book(BookError::SelfTrade)));
-        assert_eq!(eng.state.state_root(), before);
-        assert_eq!(eng.state.books[&BTC_USD].order_count(), 2);
-    }
-
-    #[test]
-    fn place_maker_account_error_rolls_back_book_and_taker() {
-        let mut eng = activated_engine();
-        let taker = AccountId([3; 32]);
-        let maker = AccountId([4; 32]);
-        let px = 100_000 * PRICE_SCALE as i64;
-        let qty = QTY_SCALE / 1000;
-        eng.state
-            .account_mut(taker)
-            .credit(10_000 * USD_SCALE as i128)
-            .unwrap();
-
-        // Construct an otherwise-valid resting ask whose maker position
-        // overflows when selling even one additional unit.
-        let mut maker_account = minuend_state::Account::new(maker);
-        maker_account.positions.insert(
-            BTC_USD,
-            minuend_account::Position {
-                market: BTC_USD,
-                qty: i64::MIN,
-                entry_price: px,
-                isolated: false,
-            },
-        );
-        eng.state.accounts.insert(maker, maker_account);
-        eng.state
-            .book_mut(BTC_USD)
-            .submit(minuend_book::Order {
-                id: order_id(maker, BTC_USD, 1),
-                account: maker,
-                market: BTC_USD,
-                side: Side::Ask,
-                typ: OrderType::Limit,
-                tif: TimeInForce::Gtc,
-                price: px,
-                qty,
-                remaining: qty,
-                seq: 1,
-                isolated: false,
-                margin_left: 0,
-            })
-            .unwrap();
-        let before = eng.state.state_root();
-
-        let err = eng.place(
-            taker,
-            BTC_USD,
-            Side::Bid,
-            OrderType::Limit,
-            TimeInForce::Gtc,
-            px,
-            qty,
-            1,
-            minuend_types::UnitId([14; 32]),
-            2,
-            false,
-            0,
-        );
-        assert_eq!(err, Err(RejectReason::Risk));
-        assert_eq!(eng.state.state_root(), before);
-        assert_eq!(eng.state.books[&BTC_USD].order_count(), 1);
-        assert!(!eng.state.accounts[&taker].positions.contains_key(&BTC_USD));
-    }
-
-    /// A bleeding isolated bucket is liquidatable on its own risk while the
-    /// cross snapshot stays healthy: market B liquidates, market A refuses,
-    /// and B's mark-down never moves cross collateral.
-    #[test]
-    fn isolated_shields_cross() {
-        let usd = |v: i128| v * USD_SCALE as i128;
-        let mut eng = activated_engine();
-        let g = genesis_id();
-        let alice = sk(2);
-        let bob = sk(3);
-        let a = acct_of(&alice);
-        let bk = acct_of(&bob);
-
-        // Second market (MarketId 2) seeded directly into state
-        // (CreateMarket was removed).
-        let mut tip = g;
-        let mkt2 = MarketId(2);
-        eng.state
-            .markets
-            .insert(mkt2, minuend_types::genesis_params());
-
-        let d1 = deposit(vec![tip], &alice, usd(1_000_000), 1);
-        tip = unit_id(&d1);
-        eng.ingest(d1).unwrap();
-        let d2 = deposit(vec![tip], &bob, usd(1_000_000), 2);
-        tip = unit_id(&d2);
-        eng.ingest(d2).unwrap();
-
-        // Cross long 1 BTC in market A: bob rests the ask, alice crosses.
-        let px = 100_000 * PRICE_SCALE as i64;
-        let ask = place(
-            vec![tip],
-            &bob,
-            Side::Ask,
-            OrderType::Limit,
-            TimeInForce::Gtc,
-            px,
-            QTY_SCALE,
-            1,
-        );
-        tip = unit_id(&ask);
-        eng.ingest(ask).unwrap();
-        let bid = place(
-            vec![tip],
-            &alice,
-            Side::Bid,
-            OrderType::Limit,
-            TimeInForce::Gtc,
-            px,
-            QTY_SCALE,
-            1,
-        );
-        tip = unit_id(&bid);
-        eng.ingest(bid).unwrap();
-        let pos_a = &eng.state.accounts[&a].positions[&BTC_USD];
-        assert!(pos_a.qty > 0 && !pos_a.isolated);
-
-        // Isolated long in market B with a $100 bucket: alice rests, bob crosses.
-        let px2 = 1_000 * PRICE_SCALE as i64;
-        let iso = place_iso(
-            vec![tip],
-            &alice,
-            mkt2,
-            Side::Bid,
-            OrderType::Limit,
-            TimeInForce::Gtc,
-            px2,
-            QTY_SCALE,
-            2,
-            100 * USD_SCALE,
-        );
-        tip = unit_id(&iso);
-        eng.ingest(iso).unwrap();
-        let cross2 = place_on(
-            vec![tip],
-            &bob,
-            mkt2,
-            Side::Ask,
-            OrderType::Limit,
-            TimeInForce::Gtc,
-            px2,
-            QTY_SCALE,
-            2,
-        );
-        eng.ingest(cross2).unwrap();
-        let pos_b = &eng.state.accounts[&a].positions[&mkt2];
-        assert!(pos_b.qty > 0 && pos_b.isolated);
-        assert_eq!(eng.state.accounts[&a].isolated_margin[&mkt2], usd(100));
-
-        // Mark A healthy, then drive B's mark from 1000 to 500: the bucket's
-        // uPnL (-500) swallows the $100 bucket → isolated risk liquidatable.
-        eng.state.marks.insert(BTC_USD, px);
-        eng.state.marks.insert(mkt2, px2);
-        let collateral_before = eng.state.accounts[&a].collateral;
-        eng.state.marks.insert(mkt2, 500 * PRICE_SCALE as i64);
-
-        let iso_risk =
-            eng.state.accounts[&a].isolated_risk(mkt2, &eng.state.marks, &eng.state.markets);
-        assert!(
-            iso_risk.liquidatable,
-            "isolated B must be liquidatable: {iso_risk:?}"
-        );
-        let cross_snap = eng.state.accounts[&a].snapshot(&eng.state.marks, &eng.state.markets);
-        assert!(
-            !cross_snap.liquidatable,
-            "cross snapshot must stay healthy: {cross_snap:?}"
-        );
-        // B's bleeding never touched cross collateral.
-        assert_eq!(eng.state.accounts[&a].collateral, collateral_before);
-
-        // Cross market A refuses to liquidate...
-        let r = eng.liquidate(UnitId([9u8; 32]), eng.state.seq, bk, a, BTC_USD);
-        assert!(
-            matches!(r, Err(RejectReason::NotLiquidatable)),
-            "cross market must not liquidate: {r:?}"
-        );
-
-        // ...while isolated market B applies (empty book → insurance force-close).
-        let fills = eng
-            .liquidate(UnitId([8u8; 32]), eng.state.seq, bk, a, mkt2)
-            .expect("isolated liquidation applies");
-        assert!(!fills.is_empty(), "force-close fill expected");
-        assert!(
-            !eng.state.accounts[&a].positions.contains_key(&mkt2),
-            "B position closed"
-        );
-        assert_eq!(
-            eng.state.accounts[&a].isolated_margin[&mkt2], 0,
-            "bucket emptied into collateral"
-        );
-        assert!(
-            eng.state.accounts[&a].collateral >= 0,
-            "A's collateral covers B's realized loss"
-        );
-    }
-
-    /// Every mode/margin rejection from the plan.
-    #[test]
-    fn isolated_mode_gates() {
-        let usd = |v: i128| v * USD_SCALE as i128;
-        let mut eng = activated_engine();
-        let g = genesis_id();
-        let bob = sk(9);
-        let px = 100_000 * PRICE_SCALE as i64;
-        let qty = QTY_SCALE / 1000;
-        let mut tip = g;
-        for (i, secret) in [sk(10), sk(11), sk(12), sk(13), sk(14)].iter().enumerate() {
-            let d = deposit(vec![tip], secret, usd(10_000), (i + 10) as u8);
-            tip = unit_id(&d);
-            eng.ingest(d).unwrap();
-        }
-        let db = deposit(vec![tip], &bob, usd(1_000_000), 20);
-        tip = unit_id(&db);
-        eng.ingest(db).unwrap();
-
-        let expect_risk = |eng: &mut Engine, tip: UnitId, u: Unit| -> UnitId {
-            let id = unit_id(&u);
-            let evs = eng.ingest(u).unwrap();
-            assert!(
-                evs.iter().any(|e| matches!(
-                    e,
-                    ExecEvent::Rejected {
-                        reason: RejectReason::Risk,
-                        ..
-                    }
-                )),
-                "expected Risk rejection: {evs:?} (parent {tip:?})"
-            );
-            id
-        };
-
-        // (a) cross order carrying margin → Risk.
-        let bad_margin = sign_unit(
-            vec![tip],
-            Op::Place {
-                account: acct_of(&sk(10)),
-                market: BTC_USD,
-                side: Side::Bid,
-                typ: OrderType::Limit,
-                tif: TimeInForce::Gtc,
-                price: px,
-                qty,
-                client_seq: 1,
-                isolated: false,
-                margin: 1,
-            },
-            &sk(10),
-        );
-        tip = expect_risk(&mut eng, tip, bad_margin);
-
-        // (c) isolated open with margin = extra_im - 1 → Risk.
-        // extra_im = 10% of $100 notional = $10 → margin one unit short.
-        let short_margin = sign_unit(
-            vec![tip],
-            Op::Place {
-                account: acct_of(&sk(12)),
-                market: BTC_USD,
-                side: Side::Bid,
-                typ: OrderType::Limit,
-                tif: TimeInForce::Gtc,
-                price: px,
-                qty,
-                client_seq: 1,
-                isolated: true,
-                margin: 10 * USD_SCALE - 1,
-            },
-            &sk(12),
-        );
-        tip = expect_risk(&mut eng, tip, short_margin);
-
-        // (b) needs a filled isolated position: sk(11) rests an isolated bid,
-        // bob crosses it.
-        let iso_open = place_iso(
-            vec![tip],
-            &sk(11),
-            BTC_USD,
-            Side::Bid,
-            OrderType::Limit,
-            TimeInForce::Gtc,
-            px,
-            qty,
-            1,
-            1_000 * USD_SCALE,
-        );
-        tip = unit_id(&iso_open);
-        let evs = eng.ingest(iso_open).unwrap();
-        assert!(
-            evs.iter().any(|e| matches!(e, ExecEvent::Applied { .. })),
-            "{evs:?}"
-        );
-        let cross_ask = place(
-            vec![tip],
-            &bob,
-            Side::Ask,
-            OrderType::Limit,
-            TimeInForce::Gtc,
-            px,
-            qty,
-            1,
-        );
-        tip = unit_id(&cross_ask);
-        let evs = eng.ingest(cross_ask).unwrap();
-        assert!(
-            evs.iter().any(|e| matches!(e, ExecEvent::Applied { .. })),
-            "{evs:?}"
-        );
-        // isolated pure-reduce with margin = 1 → Risk.
-        let reduce_margin = place_iso(
-            vec![tip],
-            &sk(11),
-            BTC_USD,
-            Side::Ask,
-            OrderType::Limit,
-            TimeInForce::Gtc,
-            px,
-            qty,
-            2,
-            1,
-        );
-        tip = expect_risk(&mut eng, tip, reduce_margin);
-
-        // (d) live isolated order, then a cross order on the same market → Risk.
-        let iso_rest = place_iso(
-            vec![tip],
-            &sk(13),
-            BTC_USD,
-            Side::Bid,
-            OrderType::Limit,
-            TimeInForce::Gtc,
-            90_000 * PRICE_SCALE as i64,
-            qty,
-            1,
-            1_000 * USD_SCALE,
-        );
-        tip = unit_id(&iso_rest);
-        let evs = eng.ingest(iso_rest).unwrap();
-        assert!(
-            evs.iter().any(|e| matches!(e, ExecEvent::Applied { .. })),
-            "{evs:?}"
-        );
-        let cross_over_iso = place(
-            vec![tip],
-            &sk(13),
-            Side::Bid,
-            OrderType::Limit,
-            TimeInForce::Gtc,
-            91_000 * PRICE_SCALE as i64,
-            qty,
-            2,
-        );
-        tip = expect_risk(&mut eng, tip, cross_over_iso);
-
-        // (e) cross position, then an isolated order on the same market → Risk.
-        // Bob rests an ask that does NOT cross sk(13)'s 90k bid (90k < 100k).
-        let bob_ask = place(
-            vec![tip],
-            &bob,
-            Side::Ask,
-            OrderType::Limit,
-            TimeInForce::Gtc,
-            px,
-            qty,
-            2,
-        );
-        tip = unit_id(&bob_ask);
-        let evs = eng.ingest(bob_ask).unwrap();
-        assert!(
-            evs.iter().any(|e| matches!(e, ExecEvent::Applied { .. })),
-            "{evs:?}"
-        );
-        let carol_cross = place(
-            vec![tip],
-            &sk(14),
-            Side::Bid,
-            OrderType::Limit,
-            TimeInForce::Gtc,
-            px,
-            qty,
-            1,
-        );
-        tip = unit_id(&carol_cross);
-        let evs = eng.ingest(carol_cross).unwrap();
-        assert!(
-            evs.iter().any(|e| matches!(e, ExecEvent::Applied { .. })),
-            "{evs:?}"
-        );
-        assert!(eng.state.accounts[&acct_of(&sk(14))]
-            .positions
-            .get(&BTC_USD)
-            .map(|p| !p.isolated)
-            .unwrap_or(false));
-        let iso_over_cross = place_iso(
-            vec![tip],
-            &sk(14),
-            BTC_USD,
-            Side::Bid,
-            OrderType::Limit,
-            TimeInForce::Gtc,
-            99_000 * PRICE_SCALE as i64,
-            qty,
-            2,
-            1_000 * USD_SCALE,
-        );
-        expect_risk(&mut eng, tip, iso_over_cross);
-    }
-
-    /// An isolated close that realizes more than its bucket leaves negative
-    /// collateral mid-fill; the fill claw takes the hole from the winning
-    /// counterparty. Insurance never pays it — the fund only gains the
-    /// taker fee.
-    #[test]
-    fn isolated_blowthrough_insurance() {
-        let usd = |v: i128| v * USD_SCALE as i128;
-        let mut eng = activated_engine();
-        let g = genesis_id();
-        let alice = sk(1);
-        let bob = sk(2);
-        let a = acct_of(&alice);
-
-        // Alice's entire deposit is the $10 IM-floor margin; bob is the
-        // counterparty. Genesis seeds BTC's mark at $100k.
-        let d1 = deposit(vec![g], &alice, usd(10), 1);
-        let mut tip = unit_id(&d1);
-        eng.ingest(d1).unwrap();
-        let d2 = deposit(vec![tip], &bob, usd(1_000), 2);
-        tip = unit_id(&d2);
-        eng.ingest(d2).unwrap();
-
-        // Bob rests an ask at $100k for 0.001 BTC ($100 notional → extra_im
-        // $10); alice's isolated bid (margin = $10 = extra_im exactly)
-        // crosses and opens the long with a $10 bucket.
-        let px = 100_000 * PRICE_SCALE as i64;
-        let qty = QTY_SCALE / 1000;
-        let ask = place(
-            vec![tip],
-            &bob,
-            Side::Ask,
-            OrderType::Limit,
-            TimeInForce::Gtc,
-            px,
-            qty,
-            1,
-        );
-        tip = unit_id(&ask);
-        let evs = eng.ingest(ask).unwrap();
-        assert!(
-            evs.iter().any(|e| matches!(e, ExecEvent::Applied { .. })),
-            "{evs:?}"
-        );
-        let iso = place_iso(
-            vec![tip],
-            &alice,
-            BTC_USD,
-            Side::Bid,
-            OrderType::Limit,
-            TimeInForce::Gtc,
-            px,
-            qty,
-            1,
-            10 * USD_SCALE,
-        );
-        tip = unit_id(&iso);
-        let evs = eng.ingest(iso).unwrap();
-        assert!(
-            evs.iter().any(|e| matches!(e, ExecEvent::Applied { .. })),
-            "{evs:?}"
-        );
-        assert_eq!(eng.state.accounts[&a].collateral, 0);
-        assert_eq!(eng.state.accounts[&a].isolated_margin[&BTC_USD], usd(10));
-
-        let ins_before = eng.state.accounts[&INSURANCE_ACCOUNT].collateral;
-        let b = acct_of(&bob);
-        let bob_before = eng.state.accounts[&b].collateral;
-        // Bob rests the closing bid at $50k; alice's isolated market ask
-        // sells into it: release $10, realize −$50 → collateral −$40 (and
-        // the $0.025 taker fee on top) before the fill claw.
-        let bid = place(
-            vec![tip],
-            &bob,
-            Side::Bid,
-            OrderType::Limit,
-            TimeInForce::Gtc,
-            50_000 * PRICE_SCALE as i64,
-            qty,
-            2,
-        );
-        tip = unit_id(&bid);
-        let evs = eng.ingest(bid).unwrap();
-        assert!(
-            evs.iter().any(|e| matches!(e, ExecEvent::Applied { .. })),
-            "{evs:?}"
-        );
-        let close = place_iso(
-            vec![tip],
-            &alice,
-            BTC_USD,
-            Side::Ask,
-            OrderType::Market,
-            TimeInForce::Ioc,
-            0,
-            qty,
-            2,
-            0,
-        );
-        tip = unit_id(&close);
-        let evs = eng.ingest(close).unwrap();
-        assert!(
-            evs.iter().any(|e| matches!(e, ExecEvent::Applied { .. })),
-            "{evs:?}"
-        );
-
-        let acct = &eng.state.accounts[&a];
-        assert_eq!(acct.collateral, 0, "hole clawed in full, never printed");
-        assert!(acct.positions.is_empty(), "position fully closed");
-        assert_eq!(acct.isolated_margin[&BTC_USD], 0, "bucket emptied");
-        // Hole = $50 loss − $10 bucket + $0.025 taker fee = $40.025: it
-        // is clawed from bob (the fill's winner). Insurance must not fall
-        // by it — the fund only gains the close's fee.
-        let close_fee = 25_000i128; // 5 bps of $50 notional
-        assert_eq!(
-            eng.state.accounts[&INSURANCE_ACCOUNT].collateral,
-            ins_before + close_fee,
-            "insurance gains only the fee; the $40 hole is clawed instead"
-        );
-        assert_eq!(
-            eng.state.accounts[&b].collateral,
-            bob_before + 50 * USD_SCALE as i128 - (40 * USD_SCALE as i128 + close_fee),
-            "bob paid the whole hole"
-        );
-        let _ = tip;
     }
 }

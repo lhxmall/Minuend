@@ -2,7 +2,6 @@
 resolver = "2"
 members = [
   "crates/minuend-types",
-  "crates/minuend-book",
   "crates/minuend-account",
   "crates/minuend-dag",
   "crates/minuend-state",
@@ -29,7 +28,6 @@ hex = "0.4"
 base64 = "0.23"
 flate2 = "1"
 minuend-types = { path = "crates/minuend-types" }
-minuend-book = { path = "crates/minuend-book" }
 minuend-account = { path = "crates/minuend-account" }
 minuend-dag = { path = "crates/minuend-dag" }
 minuend-state = { path = "crates/minuend-state" }

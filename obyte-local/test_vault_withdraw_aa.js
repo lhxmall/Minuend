@@ -100,11 +100,9 @@ function submitData(height, stateRoot, prev, forest) {
     units_root: b64root("units-" + height),
     units_set_root: b64root("set-" + height),
     ops_root: b64root("ops-" + height),
-    fills_root: b64root("fills-" + height),
     counts_root: b64root("counts-" + height),
     unit_count: 1,
     wit_count: 1,
-    fill_count: 0,
   };
 }
 

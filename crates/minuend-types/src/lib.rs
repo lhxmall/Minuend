@@ -3,8 +3,8 @@ mod ids;
 mod order;
 
 pub use amount::{bps, i128_to_le16, notional_usd, sha256, signed_notional_usd};
-pub use ids::{account_id_from_pubkey, liq_order_id, order_id, AccountId, OrderId, UnitId};
-pub use order::{ExecStatus, OrderType, Side, TimeInForce};
+pub use ids::{account_id_from_pubkey, AccountId, UnitId};
+pub use order::ExecStatus;
 
 use serde::{Deserialize, Serialize};
 
@@ -17,12 +17,6 @@ pub const OBYTE_MERKLE_ROOT_LEN: usize = 44;
 pub const WIT_EMPTY_ELEMENT: &str = "empty";
 pub const IM_RATE_BPS: u64 = 1000;
 pub const MM_RATE_BPS: u64 = 500;
-/// Minimum equity required to open any new position: $1. Below this an
-/// "open" order carries no real collateral behind its IM estimate.
-pub const MIN_OPEN_EQUITY: Usd = USD_SCALE as Usd;
-/// Live resting-order cap per account across all books. Bounds the
-/// resting-order IM reservation loop and book bloat per account.
-pub const MAX_LIVE_ORDERS_PER_ACCOUNT: usize = 64;
 pub const LIQ_RATIO_BPS: u64 = 10_500;
 pub const REDUCE_ONLY_RATIO_BPS: u64 = 12_000;
 /// Taker fee (bps of notional), routed to the insurance fund so it has

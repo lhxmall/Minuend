@@ -156,8 +156,8 @@ function bounceDetail(res) {
 
 // Genesis witness tree: the height-1 submit commits WIT_ROOT, so every
 // k==0 predicate (pre_wit == wit_root_1) proves leaves against this tree.
-// Deposit scenario uses DEP_ACCT (old account, pre col 1000000); fill
-// scenarios use FILL_TAKER (flat) + META1. All proofs below are real
+// Deposit scenario uses DEP_ACCT (old account, pre col 1000000); the h3
+// filler tree uses FILL_TAKER (flat) + META1. All proofs below are real
 // merkle.getMerkleProof paths — no dummy self-proofs.
 const DEP_ACCT = "a".repeat(64);
 const DEP_PRE = `acct:${DEP_ACCT}:1000000:0:0`;
@@ -165,23 +165,18 @@ const FILL_TAKER = "b".repeat(64);
 const FILL_TAKER_PRE = `acct:${FILL_TAKER}:0:0:0`;
 const META1 = `meta:1:1:1000:500:5:100:0:100:0:0`;
 const META2 = `meta:2:1:1000:500:5:100:0:100:0:0`;
-const POS2 = `pos:${FILL_TAKER}:2:50000000:90000000:0:0`;
+const POS2 = `pos:${FILL_TAKER}:2:50000000:90000000`;
 const GENESIS_LEAVES = [DEP_PRE, FILL_TAKER_PRE, META1, META2, POS2].sort();
 const WIT_ROOT = merkle.getMerkleRoot(GENESIS_LEAVES);
 const GEN_WIT_COUNT = GENESIS_LEAVES.length;
 // ocore canonical JSON bans empty arrays: a single-leaf merkle proof has
 // `"siblings":[]` and the whole trigger is uncomposable. Pad every proof
 // array to >= 2 leaves so every proof carries >= 1 sibling. 'pad:' sorts
-// after all leaf domains (acct/f/meta/ord), keeping after-max geometry.
+// after all leaf domains (acct/meta/pos), keeping after-max geometry.
 function pad2(arr, tag) {
   if (arr.length >= 2) return arr;
   return arr.concat([`pad:${tag}:${"z".repeat(16)}`]);
 }
-// fills_root tree (mirrors Rust fills_root_elements): the raw fills plus
-// one trailing length sentinel `n:{len}` — the trailing fill's right
-// neighbor. The sentinel also guarantees >= 2 leaves, so fills proofs
-// always carry >= 1 sibling (canonical JSON bans empty sibling arrays).
-const fillsTree = (a) => a.concat("n:" + a.length);
 function b6444(seed) {
   const h = crypto.createHash("sha256").update(seed, "utf8").digest("base64");
   return h; // exactly 44 chars
@@ -191,7 +186,6 @@ const TRACE_ROOT = b6444("trace-root");
 const UNITS_ROOT = b6444("units-root");
 const UNITS_SET_ROOT = b6444("units-set-root");
 const OPS_ROOT = b6444("ops-root");
-const FILLS_ROOT = b6444("fills-root");
 const COUNTS_ROOT = b6444("counts-root");
 const STATE_ROOT = sha256Hex("state-1");
 const PREV_ROOT = sha256Hex("genesis");
@@ -213,11 +207,9 @@ function submitData(height, stateRoot, prev) {
     units_root: UNITS_ROOT,
     units_set_root: UNITS_SET_ROOT,
     ops_root: OPS_ROOT,
-    fills_root: FILLS_ROOT,
     counts_root: COUNTS_ROOT,
     unit_count: 1,
     wit_count: GEN_WIT_COUNT,
-    fill_count: 0,
   };
 }
 // Single-package inline DA: full header scalars + frames_blob (gzip of the
@@ -236,8 +228,6 @@ function headerFromSubmit(sd, frameOp) {
     aa_shard_roots: Array(16).fill(sha256Hex("shard")),
     last_unit: sha256Hex("last"),
     seq: sd.height,
-    fill_count: sd.fill_count || 0,
-    fills_hash: sha256Hex("fills"),
     assertion_version: sd.assertion_version || 1,
     wit_root: sd.wit_root,
     trace_root: sd.trace_root,
@@ -246,7 +236,6 @@ function headerFromSubmit(sd, frameOp) {
     unit_count: sd.unit_count,
     wit_count: sd.wit_count,
     ops_root: sd.ops_root,
-    fills_root: sd.fills_root,
     counts_root: sd.counts_root,
     frames_blob: blob,
     data_root: crypto.createHash("sha256").update(raw).digest("hex"),
@@ -377,13 +366,12 @@ async function main() {
   // same live height bounces 'height taken' and the AA keeps the ORIGINAL
   // committed roots, so every predicate would stale-root. Pattern: submit →
   // prove fraud (frozen=2, height reopens) → next scenario re-submits.
-  async function submitH2(opsRoot, traceRoot, unitsSetRoot, fillsRoot, witRoot, witCount) {
+  async function submitH2(opsRoot, traceRoot, unitsSetRoot, witRoot, witCount) {
     const sd = submitData(2, STATE_ROOT, STATE_ROOT);
     sd.ops_root = opsRoot;
     sd.trace_root = traceRoot;
     sd.units_root = UNITS_SET_ROOT;
     sd.units_set_root = unitsSetRoot;
-    sd.fills_root = fillsRoot;
     sd.unit_count = 1;
     sd.wit_root = witRoot || WIT_ROOT;
     sd.wit_count = witCount || GEN_WIT_COUNT;
@@ -401,16 +389,15 @@ async function main() {
     if (res && res.response && res.response.bounced)
       throw new Error("h2 submit bounced: " + bounceDetail(res));
   }
-  // H3 pre-tree (genesis leaves + two live orders) is hoisted here because
+  // H3 pre-tree (genesis leaves + one padding account) is hoisted here because
   // scenario 8's honest h2 submit must ALREADY commit it as wit_root_2:
   // every h3 k=0 predicate anchors pre_wit on wit_root_2.
-  const MAKER_ORD = `ord:${"d".repeat(64)}:1:1:100000000:7:5:${"c".repeat(64)}:0:0`;
-  const BETTER_ORD = `ord:${"e".repeat(63)}f:1:1:90000000:6:9:${"c".repeat(64)}:0:0`;
-  const H3_PRE = [DEP_PRE, FILL_TAKER_PRE, META1, META2, POS2, MAKER_ORD, BETTER_ORD].sort();
+  const PAD_ACCT = `acct:${"c".repeat(64)}:5:0:0`;
+  const H3_PRE = [DEP_PRE, FILL_TAKER_PRE, META1, META2, POS2, PAD_ACCT].sort();
   const H3_PRE_WIT = merkle.getMerkleRoot(H3_PRE);
   const H3_PRE_IDX = {};
   H3_PRE.forEach((l, i) => { H3_PRE_IDX[l] = i; });
-  // h3 commits ONE real unit: fill predicates bind $F[1] to units_root via
+  // h3 commits ONE real unit: predicates bind a unit to units_root via
   // units_proof (index == k), so the committed root must be a genuine
   // merkle root over a unit-hex array, not a seed hash.
   const H3_UNIT_HEX = sha256Hex("h3-unit");
@@ -438,14 +425,13 @@ async function main() {
   const LIAR_WIT1 = merkle.getMerkleRoot(LIAR_POST1);
   const LIAR_TRACE1 = pad2([LIAR_WIT1], "liartrace1");
   const LIAR_TRACE_ROOT1 = merkle.getMerkleRoot(LIAR_TRACE1);
-  await submitH2(OPS_ROOT1, LIAR_TRACE_ROOT1, SET_ROOT1, FILLS_ROOT);
+  await submitH2(OPS_ROOT1, LIAR_TRACE_ROOT1, SET_ROOT1);
   const omitProof = {
     rollup: ROLLUP_ADDR,
     trace_root: LIAR_TRACE_ROOT1,
     ops_root: OPS_ROOT1,
     units_root: UNITS_SET_ROOT,
     units_set_root: SET_ROOT1,
-    fills_root: FILLS_ROOT,
     unit_id: forcedOmit,
     left: otherId,
     left_proof: merkle.getMerkleProof(SET1, 0),
@@ -467,7 +453,6 @@ async function main() {
     ops_root: OPS_ROOT1,
     units_root: UNITS_SET_ROOT,
     units_set_root: SET_ROOT1,
-    fills_root: FILLS_ROOT,
     pre_wit: WIT_ROOT,
     post_wit: LIAR_WIT1,
     post_proof: merkle.getMerkleProof(LIAR_TRACE1, 0),
@@ -486,7 +471,6 @@ async function main() {
     sd.trace_root = LIAR_TRACE_ROOT1;
     sd.units_root = UNITS_SET_ROOT;
     sd.units_set_root = SET_ROOT1;
-    sd.fills_root = FILLS_ROOT;
     sd.wit_root = WIT_ROOT;
     sd.wit_count = GEN_WIT_COUNT;
     const header = headerFromSubmit(sd);
@@ -518,7 +502,7 @@ async function main() {
   // ---- 8. honest deposit → 'no fraud' (height stays live) ------------------
   // This assertion ALSO commits wit_root_2 = H3_PRE_WIT: every h3 k=0
   // predicate anchors pre_wit on it.
-  await submitH2(OPS_ROOT1, TRACE_ROOT1, SET_ROOT1, FILLS_ROOT, H3_PRE_WIT, H3_PRE.length);
+  await submitH2(OPS_ROOT1, TRACE_ROOT1, SET_ROOT1, H3_PRE_WIT, H3_PRE.length);
   const honestProof = {
     rollup: ROLLUP_ADDR,
     k: 0,
@@ -528,7 +512,6 @@ async function main() {
     ops_root: OPS_ROOT1,
     units_root: UNITS_SET_ROOT,
     units_set_root: SET_ROOT1,
-    fills_root: FILLS_ROOT,
     pre_wit: WIT_ROOT, // k=0, h=2 -> wit_root_1 (genesis tree)
     post_wit: POST_WIT1,
     post_proof: merkle.getMerkleProof(TRACE1, 0),
@@ -550,17 +533,13 @@ async function main() {
   // h3 commits the H3_PRE wit tree; scenario 14 (h4, k=0) anchors its
   // pre_wit on it.
   const takerH = FILL_TAKER;
-  const fillStr = `f:${H3_UNIT_HEX}:0:${takerH}:${"c".repeat(64)}:${"d".repeat(64)}:${"e".repeat(64)}:1:100000000:100000000:9:0:0:0`;
-  const FILLS1 = [fillStr];
-  const FILLS1_TREE = fillsTree(FILLS1);
-  const FILLS_ROOT1 = merkle.getMerkleRoot(FILLS1_TREE);
-  // h3 commits a PLACE op at k (cross); deposit heights (h2) keep
+  // h3 commits a non-financial op at k (x:); deposit heights (h2) keep
   // OPS_ROOT1's d: op.
-  const FILL_OP = `p:${takerH}:1:0:100000000:100000000:0:0:0`;
-  const OPS3 = pad2([FILL_OP], "ops3");
+  const H3_OP = `x:${H3_UNIT_HEX}`;
+  const OPS3 = pad2([H3_OP], "ops3");
   const OPS3_ROOT = merkle.getMerkleRoot(OPS3);
   const OPS3_PROOF = merkle.getMerkleProof(OPS3, 0);
-  const POST_H = [`acct:${takerH}:-500:0:0`, META1, `pos:${takerH}:1:100000000:100000000:0:0`].sort();
+  const POST_H = [`acct:${takerH}:-500:0:0`, META1, `pos:${takerH}:1:100000000:100000000`].sort();
   const POST_H_WIT = merkle.getMerkleRoot(POST_H);
   const TRACE_H = pad2([POST_H_WIT], "traceh");
   const TRACE_H_ROOT = merkle.getMerkleRoot(TRACE_H);
@@ -568,10 +547,8 @@ async function main() {
   sd3.wit_root = H3_PRE_WIT;
   sd3.wit_count = H3_PRE.length;
   sd3.trace_root = TRACE_H_ROOT;
-  sd3.fills_root = FILLS_ROOT1;
   sd3.ops_root = OPS3_ROOT;
   sd3.units_root = UNITS3_ROOT;
-  sd3.fill_count = 1;
   {
     const h3data = { chain_id: "minuend-v2", height: 3 };
     const r = await operator.sendMulti({
@@ -663,7 +640,6 @@ async function main() {
     ops_root: PKG_OPS_ROOT,
     units_root: UNITS_SET_ROOT,
     units_set_root: SET_ROOT1,
-    fills_root: FILLS_ROOT,
     pre_wit: H3_PRE_WIT,
     post_wit: PKG_WIT,
     post_proof: merkle.getMerkleProof(PKG_TRACE, 0),
@@ -922,7 +898,6 @@ async function main() {
     sd.trace_root = traceRoot;
     sd.units_root = UNITS_SET_ROOT;
     sd.units_set_root = SET_ROOT1;
-    sd.fills_root = FILLS_ROOT;
     sd.wit_root = WIT_ROOT;
     sd.wit_count = GEN_WIT_COUNT;
     const header = headerFromSubmit(sd);
@@ -945,7 +920,6 @@ async function main() {
     ops_root: GOV_OPS_ROOT,
     units_root: UNITS_SET_ROOT,
     units_set_root: SET_ROOT1,
-    fills_root: FILLS_ROOT,
     pre_wit: WIT_ROOT,
     post_wit: GOV_WIT,
     post_proof: merkle.getMerkleProof(GOV_TRACE, 0),

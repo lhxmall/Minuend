@@ -145,7 +145,7 @@
 					// commits is its cumulative-withdrawn W — the bytes the
 					// sidechain has already DEBITED from the account and now
 					// owes as a cash payout. The leaf's `collateral` column
-					// is live trading balance (fills/Liq/funding move it
+					// is live account balance (funding and future ops move it
 					// without any withdrawal op), so it can never gate a
 					// payment: capping on col (or min(col, W), the old
 					// double-count) permanently bricks any account whose

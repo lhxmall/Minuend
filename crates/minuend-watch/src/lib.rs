@@ -443,17 +443,14 @@ mod tests {
     use ed25519_dalek::SigningKey;
     use minuend_dag::{genesis_id, sign_unit, unit_id, Op};
     use minuend_settle::Batch;
-    use minuend_types::{
-        account_id_from_pubkey, OrderType, Side, TimeInForce, BTC_USD, PRICE_SCALE, QTY_SCALE,
-        USD_SCALE,
-    };
+    use minuend_types::{account_id_from_pubkey, BTC_USD, USD_SCALE};
 
     fn setup_engine() -> Engine {
         let mut eng = Engine::new();
         eng.state
             .markets
             .insert(BTC_USD, minuend_types::genesis_params());
-        // Pre-fund the two accounts so a deposit-free Place batch passes intake.
+        // Pre-fund the two accounts so a deposit-free withdrawal batch passes intake.
         let mut a = minuend_state::Account::new(account_id_from_pubkey(
             &SigningKey::from_bytes(&[1u8; 32])
                 .verifying_key()
@@ -484,21 +481,12 @@ mod tests {
         let mut applied = Vec::new();
         let mut tip = g;
 
-        let px = 100_000 * PRICE_SCALE as i64;
-        let qty = QTY_SCALE;
         let ask = sign_unit(
             vec![tip],
-            Op::Place {
+            Op::Withdraw {
                 account: bob_id,
-                market: BTC_USD,
-                side: Side::Ask,
-                typ: OrderType::Limit,
-                tif: TimeInForce::Gtc,
-                price: px,
-                qty,
-                client_seq: 1,
-                isolated: false,
-                margin: 0,
+                amount: 1_000 * USD_SCALE as i128,
+                nonce: 1,
             },
             &bob,
         );
@@ -508,17 +496,10 @@ mod tests {
 
         let bid = sign_unit(
             vec![tip],
-            Op::Place {
+            Op::Withdraw {
                 account: alice_id,
-                market: BTC_USD,
-                side: Side::Bid,
-                typ: OrderType::Limit,
-                tif: TimeInForce::Gtc,
-                price: px,
-                qty,
-                client_seq: 1,
-                isolated: false,
-                margin: 0,
+                amount: 1_000 * USD_SCALE as i128,
+                nonce: 1,
             },
             &alice,
         );

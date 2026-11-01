@@ -1,35 +1,13 @@
 use ed25519_dalek::{Signature, VerifyingKey};
 use minuend_types::{
-    account_id_from_pubkey, sha256, AccountId, MarketId, OrderId, OrderType, Price, Qty, Side,
-    TimeInForce, UnitId, Usd, MAX_PARENTS, UPDATE_EXTERNAL_PRICE_TAG,
+    account_id_from_pubkey, sha256, AccountId, MarketId, Price, UnitId, Usd, MAX_PARENTS,
+    UPDATE_EXTERNAL_PRICE_TAG,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Op {
-    Place {
-        account: AccountId,
-        market: MarketId,
-        side: Side,
-        typ: OrderType,
-        tif: TimeInForce,
-        price: Price,
-        qty: Qty,
-        client_seq: u64,
-        /// Per-order margin mode: `true` = isolated (losses stop at `margin`),
-        /// `false` = cross (today's pooled behavior). Old JSON parses as `false`.
-        #[serde(default)]
-        isolated: bool,
-        /// Escrowed margin for an isolated order, in `USD_SCALE` units.
-        /// Old JSON parses as `0`.
-        #[serde(default)]
-        margin: u64,
-    },
-    Cancel {
-        account: AccountId,
-        order_id: OrderId,
-    },
     Deposit {
         account: AccountId,
         /// Obyte withdrawal address bound to this deposit (leaf-key domain).
@@ -161,35 +139,6 @@ pub fn canonical_bytes(unit: &Unit) -> Vec<u8> {
 /// Op payload encoding used by `canonical_bytes`: tag byte followed by the op's fields in fixed wire order.
 fn encode_op(b: &mut Vec<u8>, op: &Op) {
     match op {
-        Op::Place {
-            account,
-            market,
-            side,
-            typ,
-            tif,
-            price,
-            qty,
-            client_seq,
-            isolated,
-            margin,
-        } => {
-            b.push(1);
-            b.extend_from_slice(&account.0);
-            b.extend_from_slice(&market.0.to_le_bytes());
-            b.push(side.as_u8());
-            b.push(typ.as_u8());
-            b.push(tif.as_u8());
-            b.extend_from_slice(&price.to_le_bytes());
-            b.extend_from_slice(&qty.to_le_bytes());
-            b.extend_from_slice(&client_seq.to_le_bytes());
-            b.push(*isolated as u8);
-            b.extend_from_slice(&margin.to_le_bytes());
-        }
-        Op::Cancel { account, order_id } => {
-            b.push(2);
-            b.extend_from_slice(&account.0);
-            b.extend_from_slice(&order_id.0);
-        }
         Op::Deposit {
             account,
             addr,
@@ -377,9 +326,7 @@ impl SigVerifier {
 fn account_matches(unit: &Unit) -> bool {
     let expected = account_id_from_pubkey(&unit.pubkey);
     match &unit.op {
-        Op::Place { account, .. }
-        | Op::Cancel { account, .. }
-        | Op::Deposit { account, .. }
+        Op::Deposit { account, .. }
         | Op::Withdraw { account, .. }
         | Op::GovDeposit { account, .. }
         | Op::GovWithdraw { account, .. } => *account == expected,

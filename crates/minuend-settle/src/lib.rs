@@ -1,4 +1,3 @@
-use minuend_book::Fill;
 use minuend_dag::Unit;
 use minuend_exec::Engine;
 use minuend_state::{verify_proof, MerkleProof};
@@ -7,7 +6,7 @@ use minuend_types::{
     PERP_ASSET, VAULT_AA_ADDRESS,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 pub mod deposit_verify;
 pub mod obyte_hash;
@@ -73,21 +72,17 @@ pub struct Checkpoint {
     pub last_unit: UnitId,
     pub seq: Seq,
     pub unit_ids: Vec<UnitId>,
-    pub fills_hash: [u8; 32],
-    pub fill_count: u32,
     /// Dispute-predicate commitment (rollup v2): always ASSERTION_VERSION.
     pub assertion_version: u32,
     /// Witness root after the last unit (44-char base64, Obyte-merkle domain).
     pub wit_root: String,
     /// Merkle roots over per-unit descriptor strings in batch order
     /// (44-char base64 each): trace = post-unit wit roots, units = unit-id
-    /// hex, units_set = same ids sorted, ops = op descriptors, fills = fill
-    /// descriptors in execution order.
+    /// hex, units_set = same ids sorted, ops = op descriptors.
     pub trace_root: String,
     pub units_root: String,
     pub units_set_root: String,
     pub ops_root: String,
-    pub fills_root: String,
     /// Merkle root over per-unit witness-leaf counts (decimal strings, batch
     /// order): makes intermediate pre-tree sizes provable for non-membership.
     pub counts_root: String,
@@ -118,14 +113,9 @@ pub struct Batch {
     #[allow(dead_code)]
     pub deposit_evidences: Vec<DepositEvidence>,
     /// DA arrays for watchers (AA stores only the roots): per-unit wit roots
-    /// in batch order, op descriptors in batch order, fill descriptors in
-    /// execution order.
+    /// in batch order, op descriptors in batch order.
     pub trace: Vec<String>,
     pub ops: Vec<String>,
-    pub fills: Vec<String>,
-    /// Per-unit fill descriptors in batch order. `fills` stays the
-    /// concatenation of these in order — never hand-fill `fills`.
-    pub fills_per_unit: Vec<Vec<String>>,
     /// Per-unit witness-leaf counts in batch order (DA for counts_root).
     pub counts: Vec<String>,
     /// Per-unit full witness leaf sets in batch order (DA for watcher
@@ -172,8 +162,6 @@ pub enum SettleError {
     RootMismatch,
     #[error("replay failed")]
     Replay,
-    #[error("fills mismatch")]
-    FillsMismatch,
     #[error("bad merkle")]
     BadMerkle,
     #[error("amount exceeds collateral")]
@@ -196,19 +184,6 @@ pub enum SettleError {
     WalFlush,
 }
 
-/// Canonical byte encoding of fills shared by batch construction and replay
-/// verification. Order: taker_id || maker_id || price_le || qty_le || seq_le.
-pub fn fills_bytes(fills: &[Fill]) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(fills.len() * (32 + 32 + 8 + 8 + 8));
-    for f in fills {
-        buf.extend_from_slice(&f.taker_id.0);
-        buf.extend_from_slice(&f.maker_id.0);
-        buf.extend_from_slice(&f.price.to_le_bytes());
-        buf.extend_from_slice(&f.qty.to_le_bytes());
-        buf.extend_from_slice(&f.seq.to_le_bytes());
-    }
-    buf
-}
 /// Op-descriptor string committed by `ops_root` (dispute predicates parse
 /// these; `unit_hex` covers non-financial ops verbatim).
 pub fn ops_element(unit_hex: &str, op: &minuend_dag::Op) -> String {
@@ -238,32 +213,6 @@ pub fn ops_element(unit_hex: &str, op: &minuend_dag::Op) -> String {
         } => {
             format!("W:{}:{}:{}", hex::encode(account.0), amount, nonce)
         }
-        Place {
-            account,
-            market,
-            side,
-            price,
-            qty,
-            isolated,
-            margin,
-            tif,
-            ..
-        } => {
-            format!(
-                "p:{}:{}:{}:{}:{}:{}:{}:{}",
-                hex::encode(account.0),
-                market.0,
-                side.as_u8(),
-                price,
-                qty,
-                if *isolated { 1 } else { 0 },
-                margin,
-                tif.as_u8()
-            )
-        }
-        Cancel { account, order_id } => {
-            format!("c:{}:{}", hex::encode(account.0), hex::encode(order_id.0))
-        }
         Liquidate {
             caller,
             target,
@@ -279,39 +228,6 @@ pub fn ops_element(unit_hex: &str, op: &minuend_dag::Op) -> String {
         _ => format!("x:{unit_hex}"),
     }
 }
-/// Fill-descriptor string committed by `fills_root`. `fill_index_in_unit`
-/// starts at 0 per unit. Field 13 is `taker_post` (USD_SCALE, 0 when the
-/// taker order is cross): the escrow share this fill moves, which the
-/// dispute AA's collateral identity consumes.
-pub fn fills_element(unit_hex: &str, fill_index_in_unit: usize, fill: &Fill) -> String {
-    format!(
-        "f:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
-        unit_hex,
-        fill_index_in_unit,
-        hex::encode(fill.taker.0),
-        hex::encode(fill.maker.0),
-        hex::encode(fill.taker_id.0),
-        hex::encode(fill.maker_id.0),
-        fill.market.0,
-        fill.price,
-        fill.qty,
-        fill.seq,
-        fill.taker_side.as_u8(),
-        fill.kind,
-        fill.taker_post
-    )
-}
-
-/// The `fills_root` tree is the fill descriptors plus one trailing
-/// length sentinel `n:{len}` — the last fill's right neighbor, so a
-/// challenge can prove "this fill is last" without a submitted integer.
-/// Not part of `Batch.fills`, `fills_per_unit`, or `fills_hash`.
-pub fn fills_root_elements(fills: &[String]) -> Vec<String> {
-    let mut v = fills.to_vec();
-    v.push(format!("n:{}", fills.len()));
-    v
-}
-
 impl Batch {
     pub fn from_applied(
         prev: &minuend_state::ChainState,
@@ -329,36 +245,6 @@ impl Batch {
             let u = engine.dag.get(*id).cloned().ok_or(SettleError::Replay)?;
             units.push(u);
         }
-        let applied_set: HashSet<&UnitId> = applied.iter().collect();
-        let mut fills_buf = Vec::new();
-        let mut fill_count = 0u32;
-        let mut per_unit_map: std::collections::HashMap<UnitId, Vec<String>> =
-            std::collections::HashMap::new();
-        let mut per_unit_counts: std::collections::HashMap<UnitId, usize> =
-            std::collections::HashMap::new();
-        for ev in &engine.log {
-            if let minuend_exec::ExecEvent::Applied { unit, fills, .. } = ev {
-                if applied_set.contains(unit) {
-                    fill_count += fills.len() as u32;
-                    fills_buf.extend_from_slice(&fills_bytes(fills));
-                    let unit_hex = hex::encode(unit.0);
-                    let entry = per_unit_map.entry(*unit).or_default();
-                    for f in fills {
-                        let idx = per_unit_counts.entry(*unit).or_insert(0);
-                        entry.push(fills_element(&unit_hex, *idx, f));
-                        *idx += 1;
-                    }
-                }
-            }
-        }
-        let mut fills_per_unit: Vec<Vec<String>> = Vec::with_capacity(applied.len());
-        let mut fill_elements: Vec<String> = Vec::new();
-        for id in applied {
-            let v = per_unit_map.remove(id).unwrap_or_default();
-            fill_elements.extend(v.iter().cloned());
-            fills_per_unit.push(v);
-        }
-        let fills_hash = sha256(&fills_buf);
         if engine.wit_trace.len() < applied.len() || engine.wit_count_trace.len() < applied.len() {
             return Err(SettleError::Replay);
         }
@@ -383,7 +269,6 @@ impl Batch {
         let units_root = obyte_merkle::root(&unit_hexes);
         let units_set_root = obyte_merkle::root(&units_set_sorted);
         let ops_root = obyte_merkle::root(&ops);
-        let fills_root = obyte_merkle::root(&fills_root_elements(&fill_elements));
         let counts_root = obyte_merkle::root(&counts);
         // Height binding: adopt the next height BEFORE hashing state, so
         // meta_leaf commits the batch height and the checkpoint root is only
@@ -428,15 +313,12 @@ impl Batch {
                 seq: engine.state.seq,
                 unit_ids: applied.to_vec(),
                 aa_shard_roots,
-                fills_hash,
-                fill_count,
                 assertion_version: ASSERTION_VERSION,
                 wit_root,
                 trace_root,
                 units_root,
                 units_set_root,
                 ops_root,
-                fills_root,
                 counts_root,
                 unit_count: applied.len() as u32,
                 wit_count: wit_leaves.len() as u32,
@@ -447,8 +329,6 @@ impl Batch {
             deposit_evidences: Vec::new(),
             trace,
             ops,
-            fills: fill_elements,
-            fills_per_unit,
             counts,
             leaf_trace: engine.wit_leaf_trace[engine.wit_leaf_trace.len() - applied.len()..]
                 .to_vec(),
@@ -470,8 +350,8 @@ impl Batch {
         }
     }
     /// One JSON string per applied unit: `{"u":unit,"t":trace,"o":ops,
-    /// "c":counts,"f"?:fills,"l"?:leaves,"e"?:evidence}`. Omit `f` when the
-    /// unit has no fills; include `e` iff Deposit/GovDeposit with a matching
+    /// "c":counts,"l"?:leaves,"e"?:evidence}`. Include `e` iff
+    /// Deposit/GovDeposit with a matching
     /// evidence by `aa_unit`; omit `l` iff that unit's leaf-trace entry is
     /// empty.
     pub fn frames(&self) -> Vec<String> {
@@ -497,11 +377,6 @@ impl Batch {
             }
             if let Some(c) = self.counts.get(k) {
                 frame.insert("c".to_string(), serde_json::Value::String(c.clone()));
-            }
-            if let Some(f) = self.fills_per_unit.get(k) {
-                if !f.is_empty() {
-                    frame.insert("f".to_string(), serde_json::to_value(f).unwrap());
-                }
             }
             if let Some(l) = self.leaf_trace.get(k) {
                 if !l.is_empty() {
@@ -534,8 +409,6 @@ impl Batch {
             "aa_shard_roots": self.checkpoint.aa_shard_roots,
             "last_unit": hex::encode(self.checkpoint.last_unit.0),
             "seq": self.checkpoint.seq,
-            "fill_count": self.checkpoint.fill_count,
-            "fills_hash": hex::encode(self.checkpoint.fills_hash),
             "assertion_version": self.checkpoint.assertion_version,
             "wit_root": self.checkpoint.wit_root,
             "trace_root": self.checkpoint.trace_root,
@@ -544,7 +417,6 @@ impl Batch {
             "unit_count": self.checkpoint.unit_count,
             "wit_count": self.checkpoint.wit_count,
             "ops_root": self.checkpoint.ops_root,
-            "fills_root": self.checkpoint.fills_root,
             "counts_root": self.checkpoint.counts_root,
         });
         if let Some(v) = &self.checkpoint.validity_proof_hash {
@@ -668,39 +540,12 @@ impl Batch {
                 _ => {}
             }
         }
-        let pre_len = replay.log.len();
         for u in &self.units {
             replay.ingest(u.clone()).map_err(|_| SettleError::Replay)?;
         }
-        // Fill integrity: recompute hash/count/descriptors from replay events.
-        let applied_set: HashSet<&UnitId> = self.checkpoint.unit_ids.iter().collect();
-        let mut fills_buf = Vec::new();
-        let mut fill_count = 0u32;
-        let mut fill_elements: Vec<String> = Vec::new();
-        let mut per_unit_counts: std::collections::HashMap<UnitId, usize> =
-            std::collections::HashMap::new();
-        for ev in replay.log.iter().skip(pre_len) {
-            if let minuend_exec::ExecEvent::Applied { unit, fills, .. } = ev {
-                if applied_set.contains(unit) {
-                    fill_count += fills.len() as u32;
-                    fills_buf.extend_from_slice(&fills_bytes(fills));
-                    let unit_hex = hex::encode(unit.0);
-                    for f in fills {
-                        let idx = per_unit_counts.entry(*unit).or_insert(0);
-                        fill_elements.push(fills_element(&unit_hex, *idx, f));
-                        *idx += 1;
-                    }
-                }
-            }
-        }
-        if sha256(&fills_buf) != self.checkpoint.fills_hash
-            || fill_count != self.checkpoint.fill_count
-        {
-            return Err(SettleError::FillsMismatch);
-        }
         // Assertion commitment: version gate plus descriptor roots recomputed
         // from the replay (trace from the replay wit_trace, ops/units from
-        // the batch units, fills from the replay events above).
+        // the batch units).
         if self.checkpoint.assertion_version != ASSERTION_VERSION {
             return Err(SettleError::RootMismatch);
         }
@@ -734,8 +579,6 @@ impl Batch {
             || obyte_merkle::root(&unit_hexes) != self.checkpoint.units_root
             || obyte_merkle::root(&units_set_sorted) != self.checkpoint.units_set_root
             || obyte_merkle::root(&replay_ops) != self.checkpoint.ops_root
-            || obyte_merkle::root(&fills_root_elements(&fill_elements))
-                != self.checkpoint.fills_root
             || obyte_merkle::root(&replay_counts) != self.checkpoint.counts_root
         {
             return Err(SettleError::RootMismatch);
@@ -787,7 +630,6 @@ impl Batch {
         if minuend_state::wit_leaves(&replay.state).len() as u32 != self.checkpoint.wit_count
             || obyte_merkle::root(&self.trace) != self.checkpoint.trace_root
             || obyte_merkle::root(&self.ops) != self.checkpoint.ops_root
-            || obyte_merkle::root(&fills_root_elements(&self.fills)) != self.checkpoint.fills_root
             || obyte_merkle::root(&self.counts) != self.checkpoint.counts_root
         {
             return Err(SettleError::RootMismatch);
@@ -913,8 +755,8 @@ pub fn decode_package_blob(b64: &str) -> Result<Vec<u8>, SettleError> {
         .map_err(|_| SettleError::RootMismatch)?;
     gunzip_bytes(&gz)
 }
-/// Parse one frame `{"u","t","o","c","f"?,"l"?,"e"?}`. Returns
-/// (unit, trace, ops, counts, fills, leaves, evidence).
+/// Parse one frame `{"u","t","o","c","l"?,"e"?}`. Returns
+/// (unit, trace, ops, counts, leaves, evidence).
 #[allow(clippy::type_complexity)]
 pub fn unit_frame_from_json(
     v: &serde_json::Value,
@@ -924,7 +766,6 @@ pub fn unit_frame_from_json(
         String,
         String,
         String,
-        Vec<String>,
         Vec<String>,
         Option<DepositEvidence>,
     ),
@@ -988,10 +829,6 @@ pub fn unit_frame_from_json(
         .and_then(|x| x.as_str())
         .unwrap_or("")
         .to_string();
-    let f: Vec<String> = match obj.get("f") {
-        None => Vec::new(),
-        Some(v) => serde_json::from_value(v.clone()).map_err(|_| SettleError::RootMismatch)?,
-    };
     let l: Vec<String> = match obj.get("l") {
         None => Vec::new(),
         Some(v) => serde_json::from_value(v.clone()).map_err(|_| SettleError::RootMismatch)?,
@@ -1002,11 +839,11 @@ pub fn unit_frame_from_json(
             serde_json::from_value(v.clone()).map_err(|_| SettleError::DepositContentMismatch)?,
         ),
     };
-    Ok((unit, t, o, c, f, l, e))
+    Ok((unit, t, o, c, l, e))
 }
 /// Rebuild a [`Batch`] from a header JSON plus decoded frame strings.
 /// Header carries scalars (no per-unit arrays); frames carry units/trace/
-/// ops/counts/fills/leaves/evidences. `unit_ids` are re-derived via
+/// ops/counts/leaves/evidences. `unit_ids` are re-derived via
 /// `unit_id()`; a legacy header carrying `unit_ids` is cross-checked.
 pub fn batch_from_frames(
     header: &serde_json::Value,
@@ -1041,16 +878,6 @@ pub fn batch_from_frames(
     }
     let mut state_root = [0u8; 32];
     state_root.copy_from_slice(&state_root_b);
-    let fills_hash_s = header
-        .get("fills_hash")
-        .and_then(|v| v.as_str())
-        .ok_or(SettleError::RootMismatch)?;
-    let fills_hash_b = hex::decode(fills_hash_s).map_err(|_| SettleError::RootMismatch)?;
-    if fills_hash_b.len() != 32 {
-        return Err(SettleError::RootMismatch);
-    }
-    let mut fills_hash = [0u8; 32];
-    fills_hash.copy_from_slice(&fills_hash_b);
     let get_s = |k: &str| {
         header
             .get(k)
@@ -1064,7 +891,6 @@ pub fn batch_from_frames(
     let units_root = get_s("units_root")?;
     let units_set_root = get_s("units_set_root")?;
     let ops_root = get_s("ops_root")?;
-    let fills_root = get_s("fills_root")?;
     let counts_root = get_s("counts_root")?;
     let get_u = |k: &str| {
         header
@@ -1073,7 +899,7 @@ pub fn batch_from_frames(
             .ok_or(SettleError::RootMismatch)
     };
     // #37-20: a header count is an untrusted u64 from the batch JSON. A
-    // truncating `as u32` would silently wrap (> 2^32 units/fills hashes a
+    // truncating `as u32` would silently wrap (> 2^32 units hashes a
     // different corpus than the one committed), so the cast is checked and
     // the header is rejected instead. `seq` stays u64 by construction.
     let get_u32 = |k: &str| {
@@ -1081,7 +907,6 @@ pub fn batch_from_frames(
         u32::try_from(v).map_err(|_| SettleError::RootMismatch)
     };
     let seq = get_u("seq")?;
-    let fill_count = get_u32("fill_count")?;
     let assertion_version = get_u32("assertion_version")?;
     let unit_count = get_u32("unit_count")?;
     let wit_count = get_u32("wit_count")?;
@@ -1115,21 +940,17 @@ pub fn batch_from_frames(
     let mut trace = Vec::with_capacity(frames.len());
     let mut ops = Vec::with_capacity(frames.len());
     let mut counts = Vec::with_capacity(frames.len());
-    let mut fills = Vec::new();
-    let mut fills_per_unit: Vec<Vec<String>> = Vec::with_capacity(frames.len());
     let mut leaf_trace: Vec<Vec<String>> = Vec::with_capacity(frames.len());
     let mut deposit_evidences: Vec<DepositEvidence> = Vec::new();
     let mut derived_ids: Vec<UnitId> = Vec::with_capacity(frames.len());
     for f in frames {
         let v: serde_json::Value = serde_json::from_str(f).map_err(|_| SettleError::Replay)?;
-        let (unit, t, o, c, uf, l, e) = unit_frame_from_json(&v)?;
+        let (unit, t, o, c, l, e) = unit_frame_from_json(&v)?;
         derived_ids.push(minuend_dag::unit_id(&unit));
         units.push(unit);
         trace.push(t);
         ops.push(o);
         counts.push(c);
-        fills.extend(uf.iter().cloned());
-        fills_per_unit.push(uf);
         leaf_trace.push(l);
         if let Some(ev) = e {
             deposit_evidences.push(ev);
@@ -1160,15 +981,12 @@ pub fn batch_from_frames(
             last_unit: UnitId(last_unit_arr),
             seq,
             unit_ids: derived_ids,
-            fills_hash,
-            fill_count,
             assertion_version,
             wit_root,
             trace_root,
             units_root,
             units_set_root,
             ops_root,
-            fills_root,
             counts_root,
             unit_count,
             wit_count,
@@ -1179,8 +997,6 @@ pub fn batch_from_frames(
         deposit_evidences,
         trace,
         ops,
-        fills,
-        fills_per_unit,
         counts,
         leaf_trace,
     })
@@ -1215,7 +1031,6 @@ pub fn check_withdraw(claim: &WithdrawClaim, finalized_root: [u8; 32]) -> Result
     let mut acct = minuend_account::Account::new(claim.proof.account);
     acct.collateral = claim.proof.collateral;
     acct.realized_pnl = claim.proof.realized_pnl;
-    acct.isolated_margin = claim.proof.isolated_margin.clone();
     acct.positions = claim
         .proof
         .positions
@@ -1227,7 +1042,6 @@ pub fn check_withdraw(claim: &WithdrawClaim, finalized_root: [u8; 32]) -> Result
                     market: *m,
                     qty: *qty,
                     entry_price: *entry,
-                    isolated: false,
                 },
             )
         })
@@ -1255,10 +1069,8 @@ mod tests {
     use super::*;
     use ed25519_dalek::SigningKey;
     use minuend_dag::{genesis_id, sign_unit, unit_id, Op};
-    use minuend_types::{
-        account_id_from_pubkey, ExecStatus, OrderType, Side, TimeInForce, BTC_USD, PRICE_SCALE,
-        QTY_SCALE, USD_SCALE,
-    };
+    use minuend_types::{account_id_from_pubkey, ExecStatus, BTC_USD, USD_SCALE};
+    use std::collections::HashSet;
 
     fn sk(n: u8) -> [u8; 32] {
         [n; 32]
@@ -1324,7 +1136,7 @@ mod tests {
         }
     }
 
-    fn seed_trade() -> (Engine, Engine, Vec<UnitId>, [u8; 32], Vec<DepositEvidence>) {
+    fn seed_batch() -> (Engine, Engine, Vec<UnitId>, [u8; 32], Vec<DepositEvidence>) {
         let mut eng = Engine::new();
         eng.state.deposits_allowed = (0u8..=255)
             .flat_map(|b| [([b; 32], false), ([b; 32], true)])
@@ -1372,43 +1184,30 @@ mod tests {
         );
         applied.push(unit_id(&d2));
         eng.ingest(d2).unwrap();
-        let px = 100_000 * PRICE_SCALE as i64;
-        let ask = sign_unit(
+        // Two withdrawals (the order book is gone; these exercise the
+        // ops/trace commitments with non-deposit ops).
+        let wb = sign_unit(
             vec![applied[1]],
-            Op::Place {
+            Op::Withdraw {
                 account: acct_of(&bob),
-                market: BTC_USD,
-                side: Side::Ask,
-                typ: OrderType::Limit,
-                tif: TimeInForce::Gtc,
-                price: px,
-                qty: QTY_SCALE,
-                client_seq: 1,
-                isolated: false,
-                margin: 0,
+                amount: 1_000 * USD_SCALE as i128,
+                nonce: 1,
             },
             &bob,
         );
-        applied.push(unit_id(&ask));
-        eng.ingest(ask).unwrap();
-        let bid = sign_unit(
+        applied.push(unit_id(&wb));
+        eng.ingest(wb).unwrap();
+        let wa = sign_unit(
             vec![applied[2]],
-            Op::Place {
+            Op::Withdraw {
                 account: acct_of(&alice),
-                market: BTC_USD,
-                side: Side::Bid,
-                typ: OrderType::Limit,
-                tif: TimeInForce::Gtc,
-                price: px,
-                qty: QTY_SCALE,
-                client_seq: 1,
-                isolated: false,
-                margin: 0,
+                amount: 2_000 * USD_SCALE as i128,
+                nonce: 1,
             },
             &alice,
         );
-        applied.push(unit_id(&bid));
-        eng.ingest(bid).unwrap();
+        applied.push(unit_id(&wa));
+        eng.ingest(wa).unwrap();
         let evidences = vec![
             evidence_from(&j1, (10_000 * USD_SCALE as i128).to_string(), false),
             evidence_from(&j2, (10_000 * USD_SCALE as i128).to_string(), false),
@@ -1418,7 +1217,7 @@ mod tests {
 
     #[test]
     fn replay_batch_same_root() {
-        let (mut eng, mut pre, applied, prev_root, evidences) = seed_trade();
+        let (mut eng, mut pre, applied, prev_root, evidences) = seed_batch();
         let mut batch = Batch::from_applied(&pre.state, &mut eng, &applied).unwrap();
         batch.deposit_evidences = evidences;
         batch.validate_against(prev_root, &mut pre).unwrap();
@@ -1426,7 +1225,7 @@ mod tests {
     }
     #[test]
     fn assertion_roots_committed_and_verified() {
-        let (mut eng, mut pre, applied, prev_root, evidences) = seed_trade();
+        let (mut eng, mut pre, applied, prev_root, evidences) = seed_batch();
         let mut batch = Batch::from_applied(&pre.state, &mut eng, &applied).unwrap();
         batch.deposit_evidences = evidences;
         let cp = &batch.checkpoint;
@@ -1437,7 +1236,6 @@ mod tests {
             &cp.units_root,
             &cp.units_set_root,
             &cp.ops_root,
-            &cp.fills_root,
         ] {
             assert_eq!(r.len(), minuend_types::OBYTE_MERKLE_ROOT_LEN);
         }
@@ -1459,7 +1257,6 @@ mod tests {
             "unit_count",
             "wit_count",
             "ops_root",
-            "fills_root",
             "frames_blob",
             "data_root",
         ] {
@@ -1470,7 +1267,7 @@ mod tests {
     #[test]
     fn tampered_assertion_roots_are_root_mismatch() {
         for field in ["trace", "wit", "count"] {
-            let (mut eng, mut pre, applied, prev_root, evidences) = seed_trade();
+            let (mut eng, mut pre, applied, prev_root, evidences) = seed_batch();
             let mut batch = Batch::from_applied(&pre.state, &mut eng, &applied).unwrap();
             batch.deposit_evidences = evidences;
             match field {
@@ -1487,8 +1284,8 @@ mod tests {
     }
 
     #[test]
-    fn mutated_fill_price_mismatches() {
-        let (mut eng, mut pre, applied, prev_root, evidences) = seed_trade();
+    fn mutated_state_root_mismatches() {
+        let (mut eng, mut pre, applied, prev_root, evidences) = seed_batch();
         let mut batch = Batch::from_applied(&pre.state, &mut eng, &applied).unwrap();
         batch.deposit_evidences = evidences;
         batch.checkpoint.state_root[0] ^= 0xff;
@@ -1499,50 +1296,8 @@ mod tests {
     }
 
     #[test]
-    fn fills_root_appends_length_sentinel() {
-        // One-fill batch (seed_trade's bid crosses the resting ask): the
-        // tree is [fill, "n:1"], so the trailing fill's right neighbor is
-        // the sentinel — no submitted integer needed.
-        let (mut eng, pre, applied, prev_root, evidences) = seed_trade();
-        let mut batch = Batch::from_applied(&pre.state, &mut eng, &applied).unwrap();
-        batch.deposit_evidences = evidences;
-        assert_eq!(batch.fills.len(), 1, "seed_trade fills exactly once");
-        let expected = obyte_merkle::root(&[batch.fills[0].clone(), "n:1".to_string()]);
-        assert_eq!(batch.checkpoint.fills_root, expected);
-        // The sentinel is not a Batch.fills element.
-        assert!(!batch.fills.iter().any(|f| f.starts_with("n:")));
-
-        // A proof of the sentinel at index 1 verifies against the posted
-        // root; the wrong length does not.
-        let tree = fills_root_elements(&batch.fills);
-        let p = obyte_merkle::proof(&tree, 1);
-        assert_eq!(p.root, batch.checkpoint.fills_root);
-        assert!(obyte_merkle::verify("n:1", &p));
-        assert!(!obyte_merkle::verify("n:2", &p));
-
-        // Replay and DA checks accept the sentinel root (they recompute
-        // through the same helper).
-        let mut pre2 = pre.clone();
-        batch
-            .validate_against(prev_root, &mut pre2)
-            .expect("sentinel root replays");
-    }
-
-    #[test]
-    fn zero_fill_batch_hashes_single_sentinel() {
-        let (mut eng, pre, _, id, ev) = one_deposit_fixture();
-        let mut batch = Batch::from_applied(&pre.state, &mut eng, &[id]).unwrap();
-        batch.deposit_evidences = vec![ev];
-        assert!(batch.fills.is_empty());
-        assert_eq!(
-            batch.checkpoint.fills_root,
-            obyte_merkle::root(&["n:0".to_string()])
-        );
-    }
-
-    #[test]
     fn merkle_and_withdraw() {
-        let (eng, _, _, _, _) = seed_trade();
+        let (eng, _, _, _, _) = seed_batch();
         let alice = acct_of(&sk(1));
         let proof = eng.state.account_proof(alice);
         assert!(verify_proof(&proof));
@@ -1574,7 +1329,7 @@ mod tests {
 
     #[test]
     fn pick_stable_winner_rules() {
-        let (mut eng, pre, applied, _, _) = seed_trade();
+        let (mut eng, pre, applied, _, _) = seed_batch();
         let batch = Batch::from_applied(&pre.state, &mut eng, &applied).unwrap();
         let a = PostedBatch {
             batch: batch.clone(),
@@ -1613,7 +1368,7 @@ mod tests {
 
     #[test]
     fn events_are_optimistic() {
-        let (eng, _, _, _, _) = seed_trade();
+        let (eng, _, _, _, _) = seed_batch();
         for e in &eng.log {
             if let minuend_exec::ExecEvent::Applied { status, .. } = e {
                 assert_eq!(*status, ExecStatus::Optimistic);
@@ -1623,34 +1378,29 @@ mod tests {
 
     #[test]
     fn optimistic_then_checkpoint() {
-        let (mut eng, mut pre, applied, prev_root, evidences) = seed_trade();
+        let (mut eng, mut pre, applied, prev_root, evidences) = seed_batch();
         let alice = acct_of(&sk(1));
         let bob = acct_of(&sk(2));
-        let qty = QTY_SCALE as i64;
         assert_eq!(
-            eng.state.accounts.get(&alice).unwrap().positions[&BTC_USD].qty,
-            qty
+            eng.state.accounts.get(&alice).unwrap().collateral,
+            8_000 * USD_SCALE as i128
         );
         assert_eq!(
-            eng.state.accounts.get(&bob).unwrap().positions[&BTC_USD].qty,
-            -qty
+            eng.state.accounts.get(&bob).unwrap().collateral,
+            9_000 * USD_SCALE as i128
         );
-        assert_eq!(
-            *eng.state.marks.get(&BTC_USD).unwrap(),
-            100_000 * PRICE_SCALE as i64
-        );
-        let fills: Vec<_> = eng
+        let applied_n = eng
             .log
             .iter()
-            .filter_map(|e| match e {
-                minuend_exec::ExecEvent::Applied { fills, status, .. } if !fills.is_empty() => {
+            .filter(|e| match e {
+                minuend_exec::ExecEvent::Applied { status, .. } => {
                     assert_eq!(*status, ExecStatus::Optimistic);
-                    Some(fills.len())
+                    true
                 }
-                _ => None,
+                _ => false,
             })
-            .collect();
-        assert_eq!(fills.iter().sum::<usize>(), 1);
+            .count();
+        assert_eq!(applied_n, 4);
         let mut batch = Batch::from_applied(&pre.state, &mut eng, &applied).unwrap();
         batch.deposit_evidences = evidences;
         batch.validate_against(prev_root, &mut pre).unwrap();
@@ -1709,7 +1459,7 @@ mod tests {
         // The validator injects aa_units ONLY from GovDeposit units the batch
         // actually carries. Strip the unit and the claimed PERP credit is no
         // longer reproducible: validate_against must fail.
-        let (mut eng, mut pre, mut applied, prev_root, mut evidences) = seed_trade();
+        let (mut eng, mut pre, mut applied, prev_root, mut evidences) = seed_batch();
         let alice = acct_of(&sk(1));
         // PERP joint paying exactly the governed asset id.
         let gj = payment_joint(
@@ -1769,7 +1519,7 @@ mod tests {
     fn tampered_aa_shard_roots_are_root_mismatch() {
         // Phase 5.2: a watcher replay must reproduce all 16 shard roots;
         // flipping one entry of the committed forest fails validation.
-        let (mut eng, mut pre, applied, prev_root, evidences) = seed_trade();
+        let (mut eng, mut pre, applied, prev_root, evidences) = seed_batch();
         let mut batch = Batch::from_applied(&pre.state, &mut eng, &applied).unwrap();
         batch.deposit_evidences = evidences;
         batch.checkpoint.aa_shard_roots[3] = "0".repeat(64);
@@ -1780,7 +1530,7 @@ mod tests {
     }
     #[test]
     fn tampered_aa_root_is_root_mismatch() {
-        let (mut eng, mut pre, applied, prev_root, evidences) = seed_trade();
+        let (mut eng, mut pre, applied, prev_root, evidences) = seed_batch();
         let mut batch = Batch::from_applied(&pre.state, &mut eng, &applied).unwrap();
         batch.deposit_evidences = evidences;
         batch.checkpoint.aa_root.push('0');
@@ -1795,7 +1545,7 @@ mod tests {
         // A proof whose declared collateral was inflated no longer hashes to
         // its own committed leaf: check_withdraw must reject it before any
         // amount check can pass.
-        let (eng, _, _, _, _) = seed_trade();
+        let (eng, _, _, _, _) = seed_batch();
         // Bind an address so the account enters the AA tree.
         let alice = acct_of(&sk(1));
         assert!(eng.state.aa_addresses.contains_key(&alice));
@@ -1808,7 +1558,7 @@ mod tests {
         };
         check_withdraw(&claim, claim.proof.root).unwrap();
 
-        let (eng2, _, _, _, _) = seed_trade();
+        let (eng2, _, _, _, _) = seed_batch();
         let alice2 = acct_of(&sk(1));
         let mut bad_proof = eng2.state.account_proof(alice2);
         bad_proof.collateral += 1; // forge one extra USD of collateral
@@ -2102,7 +1852,7 @@ mod tests {
     }
 
     /// #37-20: header counts are untrusted u64 from the batch JSON. A
-    /// truncating `as u32` wrapped silently (> 2^32 fills/units), so a
+    /// truncating `as u32` wrapped silently (> 2^32 units), so a
     /// tampered header could post a count the committed corpus does not
     /// match while still parsing. The parse must reject it.
     #[test]
@@ -2121,7 +1871,6 @@ mod tests {
         // 2^32 and 2^32-1 both matter: the boundary stays legal, one past it
         // does not (that is where the old `as u32` wrapped to 0).
         for (key, at_max, over) in [
-            ("fill_count", u32::MAX, u64::from(u32::MAX) + 1),
             ("unit_count", u32::MAX, u64::from(u32::MAX) + 1),
             ("wit_count", u32::MAX, u64::from(u32::MAX) + 1),
             ("assertion_version", u32::MAX, u64::from(u32::MAX) + 1),
@@ -2154,7 +1903,7 @@ mod tests {
         // deposits_allowed exactly like from_applied does, else a watcher's
         // replayed state diverges from the operator's committed state once
         // the batch crosses the dedup window.
-        use minuend_types::{BTC_USD as MKT, PRICE_SCALE};
+        use minuend_types::BTC_USD as MKT;
 
         let build = || -> (Engine, Engine, Vec<UnitId>, Vec<DepositEvidence>) {
             let mut eng = Engine::new();
@@ -2215,23 +1964,18 @@ mod tests {
         eng.state.height = 2100;
         rp.state.height = 2100;
 
-        // --- Batch B: one filler order; commit prunes old entries on the
+        // --- Batch B: one filler unit; commit prunes old entries on the
         // producer side (min_height 2101). ---
         let prev_b = eng.clone();
         let prev_root_b = prev_b.state.state_root();
         let f = sign_unit(
             vec![*units_a.last().unwrap()],
-            Op::Place {
-                account: acct_of(&sk(6)),
-                market: BTC_USD,
-                side: Side::Bid,
-                typ: OrderType::Limit,
-                tif: TimeInForce::Gtc,
-                price: PRICE_SCALE as i64,
-                qty: QTY_SCALE,
-                client_seq: 99,
-                isolated: false,
-                margin: 0,
+            // Always-rejected filler (Liquidate is disabled in phase 1):
+            // it changes no ledger, only the batch/height bookkeeping.
+            Op::Liquidate {
+                caller: acct_of(&sk(6)),
+                target: acct_of(&sk(1)),
+                market: MKT,
             },
             &sk(6),
         );
@@ -2327,17 +2071,12 @@ mod tests {
         let prev_root_b = prev_b.state.state_root();
         let f = sign_unit(
             vec![*units_a.last().unwrap()],
-            Op::Place {
-                account: acct_of(&sk(6)),
+            // Always-rejected filler (Liquidate is disabled in phase 1):
+            // it changes no ledger, only the batch/height bookkeeping.
+            Op::Liquidate {
+                caller: acct_of(&sk(6)),
+                target: acct_of(&sk(1)),
                 market: MKT,
-                side: Side::Bid,
-                typ: OrderType::Limit,
-                tif: TimeInForce::Gtc,
-                price: PRICE_SCALE as i64,
-                qty: QTY_SCALE,
-                client_seq: 99,
-                isolated: false,
-                margin: 0,
             },
             &sk(6),
         );
@@ -2380,7 +2119,7 @@ mod tests {
 
     #[test]
     fn frames_roundtrip_batch_equality() {
-        let (mut eng, pre, applied, prev_root, evidences) = seed_trade();
+        let (mut eng, pre, applied, prev_root, evidences) = seed_batch();
         let mut batch = Batch::from_applied(&pre.state, &mut eng, &applied).unwrap();
         batch.deposit_evidences = evidences;
         let frames = batch.frames();
@@ -2399,8 +2138,6 @@ mod tests {
         assert_eq!(rebuilt.trace, batch.trace);
         assert_eq!(rebuilt.ops, batch.ops);
         assert_eq!(rebuilt.counts, batch.counts);
-        assert_eq!(rebuilt.fills, batch.fills);
-        assert_eq!(rebuilt.fills_per_unit, batch.fills_per_unit);
         assert_eq!(rebuilt.leaf_trace, batch.leaf_trace);
         assert_eq!(rebuilt.deposit_evidences, batch.deposit_evidences);
         assert_eq!(rebuilt.checkpoint, batch.checkpoint);

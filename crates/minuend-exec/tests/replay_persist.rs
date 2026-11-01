@@ -500,11 +500,11 @@ fn failed_validate_against_does_not_persist_gov_nonce() {
     assert_eq!(eng.state.seen_gov_nonces.get(&alice).copied(), Some(5));
 
     // Corrupt the checkpoint so validation fails AFTER replaying the batch.
-    batch.checkpoint.fills_hash = [0xAA; 32];
+    batch.checkpoint.state_root = [0xAA; 32];
     let err = batch
         .validate_against(prev.state_root(), &mut validator)
         .unwrap_err();
-    assert!(matches!(err, SettleError::FillsMismatch), "got {err:?}");
+    assert!(matches!(err, SettleError::RootMismatch), "got {err:?}");
 
     // #14: validation ran on a scratch clone — the failed replay must not
     // advance the CALLER's watermark (the pre-#14 behavior mutated it).

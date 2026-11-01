@@ -207,15 +207,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "minuend-book"
-version = "0.1.0"
-dependencies = [
- "minuend-types",
- "serde",
- "thiserror",
-]
-
-[[package]]
 name = "minuend-dag"
 version = "0.1.0"
 dependencies = [
@@ -235,7 +226,6 @@ dependencies = [
  "ed25519-dalek",
  "hex",
  "minuend-account",
- "minuend-book",
  "minuend-dag",
  "minuend-settle",
  "minuend-state",
@@ -263,7 +253,6 @@ dependencies = [
  "flate2",
  "hex",
  "minuend-account",
- "minuend-book",
  "minuend-dag",
  "minuend-exec",
  "minuend-state",
@@ -282,7 +271,6 @@ dependencies = [
  "bincode",
  "hex",
  "minuend-account",
- "minuend-book",
  "minuend-types",
  "serde",
  "sha2",

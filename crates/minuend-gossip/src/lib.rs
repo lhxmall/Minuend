@@ -164,28 +164,8 @@ pub fn decode_unit(bytes: &[u8]) -> Result<Unit, GossipError> {
 /// external-price tag (ODX2 domain).
 fn decode_op(r: &mut Reader) -> Result<minuend_dag::Op, GossipError> {
     use minuend_dag::Op;
-    use minuend_types::{AccountId, MarketId, OrderId, OrderType, Side, TimeInForce};
+    use minuend_types::{AccountId, MarketId};
     Ok(match r.u8()? {
-        1 => Op::Place {
-            account: AccountId(r.arr32()?),
-            market: MarketId(r.u32()?),
-            side: Side::from_u8(r.u8()?).ok_or(GossipError::Malformed)?,
-            typ: OrderType::from_u8(r.u8()?).ok_or(GossipError::Malformed)?,
-            tif: TimeInForce::from_u8(r.u8()?).ok_or(GossipError::Malformed)?,
-            price: r.i64()?,
-            qty: r.u64()?,
-            client_seq: r.u64()?,
-            isolated: match r.u8()? {
-                0 => false,
-                1 => true,
-                _ => return Err(GossipError::Malformed),
-            },
-            margin: r.u64()?,
-        },
-        2 => Op::Cancel {
-            account: AccountId(r.arr32()?),
-            order_id: OrderId(r.arr32()?),
-        },
         3 => {
             let account = AccountId(r.arr32()?);
             let amount = r.i128()?;
@@ -512,7 +492,7 @@ mod tests {
     use super::*;
     use ed25519_dalek::SigningKey;
     use minuend_dag::{genesis_id, Op};
-    use minuend_types::{account_id_from_pubkey, AccountId, MarketId, OrderId};
+    use minuend_types::{account_id_from_pubkey, AccountId, MarketId};
 
     fn sk(n: u8) -> SigningKey {
         SigningKey::from_bytes(&[n; 32])
@@ -523,17 +503,10 @@ mod tests {
     fn signed(parents: Vec<UnitId>, secret: u8) -> Unit {
         let key = sk(secret);
         let account = account_id_from_pubkey(&key.verifying_key().to_bytes());
-        let op = Op::Place {
+        let op = Op::Withdraw {
             account,
-            market: MarketId(1),
-            side: minuend_types::Side::Bid,
-            typ: minuend_types::OrderType::Limit,
-            tif: minuend_types::TimeInForce::Gtc,
-            price: 100,
-            qty: 2,
-            client_seq: secret as u64,
-            isolated: false,
-            margin: 0,
+            amount: 2,
+            nonce: secret as u64,
         };
         minuend_dag::sign_unit(parents, op, &[secret; 32])
     }
@@ -556,22 +529,6 @@ mod tests {
         let acct = AccountId(account_id_from_pubkey(&key.verifying_key().to_bytes()).0);
         let g = vec![genesis_id()];
         let ops = vec![
-            Op::Place {
-                account: acct,
-                market: MarketId(3),
-                side: minuend_types::Side::Ask,
-                typ: minuend_types::OrderType::Market,
-                tif: minuend_types::TimeInForce::Ioc,
-                price: i64::MAX,
-                qty: 7,
-                client_seq: 42,
-                isolated: false,
-                margin: 0,
-            },
-            Op::Cancel {
-                account: acct,
-                order_id: OrderId([1; 32]),
-            },
             Op::Deposit {
                 account: acct,
                 addr: "A".repeat(128),
@@ -813,46 +770,6 @@ mod tests {
         let junk = vec![0xAB; MAX_MESSAGE_BYTES + 1];
         assert_eq!(GossipMessage::decode(&junk), Err(GossipError::Oversize));
         assert_eq!(decode_unit(&junk), Err(GossipError::Oversize));
-    }
-
-    #[test]
-    fn place_isolated_roundtrip() {
-        let key = sk(4);
-        let acct = AccountId(account_id_from_pubkey(&key.verifying_key().to_bytes()).0);
-        let op = Op::Place {
-            account: acct,
-            market: MarketId(1),
-            side: minuend_types::Side::Bid,
-            typ: minuend_types::OrderType::Limit,
-            tif: minuend_types::TimeInForce::Gtc,
-            price: 100,
-            qty: 2,
-            client_seq: 7,
-            isolated: true,
-            margin: 12_345,
-        };
-        let unit = minuend_dag::sign_unit(vec![genesis_id()], op, &[4u8; 32]);
-        let wire = unit_wire(&unit);
-        let decoded = decode_unit(&wire).unwrap();
-        match &decoded.op {
-            Op::Place {
-                isolated, margin, ..
-            } => {
-                assert!(*isolated);
-                assert_eq!(*margin, 12_345);
-            }
-            _ => panic!("expected Place"),
-        }
-        assert_eq!(decoded, unit);
-
-        // The isolated tail byte rejects values > 1. Offset: magic(4) +
-        // nparents(1) + one parent(32) + tag(1) + account(32) + market(4)
-        // + side/typ/tif(3) + price(8) + qty(8) + client_seq(8).
-        let iso_at = 4 + 1 + 32 + 1 + 32 + 4 + 3 + 8 + 8 + 8;
-        assert_eq!(wire[iso_at], 1, "isolated byte location");
-        let mut bad = wire.clone();
-        bad[iso_at] = 2;
-        assert_eq!(decode_unit(&bad), Err(GossipError::Malformed));
     }
 
     #[test]

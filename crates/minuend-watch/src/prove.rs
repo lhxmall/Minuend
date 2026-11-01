@@ -91,7 +91,6 @@ fn trace_roots(batch: &Batch) -> serde_json::Value {
         "ops_root": batch.checkpoint.ops_root,
         "units_root": batch.checkpoint.units_root,
         "units_set_root": batch.checkpoint.units_set_root,
-        "fills_root": batch.checkpoint.fills_root,
     })
 }
 

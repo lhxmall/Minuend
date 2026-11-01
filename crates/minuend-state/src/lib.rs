@@ -1,10 +1,9 @@
 pub use minuend_account::Account;
-use minuend_book::{Fill, OrderBook};
 use minuend_types::{
-    bps, genesis_params, notional_usd, sha256, AccountId, ExternalSample, FundingSourceKind,
-    Height, MarketId, MarketParams, OracleConfig, Price, ReportSample, Seq, TwapSample, UnitId,
-    Usd, BTC_USD, FUNDING_EXTERNAL_MAX_STALENESS, FUNDING_TWAP_MIN_SAMPLES, FUNDING_TWAP_WINDOW,
-    INSURANCE_ACCOUNT, INSURANCE_SEED, PRICE_SCALE, USD_SCALE,
+    genesis_params, sha256, AccountId, ExternalSample, FundingSourceKind, Height, MarketId,
+    MarketParams, OracleConfig, Price, ReportSample, Seq, TwapSample, UnitId, Usd, BTC_USD,
+    FUNDING_EXTERNAL_MAX_STALENESS, FUNDING_TWAP_MIN_SAMPLES, FUNDING_TWAP_WINDOW,
+    INSURANCE_ACCOUNT, INSURANCE_SEED, PRICE_SCALE,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 pub mod journal;
@@ -26,7 +25,6 @@ pub struct ChainState {
     pub accounts: BTreeMap<AccountId, Account>,
     /// Per-market parameters. Only BTC_USD, seeded at genesis.
     pub markets: BTreeMap<MarketId, MarketParams>,
-    pub books: BTreeMap<MarketId, OrderBook>,
     pub marks: BTreeMap<MarketId, Price>,
     /// Latest report per (market, reporter). Only bonded reporters get in
     /// (apply_report ignores everyone else).
@@ -49,7 +47,6 @@ pub struct ChainState {
     pub next_proposal_id: u64,
     pub withdrawals: BTreeMap<(AccountId, u64), Withdrawal>,
     pub seen_aa_units: HashMap<[u8; 32], Height>,
-    pub seen_client_seq: HashMap<AccountId, u64>,
     /// AA deposit events observed on-chain for the pending batch window,
     /// keyed by (unit, is_perp): a unit endorsing USDC collateral and one
     /// endorsing PERP are distinct entries. Deposit ops referencing units
@@ -162,9 +159,6 @@ pub struct MerkleProof {
     /// Open positions committed by the leaf (qty, entry_price per market);
     /// carried for the same leaf-preimage recomputation.
     pub positions: BTreeMap<MarketId, (i64, Price)>,
-    /// Escrowed isolated margin committed by the leaf; carried for the
-    /// same leaf-preimage recomputation.
-    pub isolated_margin: BTreeMap<MarketId, Usd>,
 }
 
 impl Default for ChainState {
@@ -174,8 +168,6 @@ impl Default for ChainState {
 }
 impl ChainState {
     pub fn new() -> Self {
-        let mut books = BTreeMap::new();
-        books.insert(BTC_USD, OrderBook::new(BTC_USD));
         let mut marks = BTreeMap::new();
         marks.insert(BTC_USD, 100_000 * PRICE_SCALE as i64);
         let mut accounts = BTreeMap::new();
@@ -188,11 +180,10 @@ impl ChainState {
         Self {
             withdrawals: BTreeMap::new(),
             height: 0,
-            last_unit: minuend_book_genesis(),
+            last_unit: genesis_unit(),
             seq: 0,
             accounts,
             markets,
-            books,
             marks,
             oracle_reports: BTreeMap::new(),
             oracle_bonds: BTreeMap::new(),
@@ -206,7 +197,6 @@ impl ChainState {
             last_funding_height: BTreeMap::new(),
             next_proposal_id: 1,
             seen_aa_units: HashMap::new(),
-            seen_client_seq: HashMap::new(),
             deposits_allowed: HashSet::new(),
             seen_gov_nonces: HashMap::new(),
             aa_addresses: BTreeMap::new(),
@@ -568,8 +558,8 @@ impl ChainState {
     /// Apply a bonded oracle's report for `market` and recompute the effective
     /// mark as the median of all current bonded reporters, subject to the
     /// ±10% deviation cap vs the previous mark (the first report for a market
-    /// sets the mark unconditionally). Fills no longer move the mark for
-    /// markets where any bonded reporter has spoken. Zero prices and unbonded
+    /// sets the mark unconditionally). Oracles are the only mark source.
+    /// Zero prices and unbonded
     /// reporters are ignored defensively — the exec layer pre-validates bonds.
     pub fn apply_report(
         &mut self,
@@ -733,153 +723,8 @@ impl ChainState {
         }
     }
 
-    pub fn book_mut(&mut self, market: MarketId) -> &mut OrderBook {
-        self.books
-            .entry(market)
-            .or_insert_with(|| OrderBook::new(market))
-    }
-
     pub fn account_mut(&mut self, id: AccountId) -> &mut Account {
         self.accounts.entry(id).or_insert_with(|| Account::new(id))
-    }
-
-    pub fn apply_fill_pair(&mut self, fill: &Fill) -> Result<(), minuend_account::AccountError> {
-        // Stage both account transitions before writing either one back. In
-        // particular, a maker-side overflow must not leave the taker applied.
-        let mut taker = self
-            .accounts
-            .get(&fill.taker)
-            .cloned()
-            .unwrap_or_else(|| Account::new(fill.taker));
-        taker.apply_fill(
-            fill.taker_side,
-            true,
-            fill.price,
-            fill.qty,
-            fill.market,
-            fill.taker_post,
-            fill.taker_isolated,
-        )?;
-        if fill.taker == fill.maker {
-            taker.apply_fill(
-                fill.taker_side.opposite(),
-                false,
-                fill.price,
-                fill.qty,
-                fill.market,
-                fill.maker_post,
-                fill.maker_isolated,
-            )?;
-            self.accounts.insert(fill.taker, taker);
-        } else {
-            let mut maker = self
-                .accounts
-                .get(&fill.maker)
-                .cloned()
-                .unwrap_or_else(|| Account::new(fill.maker));
-            maker.apply_fill(
-                fill.taker_side.opposite(),
-                false,
-                fill.price,
-                fill.qty,
-                fill.market,
-                fill.maker_post,
-                fill.maker_isolated,
-            )?;
-            self.accounts.insert(fill.taker, taker);
-            self.accounts.insert(fill.maker, maker);
-        }
-        // Taker fee: bps of notional debited from the taker's collateral and
-        // credited to the insurance fund — the fund's income leg, offsetting
-        // bad-debt absorption and keeper payouts. The fee flows through the
-        // same Account::apply_fill path the withdrawal-proof leaf commits.
-        // The rate is a per-market parameter.
-        // #37-16: kind 2 (ADL transfer, not a trade) pays no taker fee —
-        // the fill AA models kind 2 with fee 0, and charging here would
-        // drift honest ADL collateral off the provable identity.
-        if fill.taker != INSURANCE_ACCOUNT && fill.kind != 2 {
-            let params = self.market_params(fill.market);
-            let notional = notional_usd(fill.qty, fill.price);
-            let fee = bps(notional, params.taker_fee_bps);
-            if fee > 0 {
-                if let Some(a) = self.accounts.get_mut(&fill.taker) {
-                    a.collateral -= fee;
-                }
-                self.account_mut(INSURANCE_ACCOUNT).collateral += fee;
-            }
-        }
-        // Insurance never pays a trading loss. A party whose collateral went
-        // negative in this fill claws back from the counterparty, capped at
-        // what the counterparty can pay: a zero-sum transfer between the two
-        // fill parties only. No snapshot equity is read — only this fill's
-        // collateral deficit counts, so the amount does not depend on other
-        // positions — and insurance is never debited (it is neither clawed
-        // from nor clawed into). Whatever the claw cannot cover stays as
-        // negative collateral on the loser and is never printed.
-        for party in [fill.taker, fill.maker] {
-            if party == INSURANCE_ACCOUNT {
-                continue;
-            }
-            let counterparty = if party == fill.taker {
-                fill.maker
-            } else {
-                fill.taker
-            };
-            // Insurance never funds a user's loss.
-            if counterparty == INSURANCE_ACCOUNT {
-                continue;
-            }
-            let pay = match (self.accounts.get(&party), self.accounts.get(&counterparty)) {
-                (Some(p), Some(cp)) if p.collateral < 0 => {
-                    (-p.collateral).min(cp.collateral.max(0))
-                }
-                _ => 0,
-            };
-            if pay > 0 {
-                if let Some(a) = self.accounts.get_mut(&party) {
-                    a.collateral += pay;
-                }
-                if let Some(a) = self.accounts.get_mut(&counterparty) {
-                    a.collateral -= pay;
-                }
-            }
-        }
-        // Mark oracle guards: fills move the mark only for markets where NO
-        // bonded reporter has spoken yet (oracles are authoritative once
-        // present), the notional magnitude is >= 100 USD, and the move is within ±10%
-        // of the previous mark (first qualifying fill sets unconditionally).
-        if notional_usd(fill.qty, fill.price).abs() >= 100 * USD_SCALE as i128
-            && !self
-                .oracle_reports
-                .keys()
-                .any(|(m, o)| *m == fill.market && self.oracle_bonds.contains_key(o))
-        {
-            // Unoracled freeze: the first qualifying fill sets the mark
-            // unconditionally, but once a non-zero mark exists only a real
-            // reporter index (`last_index`) may keep it moving — otherwise
-            // every trade walks the mark ±10% with no external anchor.
-            let has_index = self
-                .last_index
-                .get(&fill.market)
-                .map(|i| *i != 0)
-                .unwrap_or(false);
-            let existing = self.marks.get(&fill.market).copied().unwrap_or(0);
-            if existing == 0 || has_index {
-                let capped = match existing {
-                    old if old != 0 => {
-                        let dev = (fill.price as i128 - old as i128).abs();
-                        if dev <= (old as i128).abs() / 10 {
-                            fill.price
-                        } else {
-                            old
-                        }
-                    }
-                    _ => fill.price,
-                };
-                self.marks.insert(fill.market, capped);
-            }
-        }
-        Ok(())
     }
 
     pub fn leaves(&self) -> Vec<[u8; 32]> {
@@ -889,8 +734,8 @@ impl ChainState {
             let withdrawn = self.withdrawn_total.get(&acct.id).copied().unwrap_or(0);
             leaves.push(account_leaf(acct, perp, withdrawn));
         }
-        for book in self.books.values() {
-            leaves.push(book_leaf(book, &self.markets));
+        for (m, p) in &self.markets {
+            leaves.push(market_leaf(*m, p));
         }
         leaves.push(meta_leaf(self));
         // Permanently-consumed deposit anchors (#24): one leaf per unit so
@@ -938,7 +783,6 @@ impl ChainState {
                 .values()
                 .map(|p| (p.market, (p.qty, p.entry_price)))
                 .collect(),
-            isolated_margin: acct.isolated_margin.clone(),
         }
     }
 
@@ -967,14 +811,6 @@ pub fn account_leaf(acct: &Account, perp: u128, withdrawn: i128) -> [u8; 32] {
         b.extend_from_slice(&p.qty.to_le_bytes());
         b.extend_from_slice(&p.entry_price.to_le_bytes());
     }
-    // Escrowed isolated margin per market (BTreeMap order): money outside
-    // `collateral` that backs isolated positions — without it the leaf
-    // would understate the account's committed assets.
-    b.extend_from_slice(&(acct.isolated_margin.len() as u32).to_le_bytes());
-    for (m, margin) in &acct.isolated_margin {
-        b.extend_from_slice(&m.0.to_le_bytes());
-        b.extend_from_slice(&margin.to_le_bytes());
-    }
     // Mirrored PERP balance: the vault AA's hex-domain leaf commits the same
     // triple (address, collateral, perp), so both trees cover PERP claims.
     b.extend_from_slice(&perp.to_le_bytes());
@@ -984,10 +820,9 @@ pub fn account_leaf(acct: &Account, perp: u128, withdrawn: i128) -> [u8; 32] {
     sha256(&b)
 }
 
-/// Fixed-width per-market params encoding committed by the book leaf:
+/// Fixed-width per-market params encoding committed by the market leaf:
 /// symbol[16] || tick le8 || im le8 || mm le8 || taker_fee le8 ||
 /// keeper_reward le8 || delisted byte — 57 bytes total.
-/// Books are created lazily only for markets that already have params.
 fn market_params_bytes(p: &MarketParams) -> [u8; 57] {
     let mut b = [0u8; 57];
     b[..16].copy_from_slice(&p.symbol);
@@ -1000,16 +835,13 @@ fn market_params_bytes(p: &MarketParams) -> [u8; 57] {
     b
 }
 
-fn book_leaf(book: &OrderBook, markets: &BTreeMap<MarketId, MarketParams>) -> [u8; 32] {
-    // Full-book commitment: every level and every live order (see
-    // OrderBook::commitment_bytes), not just best bid/ask/count — prefixed
-    // with the market's params so the root also commits governance state.
-    let p = markets
-        .get(&book.market())
-        .unwrap_or_else(|| panic!("book without params for market {}", book.market().0));
-    let mut b = Vec::with_capacity(57 + book.commitment_bytes().len());
+fn market_leaf(market: MarketId, p: &MarketParams) -> [u8; 32] {
+    // Per-market params commitment (the order book that used to ride in
+    // this leaf is gone): governance state stays covered by state_root.
+    let mut b = Vec::with_capacity(3 + 4 + 57);
+    b.extend_from_slice(b"mkt");
+    b.extend_from_slice(&market.0.to_le_bytes());
     b.extend_from_slice(&market_params_bytes(p));
-    b.extend_from_slice(&book.commitment_bytes());
     sha256(&b)
 }
 
@@ -1158,7 +990,7 @@ fn meta_leaf(state: &ChainState) -> [u8; 32] {
     sha256(&b)
 }
 
-fn minuend_book_genesis() -> UnitId {
+fn genesis_unit() -> UnitId {
     UnitId(sha256(b"minuend-mvp-1-genesis"))
 }
 
@@ -1453,34 +1285,12 @@ pub fn wit_leaves(state: &ChainState) -> Vec<String> {
             w
         ));
         for (market, pos) in &acct.positions {
-            // isolated 0/1 + the account's escrowed bucket for this market:
-            // the fill predicate needs both to recompute the proportional
-            // margin release on a close.
-            let bucket = acct.isolated_margin.get(market).copied().unwrap_or(0);
             leaves.push(format!(
-                "pos:{}:{}:{}:{}:{}:{}",
+                "pos:{}:{}:{}:{}",
                 hex::encode(id.0),
                 market.0,
                 pos.qty,
-                pos.entry_price,
-                if pos.isolated { 1 } else { 0 },
-                bucket
-            ));
-        }
-    }
-    for book in state.books.values() {
-        for o in book.live_orders() {
-            leaves.push(format!(
-                "ord:{}:{}:{}:{}:{}:{}:{}:{}:{}",
-                hex::encode(o.id.0),
-                o.market.0,
-                o.side.as_u8(),
-                o.price,
-                o.seq,
-                o.remaining,
-                hex::encode(o.account.0),
-                if o.isolated { 1 } else { 0 },
-                o.margin_left
+                pos.entry_price
             ));
         }
     }
@@ -1546,128 +1356,6 @@ mod tests {
     }
 
     #[test]
-    fn taker_fee_flows_to_insurance() {
-        let mut s = ChainState::new();
-        let taker = AccountId([9; 32]);
-        let maker = AccountId([8; 32]);
-        s.account_mut(taker)
-            .credit(1_000_000 * USD_SCALE as i128)
-            .unwrap();
-        s.account_mut(maker)
-            .credit(1_000_000 * USD_SCALE as i128)
-            .unwrap();
-        let px = 100_000 * minuend_types::PRICE_SCALE as i64;
-        let fill = Fill {
-            taker_id: minuend_types::OrderId([0u8; 32]),
-            maker_id: minuend_types::OrderId([0u8; 32]),
-            taker,
-            maker,
-            market: BTC_USD,
-            price: px,
-            qty: minuend_types::QTY_SCALE,
-            seq: 1,
-            taker_side: minuend_types::Side::Bid,
-            taker_post: 0,
-            maker_post: 0,
-            taker_isolated: false,
-            maker_isolated: false,
-            kind: 0,
-        };
-        s.apply_fill_pair(&fill).unwrap();
-        // notional = 100_000 USD → fee @5bps = 50 USD credited to insurance.
-        let ins = &s.accounts[&INSURANCE_ACCOUNT];
-        assert_eq!(ins.collateral, INSURANCE_SEED + 50 * USD_SCALE as i128);
-    }
-
-    #[test]
-    fn maker_overflow_does_not_commit_taker_fill() {
-        use minuend_account::{Account, AccountError, Position};
-
-        let mut s = ChainState::new();
-        let taker = AccountId([9; 32]);
-        let maker = AccountId([8; 32]);
-        let px = 100_000 * minuend_types::PRICE_SCALE as i64;
-        let mut maker_account = Account::new(maker);
-        maker_account.positions.insert(
-            BTC_USD,
-            Position {
-                market: BTC_USD,
-                qty: i64::MIN,
-                entry_price: px,
-                isolated: false,
-            },
-        );
-        s.accounts.insert(maker, maker_account);
-        let before = s.state_root();
-        let fill = Fill {
-            taker_id: minuend_types::OrderId([1; 32]),
-            maker_id: minuend_types::OrderId([2; 32]),
-            taker,
-            maker,
-            market: BTC_USD,
-            price: px,
-            qty: 1,
-            seq: 1,
-            taker_side: minuend_types::Side::Bid,
-            taker_post: 0,
-            maker_post: 0,
-            taker_isolated: false,
-            maker_isolated: false,
-            kind: 0,
-        };
-
-        assert_eq!(s.apply_fill_pair(&fill), Err(AccountError::Overflow));
-        assert_eq!(s.state_root(), before, "no taker or maker leg may commit");
-        assert!(!s.accounts.contains_key(&taker));
-    }
-
-    #[test]
-    fn mark_deviation_cap() {
-        let mut s = ChainState::new();
-        let taker = AccountId([9; 32]);
-        let maker = AccountId([8; 32]);
-        for id in [taker, maker] {
-            s.account_mut(id)
-                .credit(10_000_000 * USD_SCALE as i128)
-                .unwrap();
-        }
-        let mk_fill = |price| Fill {
-            taker_id: minuend_types::OrderId([0u8; 32]),
-            maker_id: minuend_types::OrderId([0u8; 32]),
-            taker,
-            maker,
-            market: BTC_USD,
-            price,
-            qty: minuend_types::QTY_SCALE,
-            seq: 1,
-            taker_side: minuend_types::Side::Bid,
-            taker_post: 0,
-            maker_post: 0,
-            taker_isolated: false,
-            maker_isolated: false,
-            kind: 0,
-        };
-        // +200% spike: rejected by the ±10% cap — mark stays at genesis.
-        // The unoracled freeze needs a reporter index for a non-zero mark to
-        // move at all; this test exercises the band itself, so seed one.
-        s.last_index
-            .insert(BTC_USD, 100_000 * minuend_types::PRICE_SCALE as i64);
-        s.apply_fill_pair(&mk_fill(300_000 * minuend_types::PRICE_SCALE as i64))
-            .unwrap();
-        assert_eq!(
-            *s.marks.get(&BTC_USD).unwrap(),
-            100_000 * minuend_types::PRICE_SCALE as i64
-        );
-        // +5% move: within the band — mark updates.
-        s.apply_fill_pair(&mk_fill(105_000 * minuend_types::PRICE_SCALE as i64))
-            .unwrap();
-        assert_eq!(
-            *s.marks.get(&BTC_USD).unwrap(),
-            105_000 * minuend_types::PRICE_SCALE as i64
-        );
-    }
-
-    #[test]
     fn funding_transfers_long_to_short_and_conserves() {
         let mut s = ChainState::new();
         let long = AccountId([9; 32]);
@@ -1679,25 +1367,19 @@ mod tests {
             .credit(1_000_000 * USD_SCALE as i128)
             .unwrap();
 
-        // Both open 1 BTC at 100_000 via a fill (spot mark = index initially).
+        // Both hold 1 BTC at 100_000 (seeded directly; there is no order
+        // book any more): long +1, short -1.
         let px = 100_000 * minuend_types::PRICE_SCALE as i64;
-        let fill = Fill {
-            taker_id: minuend_types::OrderId([0u8; 32]),
-            maker_id: minuend_types::OrderId([0u8; 32]),
-            taker: long,
-            maker: short,
-            market: BTC_USD,
-            price: px,
-            qty: minuend_types::QTY_SCALE,
-            seq: 1,
-            taker_side: minuend_types::Side::Bid,
-            taker_post: 0,
-            maker_post: 0,
-            taker_isolated: false,
-            maker_isolated: false,
-            kind: 0,
-        };
-        s.apply_fill_pair(&fill).unwrap();
+        for (id, qty) in [(long, 1i64), (short, -1i64)] {
+            s.account_mut(id).positions.insert(
+                BTC_USD,
+                minuend_account::Position {
+                    market: BTC_USD,
+                    qty: qty * minuend_types::QTY_SCALE as i64,
+                    entry_price: px,
+                },
+            );
+        }
 
         // Bonded oracles report; funding settles once >= 2 reports exist.
         // Tick 1 at spot: single report → median 100k, mark unchanged,
@@ -1728,239 +1410,6 @@ mod tests {
             "funding must conserve total collateral"
         );
     }
-    #[test]
-    fn maker_bad_debt_clamped_to_insurance() {
-        let mut s = ChainState::new();
-        let taker = AccountId([9; 32]);
-        let maker = AccountId([8; 32]);
-        s.account_mut(taker)
-            .credit(1_000_000 * USD_SCALE as i128)
-            .unwrap();
-        s.account_mut(maker)
-            .credit(50_000 * USD_SCALE as i128)
-            .unwrap();
-        // Maker is long 1 BTC @ 100k.
-        s.account_mut(maker)
-            .apply_fill(
-                minuend_types::Side::Bid,
-                false,
-                100_000 * minuend_types::PRICE_SCALE as i64,
-                minuend_types::QTY_SCALE,
-                BTC_USD,
-                0,
-                false,
-            )
-            .unwrap();
-        // Taker dumps at 10k: the maker closes with a 90k realized loss
-        // settled into only 50k of collateral → bankrupt.
-        s.marks
-            .insert(BTC_USD, 10_000 * minuend_types::PRICE_SCALE as i64);
-        let fill = Fill {
-            taker_id: minuend_types::OrderId([0u8; 32]),
-            maker_id: minuend_types::OrderId([0u8; 32]),
-            taker,
-            maker,
-            market: BTC_USD,
-            price: 10_000 * minuend_types::PRICE_SCALE as i64,
-            qty: minuend_types::QTY_SCALE,
-            seq: 1,
-            taker_side: minuend_types::Side::Bid,
-            taker_post: 0,
-            maker_post: 0,
-            taker_isolated: false,
-            maker_isolated: false,
-            kind: 0,
-        };
-        s.apply_fill_pair(&fill).unwrap();
-        // Insurance never pays: only the taker's fee lands in the fund —
-        // no `SEED + fee - 40k` debit exists any more.
-        let fee = bps(notional_usd(fill.qty, fill.price), 5);
-        assert_eq!(
-            s.accounts[&INSURANCE_ACCOUNT].collateral,
-            INSURANCE_SEED + fee
-        );
-        // The maker's 40k hole is clawed from the taker (who covers all
-        // of it): the maker lands on 0 via the claw, not via insurance,
-        // and the taker is lower by exactly min(40k, its post-pnl
-        // collateral).
-        let taker_post_pnl = 1_000_000 * USD_SCALE as i128 - fee;
-        let claw = (40_000 * USD_SCALE as i128).min(taker_post_pnl.max(0));
-        assert_eq!(
-            s.accounts[&maker].collateral,
-            -40_000 * USD_SCALE as i128 + claw
-        );
-        assert_eq!(s.accounts[&taker].collateral, taker_post_pnl - claw);
-        // Claw and fee are both internal to the trio: their sum equals the
-        // post-PnL balances plus the seed — the shortfall handling moves
-        // no sum, only the fee travels from taker to insurance.
-        assert_eq!(
-            s.accounts[&taker].collateral
-                + s.accounts[&maker].collateral
-                + s.accounts[&INSURANCE_ACCOUNT].collateral,
-            1_000_000 * USD_SCALE as i128 - 40_000 * USD_SCALE as i128 + INSURANCE_SEED
-        );
-    }
-
-    /// The fill claw reads collateral only: a cross account still holding
-    /// a position gets its negative collateral raised to 0 by the
-    /// counterparty payment (insurance untouched), while the surviving
-    /// position — still underwater at the mark — keeps its leaf. The
-    /// witness leaves do not commit upnl, so the fill dispute cannot
-    /// recompute this shape: fill_math bounces `no fraud` for a negative
-    /// expected post instead of false-verdicting the honest batch (see
-    /// minuend_dispute_fill.aa's collateral leg).
-    #[test]
-    fn maker_bad_debt_clamped_with_position() {
-        let mut s = ChainState::new();
-        let taker = AccountId([9; 32]);
-        let maker = AccountId([8; 32]);
-        s.account_mut(taker)
-            .credit(1_000_000 * USD_SCALE as i128)
-            .unwrap();
-        s.account_mut(maker)
-            .credit(50_000 * USD_SCALE as i128)
-            .unwrap();
-        // Maker is long 2 BTC @ 100k.
-        s.account_mut(maker)
-            .apply_fill(
-                minuend_types::Side::Bid,
-                false,
-                100_000 * minuend_types::PRICE_SCALE as i64,
-                2 * minuend_types::QTY_SCALE,
-                BTC_USD,
-                0,
-                false,
-            )
-            .unwrap();
-        // Taker buys 1 BTC at 10k: the maker sells half, realizing a 90k
-        // loss against 50k collateral → pre-clamp -40k, and the surviving
-        // long 1 @ 100k is worth -90k at the 10k mark (equity -130k).
-        s.marks
-            .insert(BTC_USD, 10_000 * minuend_types::PRICE_SCALE as i64);
-        let fill = Fill {
-            taker_id: minuend_types::OrderId([0u8; 32]),
-            maker_id: minuend_types::OrderId([0u8; 32]),
-            taker,
-            maker,
-            market: BTC_USD,
-            price: 10_000 * minuend_types::PRICE_SCALE as i64,
-            qty: minuend_types::QTY_SCALE,
-            seq: 1,
-            taker_side: minuend_types::Side::Bid,
-            taker_post: 0,
-            maker_post: 0,
-            taker_isolated: false,
-            maker_isolated: false,
-            kind: 0,
-        };
-        s.apply_fill_pair(&fill).unwrap();
-        // The claw covers the maker's 40k collateral hole from the taker
-        // (who can pay it); insurance moves only by the fee. No
-        // equity-based raise to 90k exists — the surviving position's
-        // -90k upnl never touches collateral.
-        let fee = bps(notional_usd(fill.qty, fill.price), 5);
-        assert_eq!(
-            s.accounts[&maker].collateral, 0,
-            "claw covered the maker's collateral hole"
-        );
-        assert_eq!(
-            s.accounts[&taker].collateral,
-            1_000_000 * USD_SCALE as i128 - fee - 40_000 * USD_SCALE as i128,
-            "the taker paid the claw"
-        );
-        assert_eq!(
-            s.accounts[&INSURANCE_ACCOUNT].collateral,
-            INSURANCE_SEED + fee,
-            "insurance untouched but for the fee"
-        );
-        let pos = s.accounts[&maker]
-            .positions
-            .get(&BTC_USD)
-            .expect("half position survives the claw");
-        assert_eq!(
-            pos.qty,
-            minuend_types::QTY_SCALE.try_into().unwrap(),
-            "half position survives the claw"
-        );
-    }
-
-    /// Neither side can cover the hole: the claw pays 0 in both
-    /// directions, so both collaterals stay negative, insurance is
-    /// untouched (only the fee credit lands), and no balance increases.
-    #[test]
-    fn claw_cannot_cover_leaves_both_negative() {
-        let mut s = ChainState::new();
-        let taker = AccountId([9; 32]);
-        let maker = AccountId([8; 32]);
-        s.account_mut(taker)
-            .credit(20_000 * USD_SCALE as i128)
-            .unwrap();
-        s.account_mut(maker)
-            .credit(2_000 * USD_SCALE as i128)
-            .unwrap();
-        // Taker is long 1 BTC @ 100k, maker is short 1 BTC @ 5k.
-        s.account_mut(taker)
-            .apply_fill(
-                minuend_types::Side::Bid,
-                true,
-                100_000 * minuend_types::PRICE_SCALE as i64,
-                minuend_types::QTY_SCALE,
-                BTC_USD,
-                0,
-                false,
-            )
-            .unwrap();
-        s.account_mut(maker)
-            .apply_fill(
-                minuend_types::Side::Ask,
-                false,
-                5_000 * minuend_types::PRICE_SCALE as i64,
-                minuend_types::QTY_SCALE,
-                BTC_USD,
-                0,
-                false,
-            )
-            .unwrap();
-        // Taker sells 1 @ 10k: taker realizes −90k (20k → −70k, fee on
-        // top), maker realizes −5k buying back (2k → −3k). Both negative.
-        s.marks
-            .insert(BTC_USD, 10_000 * minuend_types::PRICE_SCALE as i64);
-        let fill = Fill {
-            taker_id: minuend_types::OrderId([0u8; 32]),
-            maker_id: minuend_types::OrderId([0u8; 32]),
-            taker,
-            maker,
-            market: BTC_USD,
-            price: 10_000 * minuend_types::PRICE_SCALE as i64,
-            qty: minuend_types::QTY_SCALE,
-            seq: 1,
-            taker_side: minuend_types::Side::Ask,
-            taker_post: 0,
-            maker_post: 0,
-            taker_isolated: false,
-            maker_isolated: false,
-            kind: 0,
-        };
-        s.apply_fill_pair(&fill).unwrap();
-        let fee = bps(notional_usd(fill.qty, fill.price), 5);
-        // Neither collateral rose: the claw moved nothing.
-        assert_eq!(
-            s.accounts[&taker].collateral,
-            -70_000 * USD_SCALE as i128 - fee,
-            "taker stays negative — no counterparty could pay"
-        );
-        assert_eq!(
-            s.accounts[&maker].collateral,
-            -3_000 * USD_SCALE as i128,
-            "maker stays negative — no counterparty could pay"
-        );
-        // Insurance gains only the fee credit; the holes are not printed.
-        assert_eq!(
-            s.accounts[&INSURANCE_ACCOUNT].collateral,
-            INSURANCE_SEED + fee
-        );
-    }
-
     #[test]
     fn aa_proof_for_refuses_over_deep_trees() {
         // 2^16 leaves need exactly MAX_AA_TREE_DEPTH siblings; one more leaf

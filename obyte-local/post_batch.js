@@ -244,7 +244,6 @@ async function main() {
   delete header.trace;
   delete header.ops;
   delete header.counts;
-  delete header.fills;
   delete header.leaf_trace;
   delete header.deposit_evidences;
   // Multi-package: post each package unit FIRST, then the header nails the
@@ -296,11 +295,9 @@ async function main() {
     units_root: header.units_root,
     units_set_root: header.units_set_root,
     ops_root: header.ops_root,
-    fills_root: header.fills_root,
     counts_root: header.counts_root,
     unit_count: header.unit_count,
     wit_count: header.wit_count,
-    fill_count: header.fill_count,
   };
   // Optional audit anchors: the rollup AA does not gate on these, but they
   // ride the submit data for indexers/self-checks (header temp_data carries

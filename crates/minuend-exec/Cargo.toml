@@ -7,7 +7,6 @@ rust-version.workspace = true
 
 [dependencies]
 minuend-types = { workspace = true }
-minuend-book = { workspace = true }
 minuend-account = { workspace = true }
 minuend-dag = { workspace = true }
 minuend-state = { workspace = true }
