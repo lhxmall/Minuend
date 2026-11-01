@@ -90,6 +90,13 @@ pub const REPORT_PRICE_TAG: u8 = 20;
 /// (3, 4, 8, 9) are never reused.
 pub const ASSET_DEPOSIT_TAG: u8 = 18;
 pub const ASSET_WITHDRAW_TAG: u8 = 19;
+/// Lending-pool op tags (unified account E1).
+pub const CREATE_POOL_TAG: u8 = 23;
+pub const SET_CREDIT_LIMIT_TAG: u8 = 24;
+pub const POOL_DEPOSIT_TAG: u8 = 25;
+pub const POOL_WITHDRAW_TAG: u8 = 26;
+pub const BORROW_TAG: u8 = 27;
+pub const REPAY_TAG: u8 = 28;
 pub const ESCAPE_STALL_SECS: u64 = 604800;
 pub const ESCAPE_STALL_SECS_TESTNET: u64 = 3600;
 pub const BOUNCE_FEE_BASE: u64 = 10_000;

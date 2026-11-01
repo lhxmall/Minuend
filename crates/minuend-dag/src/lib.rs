@@ -1,8 +1,9 @@
 use ed25519_dalek::{Signature, VerifyingKey};
 use minuend_types::{
     account_id_from_pubkey, sha256, AccountId, AssetId, MarketId, Price, UnitId, Usd,
-    ASSET_DEPOSIT_TAG, ASSET_WITHDRAW_TAG, MAX_PARENTS, REPORT_PRICE_TAG, SLASH_ORACLE_TAG,
-    UPDATE_EXTERNAL_PRICE_TAG,
+    ASSET_DEPOSIT_TAG, ASSET_WITHDRAW_TAG, BORROW_TAG, CREATE_POOL_TAG, MAX_PARENTS,
+    POOL_DEPOSIT_TAG, POOL_WITHDRAW_TAG, REPAY_TAG, REPORT_PRICE_TAG, SET_CREDIT_LIMIT_TAG,
+    SLASH_ORACLE_TAG, UPDATE_EXTERNAL_PRICE_TAG,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -75,6 +76,44 @@ pub enum Op {
         asset: AssetId,
         price: Price,
         source_id: u8,
+    },
+    /// Open the lending pool of `asset` at a fixed per-height `rate`
+    /// (scaled by `lending::RATE_SCALE`); the creator manages it.
+    CreatePool {
+        creator: AccountId,
+        asset: AssetId,
+        rate: u64,
+    },
+    /// Pool manager sets `borrower`'s credit line in `asset` (0 removes it).
+    SetCreditLimit {
+        manager: AccountId,
+        asset: AssetId,
+        borrower: AccountId,
+        limit: u128,
+    },
+    /// LP deposit of `amount` units into the `asset` pool for shares.
+    PoolDeposit {
+        account: AccountId,
+        asset: AssetId,
+        amount: Usd,
+    },
+    /// LP withdrawal: burn `shares` of the `asset` pool for their value.
+    PoolWithdraw {
+        account: AccountId,
+        asset: AssetId,
+        shares: u128,
+    },
+    /// Borrow `amount` of `asset` from its pool into the account balance.
+    Borrow {
+        account: AccountId,
+        asset: AssetId,
+        amount: Usd,
+    },
+    /// Repay up to `amount` of the `asset` loan from the account balance.
+    Repay {
+        account: AccountId,
+        asset: AssetId,
+        amount: Usd,
     },
 }
 
@@ -240,7 +279,67 @@ fn encode_op(b: &mut Vec<u8>, op: &Op) {
             b.extend_from_slice(&price.to_le_bytes());
             b.push(*source_id);
         }
+        Op::CreatePool {
+            creator,
+            asset,
+            rate,
+        } => {
+            b.push(CREATE_POOL_TAG);
+            b.extend_from_slice(&creator.0);
+            b.extend_from_slice(&asset.0.to_le_bytes());
+            b.extend_from_slice(&rate.to_le_bytes());
+        }
+        Op::SetCreditLimit {
+            manager,
+            asset,
+            borrower,
+            limit,
+        } => {
+            b.push(SET_CREDIT_LIMIT_TAG);
+            b.extend_from_slice(&manager.0);
+            b.extend_from_slice(&asset.0.to_le_bytes());
+            b.extend_from_slice(&borrower.0);
+            b.extend_from_slice(&limit.to_le_bytes());
+        }
+        Op::PoolDeposit {
+            account,
+            asset,
+            amount,
+        } => encode_acct_asset_amount(b, POOL_DEPOSIT_TAG, account, asset, *amount),
+        Op::PoolWithdraw {
+            account,
+            asset,
+            shares,
+        } => {
+            b.push(POOL_WITHDRAW_TAG);
+            b.extend_from_slice(&account.0);
+            b.extend_from_slice(&asset.0.to_le_bytes());
+            b.extend_from_slice(&shares.to_le_bytes());
+        }
+        Op::Borrow {
+            account,
+            asset,
+            amount,
+        } => encode_acct_asset_amount(b, BORROW_TAG, account, asset, *amount),
+        Op::Repay {
+            account,
+            asset,
+            amount,
+        } => encode_acct_asset_amount(b, REPAY_TAG, account, asset, *amount),
     }
+}
+
+fn encode_acct_asset_amount(
+    b: &mut Vec<u8>,
+    tag: u8,
+    account: &AccountId,
+    asset: &AssetId,
+    amount: Usd,
+) {
+    b.push(tag);
+    b.extend_from_slice(&account.0);
+    b.extend_from_slice(&asset.0.to_le_bytes());
+    b.extend_from_slice(&amount.to_le_bytes());
 }
 
 pub fn unit_id(unit: &Unit) -> UnitId {
@@ -311,6 +410,12 @@ fn account_matches(unit: &Unit) -> bool {
         Op::ReportPrice { oracle, .. } => *oracle == expected,
         Op::CreateProposal { creator, .. } => *creator == expected,
         Op::Vote { voter, .. } => *voter == expected,
+        Op::CreatePool { creator, .. } => *creator == expected,
+        Op::SetCreditLimit { manager, .. } => *manager == expected,
+        Op::PoolDeposit { account, .. }
+        | Op::PoolWithdraw { account, .. }
+        | Op::Borrow { account, .. }
+        | Op::Repay { account, .. } => *account == expected,
     }
 }
 

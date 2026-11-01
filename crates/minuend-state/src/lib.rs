@@ -7,8 +7,11 @@ use minuend_types::{
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 pub mod journal;
+pub mod lending;
 pub mod obyte_merkle;
 pub mod persist;
+mod risk;
+pub use lending::{Loan, Pool};
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Withdrawal {
     pub asset: AssetId,
@@ -101,6 +104,16 @@ pub struct ChainState {
     /// Genesis: 0 = collateral (Obyte base), 1 = PERP. Committed as one
     /// `ast` leaf per asset in `leaves`.
     pub assets: BTreeMap<AssetId, AssetInfo>,
+    // -----------------------------------------------------------------------
+    // Lending pools (unified account E1), see `lending.rs`.
+    /// One pool per asset.
+    pub pools: BTreeMap<AssetId, Pool>,
+    /// Open loans per (borrower, asset).
+    pub loans: BTreeMap<(AccountId, AssetId), Loan>,
+    /// LP shares per (provider, asset).
+    pub lp_shares: BTreeMap<(AccountId, AssetId), u128>,
+    /// Credit line per (borrower, asset), set by the pool manager.
+    pub credit_limits: BTreeMap<(AccountId, AssetId), u128>,
 }
 
 /// An open governance proposal. `deadline_seq` and the quorum denominator
@@ -141,6 +154,33 @@ pub enum StateError {
     SlashNotEligible,
     #[error("not found")]
     NotFound,
+    #[error("insufficient")]
+    Insufficient,
+    #[error("already exists")]
+    Exists,
+    #[error("not the manager")]
+    NotManager,
+    #[error("credit limit exceeded")]
+    LimitExceeded,
+    #[error("too many entries")]
+    TooMany,
+    #[error("would leave the account unhealthy")]
+    Unhealthy,
+    #[error("overflow")]
+    Overflow,
+    #[error("invalid")]
+    Invalid,
+}
+
+impl From<minuend_account::AccountError> for StateError {
+    fn from(e: minuend_account::AccountError) -> Self {
+        use minuend_account::AccountError as A;
+        match e {
+            A::Insufficient | A::NonPositive => StateError::Insufficient,
+            A::Overflow | A::QtyTooLarge => StateError::Overflow,
+            A::TooManyAssets => StateError::TooMany,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -206,6 +246,10 @@ impl ChainState {
             oracle_slash_nonce: 0,
             consumed_deposits: HashSet::new(),
             assets: genesis_assets(),
+            pools: BTreeMap::new(),
+            loans: BTreeMap::new(),
+            lp_shares: BTreeMap::new(),
+            credit_limits: BTreeMap::new(),
         }
     }
     /// General window prune (new path, activation-gated). Legacy wrappers below.
@@ -616,6 +660,11 @@ impl ChainState {
         leaves.push(meta_leaf(self));
         for (id, info) in &self.assets {
             leaves.push(asset_leaf(*id, info));
+        }
+        // Lending books: the state root commits the very strings the
+        // witness tree carries, so the two can never disagree.
+        for w in self.lending_wit_leaves() {
+            leaves.push(sha256(w.as_bytes()));
         }
         // Permanently-consumed deposit anchors (#24): one leaf per unit so
         // a replayed credit changes state_root. Sorted for a deterministic
@@ -1277,6 +1326,18 @@ pub fn wit_leaves(state: &ChainState) -> Vec<String> {
     for (asset, price) in &state.prices {
         leaves.push(format!("px:{}:{}", asset.0, price));
     }
+    // Per-asset risk settings health reads: ast:{asset}:{decimals}:
+    // {collateral weight bps} (0 for non-collateral). A health / haircut
+    // predicate recomputes Σ bal × px × weight from bal/px/ast leaves.
+    for (asset, info) in &state.assets {
+        leaves.push(format!(
+            "ast:{}:{}:{}",
+            asset.0,
+            info.decimals,
+            info.collateral_weight_bps()
+        ));
+    }
+    leaves.extend(state.lending_wit_leaves());
     leaves.sort();
     if leaves.is_empty() {
         leaves.push(minuend_types::WIT_EMPTY_ELEMENT.to_string());

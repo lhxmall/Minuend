@@ -451,6 +451,55 @@ impl Engine {
                 let caller_seq = self.state.seq;
                 self.update_external_price(*source, *asset, *price, *source_id, caller_seq)
             }
+            Op::CreatePool {
+                creator,
+                asset,
+                rate,
+            } => self
+                .state
+                .apply_create_pool(*creator, *asset, *rate)
+                .map_err(map_state),
+            Op::SetCreditLimit {
+                manager,
+                asset,
+                borrower,
+                limit,
+            } => self
+                .state
+                .apply_set_credit_limit(*manager, *asset, *borrower, *limit)
+                .map_err(map_state),
+            Op::PoolDeposit {
+                account,
+                asset,
+                amount,
+            } => self
+                .state
+                .apply_pool_deposit(*account, *asset, *amount)
+                .map_err(map_state),
+            Op::PoolWithdraw {
+                account,
+                asset,
+                shares,
+            } => self
+                .state
+                .apply_pool_withdraw(*account, *asset, *shares)
+                .map_err(map_state),
+            Op::Borrow {
+                account,
+                asset,
+                amount,
+            } => self
+                .state
+                .apply_borrow(*account, *asset, *amount)
+                .map_err(map_state),
+            Op::Repay {
+                account,
+                asset,
+                amount,
+            } => self
+                .state
+                .apply_repay(*account, *asset, *amount)
+                .map_err(map_state),
         }
     }
 
@@ -588,11 +637,8 @@ impl Engine {
         } else {
             acct.debit_asset(asset, amount).map_err(map_acct)?;
         }
-        // Lending debt (E1) and venue liabilities (E2) join here.
-        if !acct
-            .health(&self.state.prices, &self.state.assets, 0)
-            .is_healthy()
-        {
+        // Lending debt (E1) and venue liabilities (E2) count too.
+        if !self.state.health_of(&acct).is_healthy() {
             return Err(RejectReason::Risk);
         }
         self.state.accounts.insert(account, acct);
@@ -856,6 +902,14 @@ fn map_state(e: minuend_state::StateError) -> RejectReason {
         minuend_state::StateError::Unbonding => RejectReason::Unbonding,
         minuend_state::StateError::SlashNotEligible => RejectReason::SlashNotEligible,
         minuend_state::StateError::NotFound => RejectReason::NotFound,
+        minuend_state::StateError::Insufficient => RejectReason::Insufficient,
+        minuend_state::StateError::NotManager => RejectReason::BadAccount,
+        minuend_state::StateError::Exists
+        | minuend_state::StateError::LimitExceeded
+        | minuend_state::StateError::TooMany
+        | minuend_state::StateError::Unhealthy
+        | minuend_state::StateError::Overflow
+        | minuend_state::StateError::Invalid => RejectReason::Risk,
     }
 }
 
@@ -2167,5 +2221,153 @@ mod tests {
             })
         ));
         assert!(eng2.state.external_price_ring.is_empty());
+    }
+    /// Lending through signed ops: LP funds the pool, the manager grants a
+    /// line, the borrower borrows, and the loan then blocks a collateral
+    /// withdrawal that would leave the account unhealthy. Rejected lending
+    /// ops leave the witness tree untouched (apply_one debug-asserts it).
+    #[test]
+    fn lending_ops_end_to_end_and_withdraw_counts_debt() {
+        use minuend_types::{COLLATERAL_ASSET as A0, PRICE_SCALE};
+        let mut eng = Engine::new();
+        allow_all(&mut eng);
+        eng.state.prices.insert(A0, PRICE_SCALE as i64);
+        // 50% haircut: 1 unit of collateral backs 0.5 units of debt.
+        eng.state.assets.get_mut(&A0).unwrap().haircut_bps = 5_000;
+        let (lp, bob) = (sk(1), sk(2));
+        let d1 = deposit(vec![genesis_id()], &lp, 1_000, 1);
+        let d2 = deposit(vec![unit_id(&d1)], &bob, 100, 2);
+        let mut parent = unit_id(&d2);
+        eng.ingest(d1).unwrap();
+        eng.ingest(d2).unwrap();
+        let mut run = |eng: &mut Engine, op: Op, who: &[u8; 32]| -> ExecEvent {
+            let u = sign_unit(vec![parent], op, who);
+            parent = unit_id(&u);
+            eng.ingest(u).unwrap().pop().unwrap()
+        };
+        let (a_lp, a_bob) = (acct_of(&lp), acct_of(&bob));
+        let ok = |e: &ExecEvent| matches!(e, ExecEvent::Applied { .. });
+        assert!(ok(&run(
+            &mut eng,
+            Op::CreatePool {
+                creator: a_lp,
+                asset: A0,
+                rate: 0
+            },
+            &lp
+        )));
+        assert!(ok(&run(
+            &mut eng,
+            Op::PoolDeposit {
+                account: a_lp,
+                asset: A0,
+                amount: 1_000
+            },
+            &lp
+        )));
+        // No line yet: rejected.
+        let e = run(
+            &mut eng,
+            Op::Borrow {
+                account: a_bob,
+                asset: A0,
+                amount: 10,
+            },
+            &bob,
+        );
+        assert!(matches!(
+            e,
+            ExecEvent::Rejected {
+                reason: RejectReason::Risk,
+                ..
+            }
+        ));
+        // Only the manager sets lines.
+        let e = run(
+            &mut eng,
+            Op::SetCreditLimit {
+                manager: a_bob,
+                asset: A0,
+                borrower: a_bob,
+                limit: 1_000,
+            },
+            &bob,
+        );
+        assert!(matches!(
+            e,
+            ExecEvent::Rejected {
+                reason: RejectReason::BadAccount,
+                ..
+            }
+        ));
+        assert!(ok(&run(
+            &mut eng,
+            Op::SetCreditLimit {
+                manager: a_lp,
+                asset: A0,
+                borrower: a_bob,
+                limit: 1_000
+            },
+            &lp
+        )));
+        assert!(ok(&run(
+            &mut eng,
+            Op::Borrow {
+                account: a_bob,
+                asset: A0,
+                amount: 80
+            },
+            &bob
+        )));
+        // 180 units back 90 USD against 80 debt: withdrawing 21 leaves
+        // 159 × 0.5 = 79.5 < 80 → refused; 20 is exactly at the line.
+        let e = run(
+            &mut eng,
+            Op::AssetWithdraw {
+                account: a_bob,
+                asset: A0,
+                amount: 21,
+                nonce: 1,
+            },
+            &bob,
+        );
+        assert!(matches!(
+            e,
+            ExecEvent::Rejected {
+                reason: RejectReason::Risk,
+                ..
+            }
+        ));
+        assert!(ok(&run(
+            &mut eng,
+            Op::AssetWithdraw {
+                account: a_bob,
+                asset: A0,
+                amount: 20,
+                nonce: 2
+            },
+            &bob
+        )));
+        assert!(ok(&run(
+            &mut eng,
+            Op::Repay {
+                account: a_bob,
+                asset: A0,
+                amount: 80
+            },
+            &bob
+        )));
+        assert!(eng.state.loans.is_empty());
+        assert!(ok(&run(
+            &mut eng,
+            Op::PoolWithdraw {
+                account: a_lp,
+                asset: A0,
+                shares: 1_000
+            },
+            &lp
+        )));
+        assert_eq!(eng.state.accounts[&a_lp].collateral(), 1_000);
+        assert_eq!(eng.state.accounts[&a_bob].collateral(), 80);
     }
 }

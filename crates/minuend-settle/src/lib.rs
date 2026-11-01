@@ -235,6 +235,44 @@ pub fn ops_element(unit_hex: &str, op: &minuend_dag::Op) -> String {
                 market.0
             )
         }
+        // Lending (E1): the F3 pool-books predicate parses these.
+        CreatePool {
+            creator,
+            asset,
+            rate,
+        } => format!("pc:{}:{}:{}", hex::encode(creator.0), asset.0, rate),
+        SetCreditLimit {
+            manager,
+            asset,
+            borrower,
+            limit,
+        } => format!(
+            "pl:{}:{}:{}:{}",
+            hex::encode(manager.0),
+            asset.0,
+            hex::encode(borrower.0),
+            limit
+        ),
+        PoolDeposit {
+            account,
+            asset,
+            amount,
+        } => format!("pd:{}:{}:{}", hex::encode(account.0), asset.0, amount),
+        PoolWithdraw {
+            account,
+            asset,
+            shares,
+        } => format!("pw:{}:{}:{}", hex::encode(account.0), asset.0, shares),
+        Borrow {
+            account,
+            asset,
+            amount,
+        } => format!("b:{}:{}:{}", hex::encode(account.0), asset.0, amount),
+        Repay {
+            account,
+            asset,
+            amount,
+        } => format!("r:{}:{}:{}", hex::encode(account.0), asset.0, amount),
         _ => format!("x:{unit_hex}"),
     }
 }
@@ -2324,6 +2362,93 @@ mod tests {
         let row = format!("bal:{}:1:5000:0", hex::encode(acct_of(&sk(9)).0));
         assert!(post.contains(&row), "released bond missing from wit leaves");
         let _ = batch_a;
+    }
+
+    /// Lending ops replay to the producer's roots, carry their own
+    /// descriptors, and a rejected borrow is committed as `R:`.
+    #[test]
+    fn lending_batch_replays_and_labels_ops() {
+        use minuend_types::PRICE_SCALE;
+        let mut eng = Engine::new();
+        eng.state
+            .prices
+            .insert(COLLATERAL_ASSET, PRICE_SCALE as i64);
+        let (lp, bob) = (sk(1), sk(2));
+        let (a_lp, a_bob) = (acct_of(&lp), acct_of(&bob));
+        // Balances seeded directly: deposits would need AA evidence.
+        for a in [a_lp, a_bob] {
+            eng.state.account_mut(a).credit(1_000).unwrap();
+        }
+        let pre = eng.clone();
+        let mut parent = genesis_id();
+        let mut ids = Vec::new();
+        let ops: Vec<(Op, [u8; 32])> = vec![
+            (
+                Op::CreatePool {
+                    creator: a_lp,
+                    asset: COLLATERAL_ASSET,
+                    rate: 5,
+                },
+                lp,
+            ),
+            (
+                Op::PoolDeposit {
+                    account: a_lp,
+                    asset: COLLATERAL_ASSET,
+                    amount: 600,
+                },
+                lp,
+            ),
+            (
+                Op::SetCreditLimit {
+                    manager: a_lp,
+                    asset: COLLATERAL_ASSET,
+                    borrower: a_bob,
+                    limit: 300,
+                },
+                lp,
+            ),
+            (
+                Op::Borrow {
+                    account: a_bob,
+                    asset: COLLATERAL_ASSET,
+                    amount: 300,
+                },
+                bob,
+            ),
+            (
+                Op::Borrow {
+                    account: a_bob,
+                    asset: COLLATERAL_ASSET,
+                    amount: 1,
+                },
+                bob,
+            ),
+        ];
+        for (op, who) in ops {
+            let u = sign_unit(vec![parent], op, &who);
+            parent = unit_id(&u);
+            ids.push(parent);
+            eng.ingest(u).unwrap();
+        }
+        let prev_root = pre.state.state_root();
+        let batch = Batch::from_applied(&pre.state, &mut eng, &ids).unwrap();
+        let bx = hex::encode(a_bob.0);
+        assert_eq!(batch.ops[3], format!("b:{bx}:0:300"));
+        assert_eq!(batch.ops[4], format!("R:{}", hex::encode(ids[4].0)));
+        assert!(batch.ops[0].starts_with("pc:") && batch.ops[1].starts_with("pd:"));
+        let mut rp = pre.clone();
+        batch.validate_against(prev_root, &mut rp).unwrap();
+        assert_eq!(rp.state.state_root(), eng.state.state_root());
+        assert_eq!(rp.state.loans[&(a_bob, COLLATERAL_ASSET)].debt, 300);
+        // A tampered descriptor (a rejected op claimed as applied) fails.
+        let mut liar = batch.clone();
+        liar.ops[4] = format!("b:{bx}:0:1");
+        liar.checkpoint.ops_root = minuend_state::obyte_merkle::root(&liar.ops);
+        assert_eq!(
+            liar.validate_against(prev_root, &mut pre.clone()),
+            Err(SettleError::RootMismatch)
+        );
     }
 
     #[test]

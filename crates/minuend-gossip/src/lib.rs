@@ -237,6 +237,37 @@ fn decode_op(r: &mut Reader) -> Result<minuend_dag::Op, GossipError> {
             price: r.i64()?,
             source_id: r.u8()?,
         },
+        minuend_types::CREATE_POOL_TAG => Op::CreatePool {
+            creator: AccountId(r.arr32()?),
+            asset: AssetId(r.u32()?),
+            rate: r.u64()?,
+        },
+        minuend_types::SET_CREDIT_LIMIT_TAG => Op::SetCreditLimit {
+            manager: AccountId(r.arr32()?),
+            asset: AssetId(r.u32()?),
+            borrower: AccountId(r.arr32()?),
+            limit: r.u128()?,
+        },
+        minuend_types::POOL_DEPOSIT_TAG => Op::PoolDeposit {
+            account: AccountId(r.arr32()?),
+            asset: AssetId(r.u32()?),
+            amount: r.i128()?,
+        },
+        minuend_types::POOL_WITHDRAW_TAG => Op::PoolWithdraw {
+            account: AccountId(r.arr32()?),
+            asset: AssetId(r.u32()?),
+            shares: r.u128()?,
+        },
+        minuend_types::BORROW_TAG => Op::Borrow {
+            account: AccountId(r.arr32()?),
+            asset: AssetId(r.u32()?),
+            amount: r.i128()?,
+        },
+        minuend_types::REPAY_TAG => Op::Repay {
+            account: AccountId(r.arr32()?),
+            asset: AssetId(r.u32()?),
+            amount: r.i128()?,
+        },
         _ => return Err(GossipError::Malformed),
     })
 }
@@ -283,6 +314,11 @@ impl<'a> Reader<'a> {
         let mut a = [0u8; 8];
         a.copy_from_slice(self.take(8)?);
         Ok(i64::from_le_bytes(a))
+    }
+    fn u128(&mut self) -> Result<u128, GossipError> {
+        let mut a = [0u8; 16];
+        a.copy_from_slice(self.take(16)?);
+        Ok(u128::from_le_bytes(a))
     }
     fn i128(&mut self) -> Result<i128, GossipError> {
         let mut a = [0u8; 16];
@@ -565,6 +601,37 @@ mod tests {
             },
             Op::StakeOracle { account: acct },
             Op::UnstakeOracle { account: acct },
+            Op::CreatePool {
+                creator: acct,
+                asset: minuend_types::AssetId(3),
+                rate: u64::MAX,
+            },
+            Op::SetCreditLimit {
+                manager: acct,
+                asset: minuend_types::AssetId(0),
+                borrower: AccountId([5; 32]),
+                limit: u128::MAX,
+            },
+            Op::PoolDeposit {
+                account: acct,
+                asset: minuend_types::AssetId(0),
+                amount: -1,
+            },
+            Op::PoolWithdraw {
+                account: acct,
+                asset: minuend_types::AssetId(0),
+                shares: u128::MAX - 1,
+            },
+            Op::Borrow {
+                account: acct,
+                asset: minuend_types::AssetId(2),
+                amount: i128::MIN,
+            },
+            Op::Repay {
+                account: acct,
+                asset: minuend_types::AssetId(2),
+                amount: 77,
+            },
             Op::SlashOracle {
                 challenger: acct,
                 target: AccountId([9; 32]),
