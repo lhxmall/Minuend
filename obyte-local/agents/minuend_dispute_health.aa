@@ -16,6 +16,10 @@
 	//       as every risk AA ($head); the account is the op's (t: sender);
 	//       the tree is the post wit at k; interest settles at h - 1.
 	//     mode 'end' (F5): acct; the tree is wit_root_h; interest at h.
+	//     mode 'liq': the target of the applied L: at k
+	//       (L:{caller}:{target}:...), walked over the PRE tree at k;
+	//       interest at h - 1; fraud when it was healthy (not
+	//       liquidatable): the engine only liquidates unhealthy accounts.
 	//     mode 'trig' (H14): acct, pre_wit + pre_proof (trace n-1, where
 	//       the user triggers run), tg + tg_proof (the trigger row
 	//       tg:{acct}:{id}:{below}:... there) and tg1 (its key in
@@ -185,7 +189,8 @@
 				init: "{
 					$end = trigger.data.mode == 'end';
 					$tr = trigger.data.mode == 'trig';
-					if (!$end AND !$tr AND trigger.data.mode != 'op') bounce('bad mode');
+					$lq = trigger.data.mode == 'liq';
+					if (!$end AND !$tr AND !$lq AND trigger.data.mode != 'op') bounce('bad mode');
 					if ($end OR $tr){
 						$r = trigger.data.rollup;
 						if (typeof($r) != 'string' OR length($r) != 32 OR !is_valid_address($r))
@@ -202,11 +207,14 @@
 					if ($tr AND (!$in(trigger.data.pre_wit, trigger.data.pre_proof, var[trigger.data.rollup]['trace_root_' || trigger.data.height])
 						OR trigger.data.pre_proof.index != var[trigger.data.rollup]['unit_count_' || trigger.data.height] - 1))
 						bounce('bad pre proof');
-					$wit = $end ? var[trigger.data.rollup]['wit_root_' || trigger.data.height] : ($tr ? trigger.data.pre_wit : trigger.data.post_wit);
+					// liq: the target of the applied L: at k, walked over the
+					// pre tree at k (where the engine judged it liquidatable).
+					$wit = $end ? var[trigger.data.rollup]['wit_root_' || trigger.data.height] : (($tr OR $lq) ? trigger.data.pre_wit : trigger.data.post_wit);
 					$op = trigger.data.op;
 					$acct = ($end OR $tr) ? trigger.data.acct
+						: ($lq ? (starts_with($op, 'L:') ? substring($op, 67, 64) : '')
 						: ((starts_with($op, 'w:') OR starts_with($op, 'b:') OR starts_with($op, 't:')) ? substring($op, 2, 64)
-						: ((starts_with($op, 'pd:') OR starts_with($op, 'eb:')) ? substring($op, 3, 64) : ''));
+						: ((starts_with($op, 'pd:') OR starts_with($op, 'eb:')) ? substring($op, 3, 64) : '')));
 					if (typeof($acct) != 'string' OR length($acct) != 64) bounce('no fraud');
 					if (!$in(trigger.data.left, trigger.data.left_proof, $wit) OR trigger.data.left >= ('bal:' || $acct || ':')) bounce('bad left');
 					// tg:{acct}:{id}:{below}:{kind}:{a}:{b}:{c}
@@ -226,7 +234,7 @@
 							$c = trigger.address;
 							var['r_' || $c] = trigger.data.rollup;
 							var['h_' || $c] = trigger.data.height;
-							var['m_' || $c] = $end ? 2 : ($tr ? 3 : 1);
+							var['m_' || $c] = $end ? 2 : ($tr ? 3 : ($lq ? 4 : 1));
 							var['b_' || $c] = $below;
 							var['z_' || $c] = ($tr AND $t1 == '') ? 1 : 0;
 							var['k_' || $c] = 0;
@@ -298,8 +306,11 @@
 						$q1 = $p1 % 10000000000;
 						$fire = var['k_' || $c] AND (var['u_' || $c] OR ($lv != '0' AND ($p2 >= 10000000000 OR $x2 < $q2
 							OR ($x2 == $q2 AND ($x1 < $q1 OR ($x1 == $q1 AND 0 + substring($X, 20, 10) < $p0 % 10000000000))))));
-						if (!(var['m_' || $c] == 3 ? (($fire AND var['z_' || $c] == 0) OR (!$fire AND var['z_' || $c] == 1))
-							: ((var['u_' || $c] OR $lt($cv, $lv)) AND (var['m_' || $c] != 2 OR var['x_' || $c]))))
+						// liq (m 4): fraud when the target was healthy.
+						$bad = var['u_' || $c] OR $lt($cv, $lv);
+						$m = var['m_' || $c];
+						if (!($m == 3 ? (($fire AND var['z_' || $c] == 0) OR (!$fire AND var['z_' || $c] == 1))
+							: ($m == 4 ? !$bad : ($bad AND ($m != 2 OR var['x_' || $c])))))
 							bounce('no fraud');
 						if (typeof(trigger.data.risk) != 'string' OR length(trigger.data.risk) != 32 OR !is_valid_address(trigger.data.risk))
 							bounce('bad risk');

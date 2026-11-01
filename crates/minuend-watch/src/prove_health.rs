@@ -277,6 +277,46 @@ pub fn health_proof(
     w.unhealthy().then_some(p)
 }
 
+/// The target of an applied `L:{caller}:{target}:...` (the AA's
+/// `substring($op, 67, 64)`).
+pub fn liq_target(op: &str) -> Option<&str> {
+    let t = op.strip_prefix("L:")?;
+    if t.as_bytes().get(64) != Some(&b':') {
+        return None;
+    }
+    t.get(65..129)
+}
+
+/// H18 claim for the applied `L:` at `k`: the walk of its target over the
+/// posted PRE tree at `k` (where the engine judged it liquidatable),
+/// interest at h − 1.
+pub fn liq_target_claim(
+    batch: &Batch,
+    k: usize,
+    op: &str,
+    pre: &[String],
+) -> Option<(BuiltProof, Walk)> {
+    let acct = liq_target(op)?;
+    let w = health_walk(pre, acct, batch.checkpoint.height.checked_sub(1)?)?;
+    let mut open = header(batch, k, op, pre)?;
+    open.insert("mode".into(), "liq".into());
+    Some((claim(open, pre, &w), w))
+}
+
+/// H18: an applied liquidation whose target was healthy (the engine only
+/// liquidates an account with `health < 0` or an unpriced debt).
+pub fn liq_target_proof(
+    batch: &Batch,
+    k: usize,
+    op: &str,
+    replay_pre: &[String],
+) -> Option<BuiltProof> {
+    liq_target(op)?;
+    let pre = posted_pre(batch, k, replay_pre);
+    let (p, w) = liq_target_claim(batch, k, op, &pre)?;
+    (!w.unhealthy()).then_some(p)
+}
+
 /// F5 claim: the end-of-height tree `end` (committed as wit_root_h) has
 /// `acct` walked at height `h`. The pass nets every borrower every height
 /// (minuend-state trigger.rs), so no reported count (`trg:`) is needed.
@@ -473,6 +513,15 @@ mod tests {
     }
 
     /// Out-of-range inputs give no walk (no verdict either way).
+    #[test]
+    fn liq_target_reads_the_second_account() {
+        let (c, t) = ("c".repeat(64), "t".repeat(64));
+        assert_eq!(liq_target(&format!("L:{c}:{t}:0:1:5")), Some(t.as_str()));
+        assert_eq!(liq_target(&format!("R:{c}:{t}:0:1:5")), None);
+        assert_eq!(liq_target(&format!("L:{c}x{t}:0:1:5")), None);
+        assert_eq!(liq_target(&format!("L:{c}:abc")), None);
+    }
+
     #[test]
     fn out_of_range_gives_no_walk() {
         let a = "ef".repeat(32);

@@ -89,6 +89,10 @@ pub fn build_proof(
         if let Some(p) = crate::prove_health::health_proof(batch, k, &op, &pre_leaves) {
             return Some(p);
         }
+        // H18: a liquidation whose target was healthy before it.
+        if let Some(p) = crate::prove_health::liq_target_proof(batch, k, &op, &pre_leaves) {
+            return Some(p);
+        }
         // H7: the op's rows add up, but the step changed another row.
         let pre = crate::prove_risk::posted_pre(batch, k, &pre_leaves);
         if let Some(p) = crate::prove_frame::frame_proof(batch, k, &op, &pre) {

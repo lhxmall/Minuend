@@ -197,7 +197,7 @@
 						bounce('bad leaf proof');
 					$pg = split($po, ':');
 					$rate = $po == '' ? '0' : $pg[5];
-					$dh = (var[$hl]['m_' || $c] == 1 ? var[$hl]['h_' || $c] - 1 : var[$hl]['h_' || $c]) - $cut($cut($t));
+					$dh = (var[$hl]['m_' || $c] % 3 == 1 ? var[$hl]['h_' || $c] - 1 : var[$hl]['h_' || $c]) - $cut($cut($t));
 					$mag = $f0($cut($t));
 					if (!$num($mag) OR length($rate) > 7 OR $dh < 0 OR $dh > 9999999 OR length($mag) + length($rate) + length($dh || '') > 38)
 						bounce('out of range');

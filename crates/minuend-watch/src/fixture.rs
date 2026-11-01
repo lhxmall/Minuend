@@ -2061,8 +2061,38 @@ fn liq_scenarios_on(c: Chain, tag: &str) -> Vec<Scenario> {
                 false,
             ));
         }
+        // H18: the target was unhealthy before the op (honest: bounce).
+        let (p, w) = crate::prove_health::liq_target_claim(&b, k, &op, &pre).unwrap();
+        assert!(w.unhealthy(), "honest {tag} target");
+        out.push(Scenario::new(
+            &format!("H18 honest {tag} liquidation of an unhealthy target"),
+            &b,
+            p,
+            false,
+        ));
         let (cl, tg, d, s, _) = crate::prove_liq::liq_fields(&op).unwrap();
         let (cl, tg, d, s) = (cl.to_string(), tg.to_string(), d.to_string(), s.to_string());
+        if tag == "purchase" {
+            // H18 lie: the pre tree at k still holds PERP's 50% haircut, so
+            // al (1000 PERP of collateral against ~900 owed) was healthy
+            // and the purchase took collateral from a healthy account.
+            let ak = format!("ast:{s}:");
+            let row = minuend_settle::frame::row_of(&b.leaf_trace[k - 1], &ak).to_string();
+            let f: Vec<&str> = row[ak.len()..].split(':').collect();
+            assert_eq!(f[1], "4000", "PERP weight at 60% haircut");
+            let mut liar = b.clone();
+            tamper_leaf(&mut liar, k - 1, &ak, format!("{ak}{}:5000", f[0]));
+            let lpre = liar.leaf_trace[k - 1].clone();
+            let p = crate::prove_health::liq_target_proof(&liar, k, &op, &lpre)
+                .expect("H18 healthy target");
+            assert_eq!(p.pred, "health");
+            out.push(Scenario::new(
+                &format!("H18 {tag} liquidation of a healthy target"),
+                &liar,
+                p,
+                true,
+            ));
+        }
         let pk = format!("pool:{d}:");
         // (name, expected pred, row, field, delta)
         let lies: Vec<(String, &str, String, usize, i128)> = if tag == "netting" {
@@ -2862,14 +2892,15 @@ fn aa_header(d: &Value) -> Option<()> {
 /// (`Some(true)`) or 'no fraud' (`Some(false)`). An end-of-height claim
 /// carries the committed root it proves against as `open.end_wit`.
 pub fn aa_health(d: &Value, h: u64) -> Option<bool> {
-    use crate::prove_health::{add26, ast_fields, health_account, price, value};
+    use crate::prove_health::{add26, ast_fields, health_account, liq_target, price, value};
     let o = &d["open"];
     let mode = o["mode"].as_str()?;
     let end = match mode {
         "end" | "trig" => true,
-        "op" => false,
+        "op" | "liq" => false,
         _ => return None,
     };
+    let liq = mode == "liq";
     let trig = mode == "trig";
     // H14: the trigger row in the walked tree, its key in the end tree.
     let mut trig_at = (0u64, false);
@@ -2895,11 +2926,17 @@ pub fn aa_health(d: &Value, h: u64) -> Option<bool> {
         (wit, o["acct"].as_str()?.to_string())
     } else {
         aa_header(o)?;
-        let acct = match health_account(o["op"].as_str()?) {
+        let op = o["op"].as_str()?;
+        let acct = match if liq {
+            liq_target(op)
+        } else {
+            health_account(op)
+        } {
             Some(a) => a.to_string(),
             None => return Some(false),
         };
-        (o["post_wit"].as_str()?.to_string(), acct)
+        let wit = if liq { &o["pre_wit"] } else { &o["post_wit"] };
+        (wit.as_str()?.to_string(), acct)
     };
     let eval_h = if end { h } else { h - 1 };
     let (left, lp) = member(&o["left"], &o["left_proof"], &wit)?;
@@ -3001,6 +3038,9 @@ pub fn aa_health(d: &Value, h: u64) -> Option<bool> {
                         };
                         let fire = crate::prove_health::trigger_fires(&w, trig_at.0);
                         return Some(fire != trig_at.1);
+                    }
+                    if liq {
+                        return Some(!(unp || cv < lv));
                     }
                     return Some((unp || cv < lv) && (!end || net));
                 }
@@ -3422,6 +3462,7 @@ mod tests {
             );
             // E2E anchors pre wit through the trace, never a previous height.
             if s.data["open"]["mode"] == "op"
+                || s.data["open"]["mode"] == "liq"
                 || (s.data["open"]["mode"].is_null()
                     && !matches!(
                         s.pred.as_str(),
