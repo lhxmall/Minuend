@@ -77,6 +77,8 @@ const CHILDREN = {
   vpos: "RISK_VPOS_AA_HERE",
   frame: "RISK_FRAME_AA_HERE",
   fend: "RISK_FEND_AA_HERE",
+  eval: "RISK_EVAL_AA_HERE",
+  eint: "RISK_EINT_AA_HERE",
 };
 // The health AA (F4/F5 walk) hardcodes its two row AAs, which hash first.
 const ROW_SRC = {

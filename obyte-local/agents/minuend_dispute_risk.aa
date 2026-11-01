@@ -37,8 +37,9 @@
 	// minuend_dispute_venue.aa, _vpost.aa and _vpos.aa (F6: the report
 	// against the signed intent, the step's post state, the takeover rule
 	// and the position row), minuend_dispute_frame.aa and _fend.aa (H7:
-	// rows an op step or the end-of-height step must not change). This AA
-	// itself judges F1.
+	// rows an op step or the end-of-height step must not change),
+	// minuend_dispute_eval.aa and _eint.aa (H11: the values the
+	// end-of-height hooks wrote). This AA itself judges F1.
 	//
 	// The getters between the 'shared risk getters' markers are identical
 	// in every risk AA (Rust test risk_aas_share_their_getters).
@@ -186,7 +187,8 @@
 					if ($a != 'RISK_SUPPLY_AA_HERE' AND $a != 'RISK_BORROW_AA_HERE' AND $a != 'RISK_REPAY_AA_HERE'
 						AND $a != 'RISK_LPIN_AA_HERE' AND $a != 'RISK_LPOUT_AA_HERE' AND $a != 'RISK_HEALTH_AA_HERE'
 						AND $a != 'RISK_VENUE_AA_HERE' AND $a != 'RISK_VPOST_AA_HERE' AND $a != 'RISK_VPOS_AA_HERE'
-						AND $a != 'RISK_FRAME_AA_HERE' AND $a != 'RISK_FEND_AA_HERE')
+						AND $a != 'RISK_FRAME_AA_HERE' AND $a != 'RISK_FEND_AA_HERE'
+						AND $a != 'RISK_EVAL_AA_HERE' AND $a != 'RISK_EINT_AA_HERE')
 						bounce('not a risk child');
 					if (trigger.data.verdict != 'fraud' OR typeof(trigger.data.rollup) != 'string' OR length(trigger.data.rollup) != 32)
 						bounce('bad verdict');

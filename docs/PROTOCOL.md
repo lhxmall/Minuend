@@ -138,6 +138,9 @@ aa_forest = shard0_root ‖ … ‖ shard15_root     # 恰好 1024 hex
 - frame 规则（`crates/minuend-settle/src/frame.rs`，AA：frame、fend）：每种描述串
   只能改它点名的行键，高度结束这一步只能改钩子能改的行；debug 构建下
   `Batch::from_applied` 对每个诚实步骤自检。
+- 高度结束的数（`crates/minuend-settle/src/endval.rs`，AA：eval、eint）：允许改的
+  行里，每个账户/资产的余额和借款、池子条款和现金、减仓意图的内容都按规则核对；
+  debug 构建下同样自检。
 - `trace_root`、`units_root`、`units_set_root`、`counts_root` 把描述串、
   单元和见证叶子数逐个钉到位置上。
 
@@ -147,7 +150,7 @@ aa_forest = shard0_root ‖ … ‖ shard15_root     # 恰好 1024 hex
 ## 5. 结算层：Obyte 上的 AA（CHAIN_ID=minuend-v2）
 
 部署顺序和地址由 `obyte-local/aa_plan.js` 统一算出（每个地址只依赖源码）：
-hbal、hloan → health → supply、borrow、repay、lpin、lpout、venue、vpost、vpos、frame、fend → risk → dispute
+hbal、hloan → health → supply、borrow、repay、lpin、lpout、venue、vpost、vpos、frame、fend、eval、eint → risk → dispute
 → rollup（写死 dispute 和 risk）→ vault（写死 rollup 和 PERP）。部署后
 dispute 和 risk 各发一次 `{bind:1, rollup}`。
 

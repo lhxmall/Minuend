@@ -31,7 +31,7 @@ cd obyte-local && node aa_plan.js --check        # resolve every AA address (nee
 cd obyte-local && node test_settlement_aa.js     # rollup + dispute lifecycle (Linux)
 cd obyte-local && node test_vault_withdraw_aa.js # vault: multi-asset, native mirrors
 cd obyte-local && node test_dispute_risk_aa.js   # risk predicates F1–F6
-cd obyte-local && node deploy_mainnet.js         # deploy all 17 AAs (needs MINUEND_DEPLOY_MNEMONIC, PERP_ASSET_ID)
+cd obyte-local && node deploy_mainnet.js         # deploy all 19 AAs (needs MINUEND_DEPLOY_MNEMONIC, PERP_ASSET_ID)
 ```
 
 ## Architecture
@@ -58,8 +58,8 @@ cd obyte-local && node deploy_mainnet.js         # deploy all 17 AAs (needs MINU
                     │ dispute  deposit, withdraw, reject predicates    │
                     │ risk     F1–F6 + frame rules (children: supply,  │
                     │          borrow, repay, lpin, lpout, venue,      │
-                    │          vpost, vpos, frame, fend, health,       │
-                    │          hbal, hloan)                            │
+                    │          vpost, vpos, frame, fend, eval, eint,   │
+                    │          health, hbal, hloan)                    │
                     │ vault    custody: deposit / proof-gated withdraw │
                     │          / Obyte mirrors of native assets        │
                     └──────────────────────────────────────────────────┘
@@ -176,7 +176,11 @@ Seventeen AAs, all resolved and posted by `obyte-local/aa_plan.js`:
    an op step may not change (`frame`: each descriptor names the row keys
    it may touch) or the end-of-height step may not change (`fend`: stats,
    pools, shrinking loans, fired triggers, due bond releases, reduce
-   intents, the balances those explain). All large numbers are compared as strings in 13-digit or
+   intents, the balances those explain), and the end-of-height values
+   (`eval`: each account/asset balance and loan — W unchanged, every unit
+   off the loan, interest settled to h, came out of the own balance, bond
+   releases add exactly the bond; `eint`: pools keep shares/rate/manager
+   and never lose cash, a reduce intent is exactly its trigger's). All large numbers are compared as strings in 13-digit or
    7-digit chunks (Oscript numbers carry 15 significant digits).
 4. **vault** — custody only, no owner key: deposits of table assets
    (`{deposit:1, asset}`), proof-gated withdrawals (`amount + wd_ ≤ W`),
@@ -193,7 +197,7 @@ obyte-local/
   agents/minuend_rollup.aa      assertion chain, pool, finalize, verdicts
   agents/minuend_dispute.aa     deposit / withdraw / reject predicates
   agents/minuend_dispute_risk.aa  F1, F6 + router for the risk children
-  agents/minuend_dispute_*.aa   supply, borrow, repay, lpin, lpout, venue, vpost, vpos, frame, fend, health, hbal, hloan
+  agents/minuend_dispute_*.aa   supply, borrow, repay, lpin, lpout, venue, vpost, vpos, frame, fend, eval, eint, health, hbal, hloan
   agents/minuend_vault.aa       custody + native mirrors
   aa_plan.js                    which AA hardcodes which address
   deploy_mainnet.js / deploy_testnet.js  deploy all AAs and bind both dispute slots
@@ -230,11 +234,13 @@ docs/PROTOCOL.md / MECHANISMS.md / ROLLUP-UPGRADE.md
    aa-testkit CLI; `temp_data` bodies vanish after 24 h.
 7. **Frame rules judge which rows change, not every amount.** A step
    that rewrites a row its op does not name (a third account's balance,
-   another asset's price) is fraud (`frame`, `fend`), but inside the
-   allowed rows the end-of-height amounts (how much a repay trigger or the
-   netting moved, pool books after netting) and whether a user trigger
-   should have fired are not judged one-shot; governance finalize may touch
-   any `ast:` row (the proposal is not in the witness tree).
+   another asset's price) is fraud (`frame`, `fend`); end-of-height
+   amounts are judged per account/asset (`eval`) and per pool / reduce
+   intent (`eint`), but a pool's cash and lent TOTALS (a sum over every
+   borrower of the asset), how much a repay trigger moved versus netting,
+   and whether a user trigger should have fired are not judged one-shot;
+   governance finalize may touch any `ast:` row (the proposal is not in the
+   witness tree).
 
 ## License
 

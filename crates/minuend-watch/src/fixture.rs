@@ -152,8 +152,11 @@ pub struct Scenario {
 
 impl Scenario {
     fn new(name: &str, b: &Batch, p: BuiltProof, verdict: bool) -> Self {
-        let height = matches!(p.pred.as_str(), "borrow" | "repay" | "health" | "fend")
-            .then_some(b.checkpoint.height);
+        let height = matches!(
+            p.pred.as_str(),
+            "borrow" | "repay" | "health" | "fend" | "eval" | "eint"
+        )
+        .then_some(b.checkpoint.height);
         Self {
             name: name.into(),
             height,
@@ -1729,6 +1732,150 @@ pub fn frame_scenarios() -> Vec<Scenario> {
     out
 }
 
+/// H11 scenarios on the [`frame_chain`] end-of-height step (judged at
+/// [`FRAME_HEIGHT`]): honest rows of every kind bounce (al's balance and
+/// loan after the repay trigger and netting, the second executor's and
+/// oracle B's bond releases, the pool, al's reduce intent); verdicts: al
+/// netted one unit more than came off the loan, the executor bond
+/// released with 5 extra, al's loan left one unit higher, the pool's rate
+/// rewritten, pool cash below its pre value, and the reduce intent one
+/// unit bigger than the position.
+pub fn eval_scenarios() -> Vec<Scenario> {
+    use crate::prove_frame::eval_claim;
+    use minuend_settle::endval::end_value_violation;
+    let c = frame_chain();
+    let b = c.batch();
+    let h = b.checkpoint.height;
+    let al_h = hex::encode(acct_of(&al()).0);
+    let ex2_h = hex::encode(acct_of(&exec2_key()).0);
+    let ob_h = hex::encode(acct_of(&oracle_key(1)).0);
+    let n = b.ops.len();
+    let last = b.leaf_trace[n - 1].clone();
+    let end = b.end_leaves.clone();
+    let row = |l: &[String], k: &str| minuend_settle::frame::row_of(l, k).to_string();
+    let (al0, lk) = (format!("bal:{al_h}:0:"), format!("loan:{al_h}:0:"));
+    assert_ne!(
+        row(&last, &lk),
+        row(&end, &lk),
+        "al's loan moves at the end"
+    );
+    let int = end
+        .iter()
+        .find(|l| l.starts_with(&format!("int:{al_h}:9")))
+        .expect("reduce intent")
+        .clone();
+    let ik = minuend_settle::frame::row_key(&int).unwrap();
+    let mut out = Vec::new();
+    for (name, key) in [
+        ("H11 honest netting row", al0.clone()),
+        ("H11 honest executor bond amount", format!("bal:{ex2_h}:0:")),
+        ("H11 honest oracle bond amount", format!("bal:{ob_h}:1:")),
+        ("H11 honest pool row", "pool:0:".to_string()),
+        ("H11 honest reduce intent", ik.clone()),
+    ] {
+        assert_ne!(row(&last, &key), row(&end, &key), "{name}: row changes");
+        out.push(Scenario::new(
+            name,
+            &b,
+            eval_claim(&b, &key).unwrap(),
+            false,
+        ));
+    }
+    // A liar's end tree (only the end step changes) and the claim on `key`.
+    let mut lie = |name: &str, key: &str, edit: &dyn Fn(&mut Batch)| {
+        let mut liar = b.clone();
+        edit(&mut liar);
+        assert!(
+            minuend_settle::frame::end_violation(&last, &liar.end_leaves, h).is_none(),
+            "{name}: the frame rule must not see it"
+        );
+        let v = end_value_violation(&last, &liar.end_leaves, h);
+        assert_eq!(v.as_deref(), Some(key), "{name}");
+        assert!(
+            build_proof(&liar, &mut c.replay(), &[], 0).is_some(),
+            "{name}"
+        );
+        out.push(Scenario::new(
+            name,
+            &liar,
+            eval_claim(&liar, key).unwrap(),
+            true,
+        ));
+    };
+    let bump = |l: &str, key: &str, d: i128| -> String {
+        let v: i128 = fld(l, key).parse().unwrap();
+        l.replacen(&format!("{key}{v}"), &format!("{key}{}", v + d), 1)
+    };
+    let a1 = row(&end, &al0);
+    lie(
+        "H11 netting takes more than it repays",
+        &al0,
+        &|x: &mut Batch| tamper_end(x, &al0, Some(bump(&a1, &al0, -1))),
+    );
+    let e2 = format!("bal:{ex2_h}:0:");
+    let e1 = row(&end, &e2);
+    lie(
+        "H11 executor bond released with extra",
+        &e2,
+        &|x: &mut Batch| tamper_end(x, &e2, Some(bump(&e1, &e2, 5))),
+    );
+    let l1 = row(&end, &lk);
+    let al0c = al0.clone();
+    if l1.is_empty() {
+        // Fully netted: a one-unit loan left behind.
+        lie(
+            "H11 loan left higher than repaid",
+            &al0c,
+            &|x: &mut Batch| tamper_end(x, &lk, Some(format!("{lk}1:{h}"))),
+        );
+    } else {
+        lie(
+            "H11 loan left higher than repaid",
+            &al0c,
+            &|x: &mut Batch| tamper_end(x, &lk, Some(bump(&l1, &lk, 1))),
+        );
+    }
+    let p1 = row(&end, "pool:0:");
+    let pf: Vec<&str> = p1["pool:0:".len()..].split(':').collect();
+    let p0 = row(&last, "pool:0:");
+    let cash0: u128 = fld(&p0, "pool:0:").parse().unwrap();
+    let rerate = format!("pool:0:{}:{}:{}:7:{}", pf[0], pf[1], pf[2], pf[4]);
+    lie("H11 pool rate rewritten", "pool:0:", &|x: &mut Batch| {
+        tamper_end(x, "pool:0:", Some(rerate.clone()))
+    });
+    let shrunk = format!(
+        "pool:0:{}:{}:{}:{}:{}",
+        cash0 - 1,
+        pf[1],
+        pf[2],
+        pf[3],
+        pf[4]
+    );
+    lie(
+        "H11 pool cash below its pre value",
+        "pool:0:",
+        &|x: &mut Batch| tamper_end(x, "pool:0:", Some(shrunk.clone())),
+    );
+    // int:{a}:{id}:{exec}:{venue}:{market}:{buy}:{qty}:{limit}:{filled}
+    let f: Vec<&str> = int[ik.len()..].split(':').collect();
+    let q: u64 = f[4].parse().unwrap();
+    let big = format!(
+        "{ik}{}:{}:{}:{}:{}:{}:0",
+        f[0],
+        f[1],
+        f[2],
+        f[3],
+        q + 1,
+        f[5]
+    );
+    lie(
+        "H11 reduce intent bigger than the position",
+        &ik,
+        &|x: &mut Batch| tamper_end(x, &ik, Some(big.clone())),
+    );
+    out
+}
+
 /// Venue caps (4 venue accounts per account, 16 positions per venue
 /// account): k=0 deposit, k=1 bond; al fills 16 markets on venue 1 (one
 /// intent and report each, k=2..33) and one market on venues 2-4
@@ -1864,6 +2011,9 @@ pub fn risk_scenarios() -> Vec<Scenario> {
     let mut all = transfer_scenarios();
     all.extend(supply_scenarios());
     all.extend(venue_scenarios());
+    // H11 claims are judged at FRAME_HEIGHT: before frame_scenarios,
+    // whose op-step claims on other batches move the E2E past it.
+    all.extend(eval_scenarios());
     all.extend(frame_scenarios());
     all.extend(cap_scenarios());
     all.extend(lend_scenarios());
@@ -2094,6 +2244,74 @@ fn aa_fend(d: &Value, h: u64) -> Option<bool> {
     crate::prove_frame::fend_is_fraud(key, &rows, &post, h)
 }
 
+/// Mirror of minuend_dispute_eval.aa / _eint.aa: every proven row goes
+/// into the pre or post list, then the endval rules judge the key.
+fn aa_eval(pred: &str, d: &Value, h: u64) -> Option<bool> {
+    let key = d["key"].as_str()?;
+    let (w0, _) = member(&d["pre_wit"], &d["pre_proof"], d["trace_root"].as_str()?)?;
+    let w1 = d["end_wit"].as_str()?.to_string();
+    let fam = key.split(':').next()?;
+    if (pred == "eval") != (fam == "bal") {
+        return None;
+    }
+    let (mut pre, mut post) = (Vec::new(), Vec::new());
+    let mut row = |name: &str, pfx: &str, post_side: bool| -> Option<()> {
+        if d.get(name).is_none() {
+            return Some(());
+        }
+        let l = aa_get(&d[name], pfx, if post_side { &w1 } else { &w0 })?;
+        if !l.is_empty() {
+            if post_side {
+                post.push(l)
+            } else {
+                pre.push(l)
+            }
+        }
+        Some(())
+    };
+    let p: Vec<&str> = key.split(':').collect();
+    match fam {
+        "bal" => {
+            let (a, x) = (*p.get(1)?, *p.get(2)?);
+            let lk = format!("loan:{a}:{x}:");
+            row("bal0", key, false)?;
+            row("bal1", key, true)?;
+            row("loan0", &lk, false)?;
+            row("loan1", &lk, true)?;
+            row("pool", &format!("pool:{x}:"), false)?;
+            if x == "0" || x == "1" {
+                let fam = if x == "0" { "vex" } else { "ob" };
+                row("bond", &format!("{fam}:{a}:"), false)?;
+            }
+        }
+        "pool" => {
+            row("pool0", key, false)?;
+            row("pool1", key, true)?;
+        }
+        "int" => {
+            let a = *p.get(1)?;
+            row("int0", key, false)?;
+            row("int1", key, true)?;
+            let id: u128 = p.get(2)?.parse().unwrap_or(0);
+            if let Some(t) = id.checked_sub(minuend_settle::frame::reduce_intent_base(h)) {
+                let tk = format!("tg:{a}:{t}:");
+                row("tg0", &tk, false)?;
+                row("tg1", &tk, true)?;
+                let g = aa_get(&d["tg0"], &tk, &w0).unwrap_or_default();
+                let f: Vec<&str> = g.get(tk.len()..).unwrap_or("").split(':').collect();
+                if f.len() == 5 {
+                    row("ven", &format!("ven:{a}:{}:", f[2]), false)?;
+                    row("pos", &format!("vpos:{a}:{}:{}:", f[2], f[3]), false)?;
+                }
+            }
+        }
+        _ => return None,
+    }
+    pre.sort();
+    post.sort();
+    minuend_settle::endval::eval_is_fraud(key, &pre, &post, h)
+}
+
 pub fn aa_verdict(pred: &str, d: &Value) -> Option<bool> {
     aa_verdict_at(pred, d, 1)
 }
@@ -2105,6 +2323,9 @@ pub fn aa_verdict_at(pred: &str, d: &Value, h: u64) -> Option<bool> {
     }
     if pred == "fend" {
         return aa_fend(d, h);
+    }
+    if pred == "eval" || pred == "eint" {
+        return aa_eval(pred, d, h);
     }
     aa_header(d)?;
     match pred {
@@ -2257,7 +2478,9 @@ mod tests {
                 s.name
             );
             // E2E anchors pre wit through the trace, never a previous height.
-            if s.data["open"]["mode"] != "end" && s.pred != "fend" {
+            if s.data["open"]["mode"] != "end"
+                && !matches!(s.pred.as_str(), "fend" | "eval" | "eint")
+            {
                 let k = s.data["k"].as_u64().or(s.data["open"]["k"].as_u64());
                 assert!(k.unwrap() > 0, "{}", s.name);
             }

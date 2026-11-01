@@ -26,7 +26,7 @@ cd obyte-local && node aa_plan.js --check        # 解析全部 AA 地址（需�
 cd obyte-local && node test_settlement_aa.js     # rollup + dispute 生命周期（Linux）
 cd obyte-local && node test_vault_withdraw_aa.js # vault：多资产、原生资产镜像
 cd obyte-local && node test_dispute_risk_aa.js   # 风险谓词 F1–F6
-cd obyte-local && node deploy_mainnet.js         # 部署全部 17 个 AA（需要 MINUEND_DEPLOY_MNEMONIC、PERP_ASSET_ID）
+cd obyte-local && node deploy_mainnet.js         # 部署全部 19 个 AA（需要 MINUEND_DEPLOY_MNEMONIC、PERP_ASSET_ID）
 ```
 
 ## 架构
@@ -53,7 +53,7 @@ cd obyte-local && node deploy_mainnet.js         # 部署全部 17 个 AA（需�
                     │ dispute  存款、提现、reject 谓词                 │
                     │ risk     F1–F6 + frame 规则（子 AA：supply、     │
                     │          borrow、repay、lpin、lpout、venue、     │
-                    │          vpost、vpos、frame、fend、health、      │
+                    │          vpost、vpos、frame、fend、eval、eint、  │
                     │          hbal、hloan）                           │
                     │ vault    托管：存款 / 证明提现 / 原生资产镜像    │
                     └──────────────────────────────────────────────────┘
@@ -138,7 +138,7 @@ Merkle 树）、vault 用来核对提现证明的 16 分片 hex 域 `aa_forest`
 
 ### 6. 结算 AA
 
-17 个 AA，全部由 `obyte-local/aa_plan.js` 解析地址并按顺序部署：
+19 个 AA，全部由 `obyte-local/aa_plan.js` 解析地址并按顺序部署：
 
 1. **rollup**——常备池（≥1000 GBYTE）；`submit` 提交 `h == last_submitted + 1`
    和它的各个根；活着的高度不能重复提交；3600 秒内没有判决，任何人都可以
@@ -150,7 +150,11 @@ Merkle 树）、vault 用来核对提现证明的 16 分片 hex 域 `aa_forest`
    （`borrow`、`repay`、`lpin`、`lpout`）、F4 健康度/折扣率和 F5 该清算没清算
    （`health`，多次触发逐行遍历账户，行估值交给 `hbal`/`hloan`）、F6 场所
    上报与签名意图不符，以及 frame 规则：一步操作改了描述串没点名的行
-   （`frame`）、高度结束这一步改了钩子不该改的行（`fend`）都算欺诈。所有大数都按字符串分段比较（13 位或 7 位一段；
+   （`frame`）、高度结束这一步改了钩子不该改的行（`fend`）都算欺诈；高度结束
+   允许改的行里的数也判：每个账户/资产的余额和借款（`eval`：W 不变，借款减少的
+   每一分（计息到 h）都来自自己这个资产的余额，保证金退回正好是保证金），池子
+   （`eint`：份额、利率、管理人不变，现金不减少）和减仓意图（`eint`：正好是对应
+   触发器生成的那条）。所有大数都按字符串分段比较（13 位或 7 位一段；
    Oscript 数字只有 15 位有效数字）。
 4. **vault**——只做托管，没有 owner key：登记表资产存款（`{deposit:1, asset}`）、
    证明提现（`amount + wd_ ≤ W`）、给原生资产 `define_mirror`。
@@ -165,7 +169,7 @@ obyte-local/
   agents/minuend_rollup.aa      断言链、常备池、finalize、判决
   agents/minuend_dispute.aa     存款 / 提现 / reject 谓词
   agents/minuend_dispute_risk.aa  F1 + 风险子 AA 的路由
-  agents/minuend_dispute_*.aa   supply、borrow、repay、lpin、lpout、venue、vpost、vpos、frame、fend、health、hbal、hloan
+  agents/minuend_dispute_*.aa   supply、borrow、repay、lpin、lpout、venue、vpost、vpos、frame、fend、eval、eint、health、hbal、hloan
   agents/minuend_vault.aa       托管 + 原生资产镜像
   aa_plan.js                    哪个 AA 写死哪个地址
   deploy_mainnet.js / deploy_testnet.js  部署全部 AA 并绑定两个 dispute 槽
@@ -197,8 +201,9 @@ docs/PROTOCOL.md / MECHANISMS.md / ROLLUP-UPGRADE.md
 6. **没有审计，没有生产 watcher。** `post_challenge.js` 是本地 aa-testkit
    命令行；`temp_data` 内容 24 小时后消失。
 7. **frame 规则只判「哪些行能改」，不判每个数。** 一步里改了 op 没点名的行
-   （第三个账户的余额、别的资产的价格）是欺诈（`frame`、`fend`）；但在允许的
-   行里，高度结束钩子挪了多少（还款触发器、净额清算的金额、清算后的池子账）
+   （第三个账户的余额、别的资产的价格）是欺诈（`frame`、`fend`）；高度结束的
+   数按账户/资产（`eval`）和按池子/减仓意图（`eint`）判，但池子现金和借出的
+   **总数**（要对这个资产的所有借款人求和）、还款触发器和净额清算各挪了多少、
    以及用户触发器该不该触发，还不能一枪判；治理 finalize 可以改任意 `ast:` 行
    （提案不在见证树里）。
 

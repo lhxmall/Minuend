@@ -398,10 +398,10 @@ Oscript 的 `sha256()` 对 UTF-8 文本做哈希，字节域树在 AA 里复算�
 
 ## 10. 结算 AA 状态机（CHAIN_ID=minuend-v2）
 
-17 个 AA：`minuend_rollup.aa`（主张链）、`minuend_dispute.aa`（第一 dispute
+19 个 AA：`minuend_rollup.aa`（主张链）、`minuend_dispute.aa`（第一 dispute
 槽：存取款、reject）、`minuend_dispute_risk.aa`（第二 dispute 槽：F1，
 并转发子 AA 的判决）和它的子 AA（supply、borrow、repay、lpin、lpout、
-venue、vpost、vpos（F6）、frame、fend（frame 规则）、health；health 又有行 AA hbal、hloan）、`minuend_vault.aa`（托管）。地址和
+venue、vpost、vpos（F6）、frame、fend（frame 规则）、eval、eint（高度结束的数）、health；health 又有行 AA hbal、hloan）、`minuend_vault.aa`（托管）。地址和
 部署顺序由 `obyte-local/aa_plan.js` 统一算出，`deploy_mainnet.js` /
 `deploy_testnet.js` 全部部署并给两个 dispute 槽各发一次 `{bind:1, rollup}`。
 vault 没有 owner key，claim 在 rollup。
@@ -462,6 +462,8 @@ sbond_<addr>, reward_<addr>, slash_reward_<addr>（sbond 仅遗留 claim 路径�
 | F6 上报后状态 | vpost | 前状态 `vex:` 执行器在押；后状态 `int:` 的 filled = 前 + fill_qty；后状态 `ven:` 以 `{exec}:{equity}:{mm}:` 开头 |
 | frame 规则（op 步） | frame | 前后两棵树里某个行键（`bal:{acct}:{asset}:`、`nai:` 等，族名 + 键字段，各带 `:`）的行不同，且不在这个描述串允许的键里（每种描述串列出自己能改的键：`t:` 只能改两边的 `bal:`，`L:` 两个账户的两种资产、`loan:`、`pool:`……；`ia:` 读前状态 `nai:`，`vr:` 读前状态意图的市场；`fp:` 能改任意 `ast:`；其余一律不能改）。空行变成 `bal:{acct}:0:0:0`（新账户对象的空抵押行）不算 |
 | frame 规则（高度结束） | fend | 最后一个单元的后状态 → `wit_root_h` 之间某行变了，且不是：`trg:`、`pool:`；原来就有的 `loan:`；被删掉的 `tg:`；解押到期（unlock ≤ h）被删掉的 `vex:`/`ob:`；新建的减仓意图 `int:{acct}:{2^63 + h×256 + 触发器号}:`；有对应 `loan:` 的 `bal:`，或执行器（0 号）/预言机（1 号）保证金到期退回的 `bal:` |
+| 高度结束的数（账户/资产） | eval | `bal:{a}:{x}:` 和 `loan:{a}:{x}:`：W 变了；或者（bond = 到期退回的执行器（x=0，`vex:`）/预言机（x=1，`ob:`）保证金，否则 0）之前没借款：之后有借款或余额 ≠ 前 + bond；借款行没变：余额 ≠ 前 + bond；借款行变了：owed = debt + floor(debt×rate×(h−since)/1e12)，后借款必须没有或是 `{debt'}:{h}` 且 0 < debt' < owed，并且 前 + bond = 后 + (owed − debt')。后状态的数不是规范十进制（≤26 位）也算欺诈 |
+| 高度结束的数（池子、减仓意图） | eint | `pool:{x}:` 新建或删除、份额/利率/管理人变了、lent 不规范、现金比前少（现金和 lent 对全部借款人的总数不判）；新建的 `int:{a}:{id}:` 不等于触发器 t = id − 2^63 − h×256 生成的减仓意图（前状态 `tg:{a}:{t}:` kind 1 且之后被删，执行器取前状态 `ven:`，数量 min(qty, |仓位|)，仓位为负就买、限价 2^63−1，否则卖、限价 1，filled 0） |
 | F6 换执行器 / 仓位 | vpos | 前状态 `ven:` 是别的执行器时它必须已不活跃（`vex:` 不存在或在解押）；后状态 `vpos:{acct}:{venue}:{market}:` = 前 ± fill（买加卖减，0 时没有行，i64 以内）；上限：前状态没有这个场所账户而账户已有 4 个（两片 `ven:{acct}:` 叶子下标差 3），或新开仓位而这个场所账户已有 16 个（两片 `vpos:{acct}:{venue}:` 叶子下标差 15），都是欺诈 |
 
 公共门：高度活着、在窗口内、成员证明的 `.root` 等于 rollup 存的对应根。

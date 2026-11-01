@@ -6,9 +6,9 @@
 //
 //   hbal, hloan                     (health row AAs, no addresses)
 //   health                          <- hbal, hloan
-//   supply, borrow, repay, lpin, lpout, venue, vpost, vpos, frame, fend
-//                                   (risk children)
-//   risk                            <- the ten children above + health
+//   supply, borrow, repay, lpin, lpout, venue, vpost, vpos, frame, fend,
+//   eval, eint                      (risk children)
+//   risk                            <- the twelve children above + health
 //   dispute                         (first dispute AA, no addresses)
 //   rollup                          <- dispute (slot 1), risk (slot 2)
 //   vault                           <- rollup, PERP asset id
@@ -39,6 +39,8 @@ const PLAN = [
   ["vpos", "minuend_dispute_vpos.aa", {}],
   ["frame", "minuend_dispute_frame.aa", {}],
   ["fend", "minuend_dispute_fend.aa", {}],
+  ["eval", "minuend_dispute_eval.aa", {}],
+  ["eint", "minuend_dispute_eint.aa", {}],
   ["risk", "minuend_dispute_risk.aa", {
     RISK_SUPPLY_AA_HERE: "supply",
     RISK_BORROW_AA_HERE: "borrow",
@@ -51,6 +53,8 @@ const PLAN = [
     RISK_VPOS_AA_HERE: "vpos",
     RISK_FRAME_AA_HERE: "frame",
     RISK_FEND_AA_HERE: "fend",
+    RISK_EVAL_AA_HERE: "eval",
+    RISK_EINT_AA_HERE: "eint",
   }],
   ["dispute", "minuend_dispute.aa", {}],
   ["rollup", "minuend_rollup.aa", { DISPUTE_AA_HERE: "dispute", DISPUTE2_AA_HERE: "risk" }],

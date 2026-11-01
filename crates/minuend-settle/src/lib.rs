@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
 pub mod deposit_verify;
+pub mod endval;
 pub mod frame;
 pub mod obyte_hash;
 pub use minuend_state::obyte_merkle;
@@ -484,6 +485,8 @@ impl Batch {
             }
             let v = frame::end_violation(&pre_end, &post_leaves, height);
             debug_assert!(v.is_none(), "frame: end of height {height} changed {v:?}");
+            let v = endval::end_value_violation(&pre_end, &post_leaves, height);
+            debug_assert!(v.is_none(), "endval: end of height {height} wrote {v:?}");
         }
         let wit_root = obyte_merkle::root(&post_leaves);
         let wit_count = post_leaves.len() as u32;

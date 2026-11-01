@@ -139,3 +139,87 @@ pub fn fend_is_fraud(key: &str, rows: &[String], post: &[String], h: u64) -> Opt
     }
     Some(!frame::end_allows(key, rows, post, h))
 }
+
+/// `eval` (`bal:{a}:{x}:`) or `eint` (`pool:{x}:`, `int:{a}:{id}:`) claim
+/// on row `key` of the end-of-height step (H11, values in the rows the
+/// hooks may change), whether or not it is fraud.
+pub fn eval_claim(batch: &Batch, key: &str) -> Option<BuiltProof> {
+    let n = batch.trace.len();
+    let pre = batch.leaf_trace.get(n.checked_sub(1)?)?;
+    let post = &batch.end_leaves;
+    let mut d = serde_json::Map::new();
+    d.insert(
+        "trace_root".into(),
+        batch.checkpoint.trace_root.clone().into(),
+    );
+    d.insert("end_wit".into(), batch.checkpoint.wit_root.clone().into());
+    d.insert("pre_wit".into(), batch.trace[n - 1].clone().into());
+    d.insert("pre_proof".into(), proof_json(&batch.trace, n - 1));
+    d.insert("key".into(), key.into());
+    let mut put = |name: &str, leaves: &[String], pfx: &str| -> Option<()> {
+        d.insert(name.into(), row_leaf(leaves, pfx)?.1);
+        Some(())
+    };
+    let p: Vec<&str> = key.split(':').collect();
+    let pred = match *p.first()? {
+        "bal" => {
+            let (a, x) = (*p.get(1)?, *p.get(2)?);
+            let lk = format!("loan:{a}:{x}:");
+            put("bal0", pre, key)?;
+            put("bal1", post, key)?;
+            put("loan0", pre, &lk)?;
+            put("loan1", post, &lk)?;
+            put("pool", pre, &format!("pool:{x}:"))?;
+            if x == "0" || x == "1" {
+                let fam = if x == "0" { "vex" } else { "ob" };
+                put("bond", pre, &format!("{fam}:{a}:"))?;
+            }
+            "eval"
+        }
+        "pool" => {
+            put("pool0", pre, key)?;
+            put("pool1", post, key)?;
+            "eint"
+        }
+        "int" => {
+            let (a, id) = (*p.get(1)?, *p.get(2)?);
+            put("int0", pre, key)?;
+            put("int1", post, key)?;
+            let base = frame::reduce_intent_base(batch.checkpoint.height);
+            if let Some(t) = id.parse::<u128>().ok().and_then(|v| v.checked_sub(base)) {
+                let tk = format!("tg:{a}:{t}:");
+                put("tg0", pre, &tk)?;
+                put("tg1", post, &tk)?;
+                // tg:{a}:{t}:{below}:{kind}:{venue}:{market}:{qty}
+                let g = frame::row_of(pre, &tk).to_string();
+                let f: Vec<&str> = g.get(tk.len()..).unwrap_or("").split(':').collect();
+                if f.len() == 5 {
+                    put("ven", pre, &format!("ven:{a}:{}:", f[2]))?;
+                    put("pos", pre, &format!("vpos:{a}:{}:{}:", f[2], f[3]))?;
+                }
+            }
+            "eint"
+        }
+        _ => return None,
+    };
+    Some(BuiltProof {
+        pred: pred.into(),
+        data: Value::Object(d),
+    })
+}
+
+/// First end-of-height row whose value the hooks could not have written.
+pub fn eval_proof(batch: &Batch) -> Option<BuiltProof> {
+    let n = batch.trace.len();
+    let pre = batch.leaf_trace.get(n.checked_sub(1)?)?;
+    let post = &batch.end_leaves;
+    if pre.is_empty()
+        || &obyte_merkle::root(pre) != batch.trace.get(n - 1)?
+        || post.is_empty()
+        || obyte_merkle::root(post) != batch.checkpoint.wit_root
+    {
+        return None;
+    }
+    let key = minuend_settle::endval::end_value_violation(pre, post, batch.checkpoint.height)?;
+    eval_claim(batch, &key)
+}

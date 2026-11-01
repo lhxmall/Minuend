@@ -101,7 +101,11 @@ pub fn build_proof(
         return Some(p);
     }
     // H7: the end-of-height step changed a row no hook may change.
-    crate::prove_frame::fend_proof(batch)
+    if let Some(p) = crate::prove_frame::fend_proof(batch) {
+        return Some(p);
+    }
+    // H11: a row the hooks may change holds a value they could not write.
+    crate::prove_frame::eval_proof(batch)
 }
 
 /// P-reject: the posted trace shows a different witness root after a unit
