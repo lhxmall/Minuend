@@ -166,9 +166,9 @@ fn decode_op(r: &mut Reader) -> Result<minuend_dag::Op, GossipError> {
     use minuend_dag::Op;
     use minuend_types::{AccountId, AssetId, MarketId};
     Ok(match r.u8()? {
-        6 => Op::ReportPrice {
+        minuend_types::REPORT_PRICE_TAG => Op::ReportPrice {
             oracle: AccountId(r.arr32()?),
-            market: MarketId(r.u32()?),
+            asset: AssetId(r.u32()?),
             price: r.i64()?,
         },
         7 => Op::Liquidate {
@@ -206,10 +206,10 @@ fn decode_op(r: &mut Reader) -> Result<minuend_dag::Op, GossipError> {
         15 => Op::UnstakeOracle {
             account: AccountId(r.arr32()?),
         },
-        16 => Op::SlashOracle {
+        minuend_types::SLASH_ORACLE_TAG => Op::SlashOracle {
             challenger: AccountId(r.arr32()?),
             target: AccountId(r.arr32()?),
-            market: MarketId(r.u32()?),
+            asset: AssetId(r.u32()?),
         },
         minuend_types::ASSET_DEPOSIT_TAG => {
             let account = AccountId(r.arr32()?);
@@ -233,7 +233,7 @@ fn decode_op(r: &mut Reader) -> Result<minuend_dag::Op, GossipError> {
         },
         minuend_types::UPDATE_EXTERNAL_PRICE_TAG => Op::UpdateExternalPrice {
             source: AccountId(r.arr32()?),
-            market: MarketId(r.u32()?),
+            asset: AssetId(r.u32()?),
             price: r.i64()?,
             source_id: r.u8()?,
         },
@@ -527,7 +527,7 @@ mod tests {
             },
             Op::ReportPrice {
                 oracle: acct,
-                market: MarketId(u32::MAX),
+                asset: minuend_types::AssetId(u32::MAX),
                 price: 1,
             },
             Op::Liquidate {
@@ -568,11 +568,11 @@ mod tests {
             Op::SlashOracle {
                 challenger: acct,
                 target: AccountId([9; 32]),
-                market: MarketId(4),
+                asset: minuend_types::AssetId(4),
             },
             Op::UpdateExternalPrice {
                 source: acct,
-                market: MarketId(1),
+                asset: minuend_types::AssetId(1),
                 price: 55,
                 source_id: 2,
             },

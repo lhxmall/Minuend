@@ -3,7 +3,7 @@ use minuend_types::{
     genesis_assets, genesis_params, sha256, AccountId, AssetId, AssetInfo, AssetOrigin,
     ExternalSample, FundingSourceKind, Height, MarketId, MarketParams, OracleConfig, Price,
     ReportSample, Seq, TwapSample, UnitId, Usd, BTC_USD, FUNDING_EXTERNAL_MAX_STALENESS,
-    FUNDING_TWAP_MIN_SAMPLES, FUNDING_TWAP_WINDOW, INSURANCE_ACCOUNT, INSURANCE_SEED, PRICE_SCALE,
+    FUNDING_TWAP_MIN_SAMPLES, FUNDING_TWAP_WINDOW, INSURANCE_ACCOUNT, INSURANCE_SEED,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 pub mod journal;
@@ -24,16 +24,23 @@ pub struct ChainState {
     pub last_unit: UnitId,
     pub seq: Seq,
     pub accounts: BTreeMap<AccountId, Account>,
-    /// Per-market parameters. Only BTC_USD, seeded at genesis.
+    /// Per-market parameters. Only BTC_USD, seeded at genesis; kept for
+    /// governance proposals and the legacy position structure.
     pub markets: BTreeMap<MarketId, MarketParams>,
-    pub marks: BTreeMap<MarketId, Price>,
-    /// Latest report per (market, reporter). Only bonded reporters get in
+    /// Effective oracle price per asset (USD per whole token, scaled by
+    /// `PRICE_SCALE`). Empty at genesis: an asset is unpriced until a
+    /// bonded reporter quotes it.
+    pub prices: BTreeMap<AssetId, Price>,
+    /// Price at the start of the current height per asset (step-band
+    /// anchor, see `apply_report`).
+    pub price_base: BTreeMap<AssetId, (Height, Price)>,
+    /// Latest report per (asset, reporter). Only bonded reporters get in
     /// (apply_report ignores everyone else).
-    pub oracle_reports: BTreeMap<(MarketId, AccountId), Price>,
+    pub oracle_reports: BTreeMap<(AssetId, AccountId), Price>,
     /// PERP oracle bonds currently staked. Presence = reporting eligibility.
     pub oracle_bonds: BTreeMap<AccountId, u128>,
-    /// Unclamped median of current reports — the funding-rate index.
-    pub last_index: BTreeMap<MarketId, Price>,
+    /// Unclamped median of current reports per asset.
+    pub last_index: BTreeMap<AssetId, Price>,
     /// Redeemable circulating PERP = Σ deposits − withdrawals − burns.
     pub perp_supply: u128,
     /// Cumulative PERP burned (market listing fees, future slashes). The
@@ -68,31 +75,22 @@ pub struct ChainState {
     pub last_finalized_height: Height,
     // -----------------------------------------------------------------------
     // Oracle bonding / TWAP / funding extension (Step5)
-    /// Per-market oracle config (empty = default).
-    pub oracle_configs: BTreeMap<MarketId, OracleConfig>,
-    /// Per (market, reporter) last-K price history for streak detection. Bounded at 8.
-    pub oracle_report_history: BTreeMap<(MarketId, AccountId), VecDeque<ReportSample>>,
-    /// Per-market median TWAP ring (oracle TWAP).
-    pub oracle_twap: BTreeMap<MarketId, VecDeque<TwapSample>>,
-    /// Per-market funding TWAP ring (funding index anchor) — v1 mirrors oracle_twap.
-    pub funding_twap: BTreeMap<MarketId, VecDeque<TwapSample>>,
-    /// Cached funding TWAP per market (mean of funding_twap).
-    pub funding_index_twap: BTreeMap<MarketId, Price>,
-    /// Funding source selector.
+    /// Per-asset oracle config (empty = default).
+    pub oracle_configs: BTreeMap<AssetId, OracleConfig>,
+    /// Per (asset, reporter) last-K price history for streak detection. Bounded at 8.
+    pub oracle_report_history: BTreeMap<(AssetId, AccountId), VecDeque<ReportSample>>,
+    /// Per-asset median TWAP ring (oracle TWAP, the price index anchor).
+    pub oracle_twap: BTreeMap<AssetId, VecDeque<TwapSample>>,
+    /// Index source selector (bonded median TWAP or external keepers).
     pub funding_source: FundingSourceKind,
     /// Unbonding queue: reporter -> unlock height.
     pub oracle_unbonding: BTreeMap<AccountId, Height>,
     /// Slash nonce counter for replay/debug (committed in meta leaf).
     pub oracle_slash_nonce: u64,
     /// External keeper price ring (doc 06 §2.3). Empty in BondedMedianTwap.
-    pub external_price_ring: BTreeMap<MarketId, VecDeque<ExternalSample>>,
+    pub external_price_ring: BTreeMap<AssetId, VecDeque<ExternalSample>>,
     /// Keeper accounts allowed to post `UpdateExternalPrice` (governed).
     pub external_sources: BTreeSet<AccountId>,
-    /// Funding settlement clock per market. Non-peg markets store the
-    /// height of the last funding consideration (dedupe: pay once per
-    /// height); peg markets store their settlement-interval clock. Empty
-    /// means that market has never considered funding.
-    pub last_funding_height: BTreeMap<MarketId, Height>,
     /// Deposit anchor units already credited, ever (#24): unlike
     /// `seen_aa_units` this set is never pruned, so a payment whose dedup
     /// entry fell out of the replay window still cannot credit twice.
@@ -127,7 +125,7 @@ pub struct Proposal {
     pub weight_snapshot: BTreeMap<AccountId, u128>,
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum StateError {
     #[error("insufficient PERP balance")]
     InsufficientPerp,
@@ -168,8 +166,6 @@ impl Default for ChainState {
 }
 impl ChainState {
     pub fn new() -> Self {
-        let mut marks = BTreeMap::new();
-        marks.insert(BTC_USD, 100_000 * PRICE_SCALE as i64);
         let mut accounts = BTreeMap::new();
         // Insurance fund seeded at genesis; absorbs bad debt and pays keepers.
         let mut insurance = Account::new(INSURANCE_ACCOUNT);
@@ -184,7 +180,8 @@ impl ChainState {
             seq: 0,
             accounts,
             markets,
-            marks,
+            prices: BTreeMap::new(),
+            price_base: BTreeMap::new(),
             oracle_reports: BTreeMap::new(),
             oracle_bonds: BTreeMap::new(),
             last_index: BTreeMap::new(),
@@ -193,7 +190,6 @@ impl ChainState {
             proposals: BTreeMap::new(),
             external_price_ring: BTreeMap::new(),
             external_sources: BTreeSet::new(),
-            last_funding_height: BTreeMap::new(),
             next_proposal_id: 1,
             seen_aa_units: HashMap::new(),
             deposits_allowed: HashSet::new(),
@@ -205,8 +201,6 @@ impl ChainState {
             oracle_configs: BTreeMap::new(),
             oracle_report_history: BTreeMap::new(),
             oracle_twap: BTreeMap::new(),
-            funding_twap: BTreeMap::new(),
-            funding_index_twap: BTreeMap::new(),
             funding_source: FundingSourceKind::default(),
             oracle_unbonding: BTreeMap::new(),
             oracle_slash_nonce: 0,
@@ -252,80 +246,51 @@ impl ChainState {
     }
 
     // -----------------------------------------------------------------------
-    // Oracle config / TWAP helpers
-    pub fn oracle_config(&self, market: MarketId) -> OracleConfig {
-        self.oracle_configs
-            .get(&market)
-            .copied()
-            .unwrap_or_default()
+    // Oracle config / TWAP helpers (per asset since unified-account D1)
+    pub fn oracle_config(&self, asset: AssetId) -> OracleConfig {
+        self.oracle_configs.get(&asset).copied().unwrap_or_default()
     }
 
-    fn record_twap_sample(&mut self, market: MarketId, median: Price, seq: Seq) {
-        let cfg = self.oracle_config(market);
-        let window_len = cfg.twap_window as usize;
-        // Cap window_len to max to avoid unbounded growth if governance mis-sets
-        let cap = window_len
+    fn record_twap_sample(&mut self, asset: AssetId, median: Price, seq: Seq) {
+        let cfg = self.oracle_config(asset);
+        // Cap the window so a mis-set governance value cannot grow it
+        // without bound.
+        let cap = (cfg.twap_window as usize)
             .min(minuend_types::ORACLE_TWAP_MAX as usize)
             .max(2);
-        let q = self.oracle_twap.entry(market).or_default();
-        if q.back().map(|s| s.height == self.height).unwrap_or(false) {
-            // Same height: overwrite median if different (multiple reporters same batch)
-            if q.back().unwrap().median != median {
-                let back = q.back_mut().unwrap();
-                back.median = median;
-                back.seq = seq;
-            } else {
-                return;
-            }
-        } else {
-            q.push_back(TwapSample {
-                seq,
-                height: self.height,
-                median,
-            });
-            while q.len() > cap {
-                q.pop_front();
-            }
-        }
-        // Mirror into funding_twap and cache funding_index_twap for effective_funding_index.
-        // Doc 06 §2.4: dedup same-height-same-median so multiple reporters in one batch
-        // don't double-count; a different median at the same height overwrites (last wins).
-        let fq = self.funding_twap.entry(market).or_default();
-        if fq.back().map(|s| s.height == self.height).unwrap_or(false) {
-            if fq.back().unwrap().median != median {
-                let back = fq.back_mut().unwrap();
+        let q = self.oracle_twap.entry(asset).or_default();
+        // Doc 06 §2.4: one sample per height. Several reporters in one batch
+        // must not double-count; a different median at the same height
+        // overwrites (last wins).
+        if let Some(back) = q.back_mut().filter(|s| s.height == self.height) {
+            if back.median != median {
                 back.median = median;
                 back.seq = seq;
             }
-        } else {
-            fq.push_back(TwapSample {
-                seq,
-                height: self.height,
-                median,
-            });
-            while fq.len() > FUNDING_TWAP_WINDOW as usize {
-                fq.pop_front();
-            }
+            return;
         }
-        if let Some(twap) = self.compute_twap(market) {
-            self.funding_index_twap.insert(market, twap);
-        }
-        if let Some(ftwap) = self.compute_funding_twap(market) {
-            self.funding_index_twap.insert(market, ftwap);
+        q.push_back(TwapSample {
+            seq,
+            height: self.height,
+            median,
+        });
+        while q.len() > cap {
+            q.pop_front();
         }
     }
 
-    /// Record an external keeper tick (doc 06 §2.6): allowlist + live-market +
-    /// positive-price gated by the caller; ring capped at the funding window.
+    /// Record an external keeper tick (doc 06 §2.6): allowlist + registered
+    /// asset + non-zero price gated by the caller; ring capped at the
+    /// window.
     pub fn apply_external_price(
         &mut self,
         _source: AccountId,
-        market: MarketId,
+        asset: AssetId,
         price: Price,
         source_id: u8,
         seq: Seq,
     ) {
-        let q = self.external_price_ring.entry(market).or_default();
+        let q = self.external_price_ring.entry(asset).or_default();
         q.push_back(ExternalSample {
             seq,
             height: self.height,
@@ -339,9 +304,9 @@ impl ChainState {
 
     /// TWAP over the external keeper ring (doc 06 §2.6 rule 2): requires
     /// MIN_SAMPLES and freshness within FUNDING_EXTERNAL_MAX_STALENESS so a
-    /// dead feed falls back instead of freezing funding.
-    pub fn external_twap(&self, market: MarketId) -> Option<Price> {
-        let q = self.external_price_ring.get(&market)?;
+    /// dead feed falls back instead of freezing the index.
+    pub fn external_twap(&self, asset: AssetId) -> Option<Price> {
+        let q = self.external_price_ring.get(&asset)?;
         if q.len() < FUNDING_TWAP_MIN_SAMPLES {
             return None;
         }
@@ -352,7 +317,7 @@ impl ChainState {
         Self::mean_price(q.iter().map(|s| s.price), q.len())
     }
 
-    /// Signed mean over at most `FUNDING_TWAP_WINDOW` `i64` samples. The
+    /// Signed mean over at most `ORACLE_TWAP_MAX` `i64` samples. The
     /// `i128` sum cannot overflow (window cap 1800); `try_from` is only the
     /// backstop. Returns `None` on `n == 0` or an impossible conversion —
     /// never panics, never substitutes `0`.
@@ -364,54 +329,43 @@ impl ChainState {
         i64::try_from(sum / n as i128).ok()
     }
 
-    /// Mark must stay within ±10% of the funding index (the external
-    /// anchor): anchor 0 means no index exists, so nothing to anchor to.
+    /// Price must stay within ±10% of the index (the TWAP anchor): anchor 0
+    /// means no index exists, so nothing to anchor to.
     fn within_band(candidate: Price, anchor: Price) -> bool {
         anchor == 0
             || (i128::from(candidate) - i128::from(anchor)).abs() <= i128::from(anchor).abs() / 10
     }
 
-    pub fn compute_twap(&self, market: MarketId) -> Option<Price> {
-        let q = self.oracle_twap.get(&market)?;
+    /// Mean of the asset's median TWAP ring (>= 2 samples).
+    pub fn compute_twap(&self, asset: AssetId) -> Option<Price> {
+        let q = self.oracle_twap.get(&asset)?;
         if q.len() < 2 {
             return None;
         }
         Self::mean_price(q.iter().map(|s| s.median), q.len())
     }
 
-    pub fn compute_funding_twap(&self, market: MarketId) -> Option<Price> {
-        let q = self.funding_twap.get(&market)?;
-        if q.len() < 2 {
-            return None;
-        }
-        Self::mean_price(q.iter().map(|s| s.median), q.len())
-    }
-    pub fn effective_funding_index(&self, market: MarketId, median: Price) -> Price {
+    /// Index price the effective price is banded against: the external
+    /// keeper TWAP when that source is selected and fresh, else the bonded
+    /// median TWAP, else the instant median — the index never freezes.
+    pub fn index_price(&self, asset: AssetId, median: Price) -> Price {
+        let bonded = || self.compute_twap(asset).unwrap_or(median);
         match self.funding_source {
-            FundingSourceKind::BondedMedianTwap => self
-                .funding_index_twap
-                .get(&market)
-                .copied()
-                .unwrap_or(median),
+            FundingSourceKind::BondedMedianTwap => bonded(),
             FundingSourceKind::AggregatedExternal => {
-                // Doc 06 §2.6 rule 1: external TWAP overrides when fresh and
-                // populated; else fall back to bonded-median TWAP, then the
-                // instant median — funding never freezes.
-                self.external_twap(market).unwrap_or_else(|| {
-                    self.funding_index_twap
-                        .get(&market)
-                        .copied()
-                        .unwrap_or(median)
-                })
+                self.external_twap(asset).unwrap_or_else(bonded)
             }
         }
     }
 
-    pub fn recompute_median(&self, market: MarketId) -> Option<Price> {
+    /// Median over reporters that hold BOTH a bond and a current report for
+    /// `asset`. sorted[(len-1)/2] is the exact middle when the count is odd
+    /// and the smaller middle when even — deterministic, no rounding drift.
+    pub fn recompute_median(&self, asset: AssetId) -> Option<Price> {
         let mut prices: Vec<Price> = self
             .oracle_reports
             .iter()
-            .filter(|((m, o), _)| *m == market && self.oracle_bonds.contains_key(o))
+            .filter(|((a, o), _)| *a == asset && self.oracle_bonds.contains_key(o))
             .map(|(_, p)| *p)
             .collect();
         if prices.is_empty() {
@@ -419,6 +373,12 @@ impl ChainState {
         }
         prices.sort();
         Some(prices[(prices.len() - 1) / 2])
+    }
+
+    /// Effective oracle price of `asset` (USD per whole token, scaled by
+    /// `PRICE_SCALE`), if any reporter has priced it.
+    pub fn price(&self, asset: AssetId) -> Option<Price> {
+        self.prices.get(&asset).copied().filter(|p| *p != 0)
     }
 
     // -----------------------------------------------------------------------
@@ -435,8 +395,8 @@ impl ChainState {
         if bal < minuend_types::ORACLE_BOND_PERP {
             return Err(StateError::InsufficientPerp);
         }
+        // Supply unchanged: the bond is locked, not burned.
         self.set_perp_balance(account, bal - minuend_types::ORACLE_BOND_PERP);
-        self.perp_supply = self.perp_supply.saturating_sub(0); // supply unchanged: bond locked, not burned
         self.oracle_bonds
             .insert(account, minuend_types::ORACLE_BOND_PERP);
         Ok(())
@@ -460,25 +420,23 @@ impl ChainState {
         &mut self,
         challenger: AccountId,
         target: AccountId,
-        market: MarketId,
+        asset: AssetId,
     ) -> Result<(), StateError> {
-        if !self.markets.contains_key(&market) {
+        if !self.assets.contains_key(&asset) {
             return Err(StateError::NotFound);
         }
         if !self.oracle_bonds.contains_key(&target) {
             return Err(StateError::NotBonded);
         }
-        // Need TWAP - use compute_twap or funding twap
         let twap = self
-            .compute_twap(market)
-            .or_else(|| self.compute_funding_twap(market))
+            .compute_twap(asset)
             .ok_or(StateError::SlashNotEligible)?;
         if twap == 0 {
             return Err(StateError::SlashNotEligible);
         }
         let hist = self
             .oracle_report_history
-            .get(&(market, target))
+            .get(&(asset, target))
             .ok_or(StateError::SlashNotEligible)?;
         if hist.len() < minuend_types::SLASH_TWAP_STREAK as usize {
             return Err(StateError::SlashNotEligible);
@@ -486,8 +444,7 @@ impl ChainState {
         // Check last N reports are consecutive heights and all deviate > threshold
         let n = minuend_types::SLASH_TWAP_STREAK as usize;
         let start = hist.len() - n;
-        let cfg = self.oracle_config(market);
-        let deviation_bps = cfg.deviation_bps;
+        let deviation_bps = self.oracle_config(asset).deviation_bps;
         // Also enforce window 256: last report height within window
         let latest_height = hist.back().map(|s| s.height).unwrap_or(0);
         if self.height.saturating_sub(latest_height) > 256 {
@@ -517,8 +474,9 @@ impl ChainState {
             .remove(&target)
             .unwrap_or(minuend_types::ORACLE_BOND_PERP);
         self.oracle_unbonding.remove(&target);
-        self.oracle_reports.remove(&(market, target));
-        self.oracle_report_history.remove(&(market, target));
+        // A slashed reporter loses every quote, not just this asset's.
+        self.oracle_reports.retain(|(_, o), _| *o != target);
+        self.oracle_report_history.retain(|(_, o), _| *o != target);
         let burn = bond * (minuend_types::SLASH_REWARD_BPS as u128) / 10_000;
         let reward = bond.saturating_sub(burn);
         self.perp_burned = self.perp_burned.saturating_add(burn);
@@ -553,35 +511,43 @@ impl ChainState {
         // TWAP is bounded by VecDeque length cap, not height expiry; no-op for v1
     }
 
-    /// Apply a bonded oracle's report for `market` and recompute the effective
-    /// mark as the median of all current bonded reporters, subject to the
-    /// ±10% deviation cap vs the previous mark (the first report for a market
-    /// sets the mark unconditionally). Oracles are the only mark source.
-    /// Zero prices and unbonded
-    /// reporters are ignored defensively — the exec layer pre-validates bonds.
+    /// Apply a bonded oracle's report for `asset` and recompute the
+    /// effective price from the median of all current bonded reporters.
+    ///
+    /// Two bands guard the price:
+    /// * step band: the price moves at most ±10% per height, measured on
+    ///   the price at the start of the height (`price_base`). A larger move
+    ///   is CLAMPED to the band edge, so a real crash is followed in capped
+    ///   steps instead of freezing the price forever (the per-market mark
+    ///   kept the old value on any >10% move, so it could never catch up);
+    /// * index band: the price is also pulled within ±10% of the TWAP index
+    ///   (never past the step band), so a short spike in reporter medians
+    ///   cannot drag the price far from the time-weighted consensus.
+    ///
+    /// The first report for an asset sets the price unconditionally. Zero
+    /// prices and unbonded reporters are ignored defensively — the exec
+    /// layer pre-validates bonds.
     pub fn apply_report(
         &mut self,
         oracle: AccountId,
-        market: MarketId,
+        asset: AssetId,
         price: Price,
         caller_seq: Seq,
     ) -> Result<(), StateError> {
         if price == 0 || !self.oracle_bonds.contains_key(&oracle) {
             return Ok(());
         }
-        self.oracle_reports.insert((market, oracle), price);
+        self.oracle_reports.insert((asset, oracle), price);
         // Record per-reporter history for slash streak detection (depth 8)
         {
             let q = self
                 .oracle_report_history
-                .entry((market, oracle))
+                .entry((asset, oracle))
                 .or_default();
             // Push new sample; dedup same height by overwriting last
-            if q.back().map(|s| s.height == self.height).unwrap_or(false) {
-                if let Some(back) = q.back_mut() {
-                    back.price = price;
-                    back.seq = self.seq;
-                }
+            if let Some(back) = q.back_mut().filter(|s| s.height == self.height) {
+                back.price = price;
+                back.seq = self.seq;
             } else {
                 q.push_back(ReportSample {
                     height: self.height,
@@ -593,132 +559,46 @@ impl ChainState {
                 }
             }
         }
-        // Median over reporters that hold BOTH a bond and a current report
-        // for this market. sorted[(len-1)/2] is the exact middle when the
-        // count is odd and the smaller middle when even — deterministic in
-        // both cases, no rounding drift.
-        let mut prices: Vec<Price> = self
-            .oracle_reports
-            .iter()
-            .filter(|((m, o), _)| *m == market && self.oracle_bonds.contains_key(o))
-            .map(|(_, p)| *p)
-            .collect();
-        if prices.is_empty() {
+        let Some(median) = self.recompute_median(asset) else {
             return Ok(());
-        }
-        prices.sort();
-        let median = prices[(prices.len() - 1) / 2];
-        // Funding index: unclamped median, so the premium reflects true
-        // reporter consensus even while the spot mark lags behind the cap.
-        self.last_index.insert(market, median);
-        // Signed marks: the ±10% band is measured on the old mark's
-        // magnitude, so a negative mark can still move by capped steps.
-        let mut capped = match self.marks.get(&market) {
-            Some(&old) if old != 0 => {
-                let dev = (median as i128 - old as i128).abs();
-                if dev <= (old as i128).abs() / 10 {
-                    median
-                } else {
-                    old
-                }
-            }
-            _ => median,
         };
-        // Index band: a median outside ±10% of the funding index must not
-        // become the mark. Keep the previous mark if one exists (do not
-        // walk a legacy out-of-band mark toward the index); with no mark,
-        // bootstrap directly to the index rather than the out-of-band
-        // median.
-        let index = self.effective_funding_index(market, median);
-        if index != 0 && !Self::within_band(capped, index) {
-            capped = self
-                .marks
-                .get(&market)
-                .copied()
-                .filter(|p| *p != 0)
-                .unwrap_or(index);
-        }
-        self.marks.insert(market, capped);
-        // Record TWAP sample after median update
-        self.record_twap_sample(market, median, caller_seq);
-        // Funding: once at least two valid reports exist, every report tick
-        // settles peer-to-peer funding.
-        // premium_bps = (spot − funding_index)/funding_index, clamped to ±FUNDING_CAP_BPS.
-        // funding_index = twap when height >= activation else median.
-        // notional = signed_notional_usd(qty, funding_index)
-        if prices.len() >= 2 {
-            let funding_index = self.effective_funding_index(market, median);
-            let index = funding_index as i128;
-            let spot = capped as i128;
-            if index != 0 {
-                // Pay at most once per height: reporters report in batch at
-                // the same height, and a non-zero premium must not transfer
-                // again for every report tick at that height.
-                if self.last_funding_height.get(&market) != Some(&self.height) {
-                    let diff_bps = ((spot - index) * 10_000 / index).clamp(
-                        -(minuend_types::FUNDING_CAP_BPS as i128),
-                        minuend_types::FUNDING_CAP_BPS as i128,
-                    );
-                    if diff_bps != 0 {
-                        self.transfer_funding(market, funding_index, diff_bps);
-                    }
-                    // Record consideration even when diff_bps == 0: a later
-                    // report at this height must not pay either.
-                    self.last_funding_height.insert(market, self.height);
+        // Unclamped median: the reporter consensus, even while the
+        // effective price lags behind the step band.
+        self.last_index.insert(asset, median);
+        let index = self.index_price(asset, median);
+        let effective = match self.price(asset) {
+            // First quote: the median, unless it already sits outside the
+            // index band (external index), then bootstrap to the index.
+            None if index != 0 && !Self::within_band(median, index) => index,
+            None => median,
+            Some(cur) => {
+                // Base = price at the start of this height.
+                let base = match self.price_base.get(&asset) {
+                    Some(&(h, p)) if h == self.height => p,
+                    _ => cur,
+                };
+                self.price_base.insert(asset, (self.height, base));
+                // Signed prices: bands are measured on magnitudes.
+                let band = |anchor: Price| {
+                    let a = i128::from(anchor);
+                    (a - a.abs() / 10, a + a.abs() / 10)
+                };
+                let (lo, hi) = band(base);
+                let mut c = i128::from(median).clamp(lo, hi);
+                if index != 0 {
+                    // Pull into the index band, then re-apply the step
+                    // band: when the two bands are disjoint the price moves
+                    // one full step TOWARD the index, so it always converges
+                    // instead of sticking at the old value.
+                    let (ilo, ihi) = band(index);
+                    c = c.clamp(ilo, ihi).clamp(lo, hi);
                 }
+                i64::try_from(c).unwrap_or(cur)
             }
-        }
+        };
+        self.prices.insert(asset, effective);
+        self.record_twap_sample(asset, median, caller_seq);
         Ok(())
-    }
-
-    /// Two-phase peer-to-peer funding transfer: Phase 1 collects signed
-    /// payments in ascending AccountId order, Phase 2a debits payers clamped
-    /// at non-negative collateral into a budget, Phase 2b credits receivers
-    /// until the budget is spent. Conservation is exact; insurance
-    /// participates like any account.
-    fn transfer_funding(&mut self, market: MarketId, funding_index: Price, diff_bps: i128) {
-        // Phase 1: signed payments in ascending AccountId order.
-        let payments: Vec<(AccountId, i128)> = self
-            .accounts
-            .iter()
-            .filter_map(|(id, a)| {
-                a.positions.get(&market).map(|pos| {
-                    (
-                        *id,
-                        minuend_types::signed_notional_usd(pos.qty, funding_index) * diff_bps
-                            / 10_000,
-                    )
-                })
-            })
-            .filter(|(_, p)| *p != 0)
-            .collect();
-        // Phase 2a: debit payers, clamped at non-negative collateral.
-        let mut budget: i128 = 0;
-        for (id, payment) in &payments {
-            if *payment <= 0 {
-                continue;
-            }
-            if let Some(a) = self.accounts.get_mut(id) {
-                let debit = (*payment).min(a.collateral().max(0));
-                *a.collateral_mut() -= debit;
-                budget += debit;
-            }
-        }
-        // Phase 2b: credit receivers until the budget is spent.
-        for (id, payment) in &payments {
-            if budget == 0 {
-                break;
-            }
-            if *payment >= 0 {
-                continue;
-            }
-            let want = -*payment;
-            let credit = want.min(budget);
-            if let Some(a) = self.accounts.get_mut(id) {
-                *a.collateral_mut() += credit;
-            }
-            budget -= credit;
-        }
     }
 
     pub fn account_mut(&mut self, id: AccountId) -> &mut Account {
@@ -926,13 +806,24 @@ fn meta_leaf(state: &ChainState) -> [u8; 32] {
     // batches that differ only in burn totals or id allocation.
     b.extend_from_slice(&state.perp_burned.to_le_bytes());
     b.extend_from_slice(&state.next_proposal_id.to_le_bytes());
-    // Per-market price state: every market's mark and oracle funding index
-    // (last_index) are committed in marks' BTreeMap order, so replays cannot
-    // diverge on price/funding state outside the account tree.
-    for (m, mark) in &state.marks {
-        b.extend_from_slice(&m.0.to_le_bytes());
-        b.extend_from_slice(&mark.to_le_bytes());
-        b.extend_from_slice(&state.last_index.get(m).copied().unwrap_or(0).to_le_bytes());
+    // Per-asset price state: effective prices, their step-band anchors and
+    // the unclamped medians, each length-prefixed in BTreeMap order, so
+    // replays cannot diverge on price state outside the account tree.
+    b.extend_from_slice(&(state.prices.len() as u32).to_le_bytes());
+    for (a, p) in &state.prices {
+        b.extend_from_slice(&a.0.to_le_bytes());
+        b.extend_from_slice(&p.to_le_bytes());
+    }
+    b.extend_from_slice(&(state.price_base.len() as u32).to_le_bytes());
+    for (a, (h, p)) in &state.price_base {
+        b.extend_from_slice(&a.0.to_le_bytes());
+        b.extend_from_slice(&h.to_le_bytes());
+        b.extend_from_slice(&p.to_le_bytes());
+    }
+    b.extend_from_slice(&(state.last_index.len() as u32).to_le_bytes());
+    for (a, p) in &state.last_index {
+        b.extend_from_slice(&a.0.to_le_bytes());
+        b.extend_from_slice(&p.to_le_bytes());
     }
     // Oracle bonding / TWAP state committed for replay determinism
     b.extend_from_slice(&(state.oracle_bonds.len() as u32).to_le_bytes());
@@ -956,21 +847,6 @@ fn meta_leaf(state: &ChainState) -> [u8; 32] {
             b.extend_from_slice(&s.median.to_le_bytes());
         }
     }
-    b.extend_from_slice(&(state.funding_twap.len() as u32).to_le_bytes());
-    for (m, window) in &state.funding_twap {
-        b.extend_from_slice(&m.0.to_le_bytes());
-        b.extend_from_slice(&(window.len() as u32).to_le_bytes());
-        for s in window {
-            b.extend_from_slice(&s.seq.to_le_bytes());
-            b.extend_from_slice(&s.height.to_le_bytes());
-            b.extend_from_slice(&s.median.to_le_bytes());
-        }
-    }
-    b.extend_from_slice(&(state.funding_index_twap.len() as u32).to_le_bytes());
-    for (m, v) in &state.funding_index_twap {
-        b.extend_from_slice(&m.0.to_le_bytes());
-        b.extend_from_slice(&v.to_le_bytes());
-    }
     // External keeper price ring (doc 06 §2.3): empty in v1 BondedMedianTwap
     // (zero bytes beyond the length prefix), committed for forward compat.
     b.extend_from_slice(&(state.external_price_ring.len() as u32).to_le_bytes());
@@ -987,14 +863,6 @@ fn meta_leaf(state: &ChainState) -> [u8; 32] {
     b.extend_from_slice(&(state.external_sources.len() as u32).to_le_bytes());
     for acct in &state.external_sources {
         b.extend_from_slice(&acct.0);
-    }
-    // Funding settlement clock: per-market last-considered height (non-peg
-    // dedupe) or peg interval clock, so replays cannot diverge on which
-    // heights/windows settled.
-    b.extend_from_slice(&(state.last_funding_height.len() as u32).to_le_bytes());
-    for (m, h) in &state.last_funding_height {
-        b.extend_from_slice(&m.0.to_le_bytes());
-        b.extend_from_slice(&h.to_le_bytes());
     }
     b.extend_from_slice(&[state.funding_source as u8]);
     // oracle_configs
@@ -1384,9 +1252,8 @@ pub fn wit_leaves(state: &ChainState) -> Vec<String> {
         }
     }
     for (market, params) in &state.markets {
-        let mark = state.marks.get(market).copied().unwrap_or(0);
         leaves.push(format!(
-            "meta:{}:{}:{}:{}:{}:{}:{}:{}",
+            "meta:{}:{}:{}:{}:{}:{}:{}",
             market.0,
             params.tick_size,
             params.im_bps,
@@ -1394,8 +1261,13 @@ pub fn wit_leaves(state: &ChainState) -> Vec<String> {
             params.taker_fee_bps,
             params.keeper_reward_bps,
             if params.delisted { 1 } else { 0 },
-            mark
         ));
+    }
+    // Effective oracle price per asset: px:{asset}:{price}. Risk
+    // predicates (health, haircut) read these instead of trusting the
+    // operator's arithmetic inputs.
+    for (asset, price) in &state.prices {
+        leaves.push(format!("px:{}:{}", asset.0, price));
     }
     leaves.sort();
     if leaves.is_empty() {
@@ -1411,7 +1283,7 @@ pub fn wit_root(state: &ChainState) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use minuend_types::USD_SCALE;
+    use minuend_types::{PRICE_SCALE, USD_SCALE};
 
     #[test]
     fn asset_registry_is_committed_in_state_root() {
@@ -1437,7 +1309,7 @@ mod tests {
         let mut s = ChainState::new();
         // Negative medians: the pre-fix `u128` cast wrapped in release and
         // panicked on overflow in debug (`cargo test` is debug).
-        let q = s.oracle_twap.entry(BTC_USD).or_default();
+        let q = s.oracle_twap.entry(AssetId(0)).or_default();
         for (seq, median) in [(1, -100), (2, -300)] {
             q.push_back(TwapSample {
                 seq,
@@ -1445,9 +1317,9 @@ mod tests {
                 median,
             });
         }
-        assert_eq!(s.compute_twap(BTC_USD), Some(-200));
+        assert_eq!(s.compute_twap(AssetId(0)), Some(-200));
         // Empty / single-sample rings stay None instead of dividing by zero.
-        assert_eq!(s.compute_twap(minuend_types::MarketId(9)), None);
+        assert_eq!(s.compute_twap(AssetId(9)), None);
     }
 
     #[test]
@@ -1463,61 +1335,6 @@ mod tests {
         assert_ne!(p2.leaf, p.leaf);
     }
 
-    #[test]
-    fn funding_transfers_long_to_short_and_conserves() {
-        let mut s = ChainState::new();
-        let long = AccountId([9; 32]);
-        let short = AccountId([8; 32]);
-        s.account_mut(long)
-            .credit(1_000_000 * USD_SCALE as i128)
-            .unwrap();
-        s.account_mut(short)
-            .credit(1_000_000 * USD_SCALE as i128)
-            .unwrap();
-
-        // Both hold 1 BTC at 100_000 (seeded directly; there is no order
-        // book any more): long +1, short -1.
-        let px = 100_000 * minuend_types::PRICE_SCALE as i64;
-        for (id, qty) in [(long, 1i64), (short, -1i64)] {
-            s.account_mut(id).positions.insert(
-                BTC_USD,
-                minuend_account::Position {
-                    market: BTC_USD,
-                    qty: qty * minuend_types::QTY_SCALE as i64,
-                    entry_price: px,
-                },
-            );
-        }
-
-        // Bonded oracles report; funding settles once >= 2 reports exist.
-        // Tick 1 at spot: single report → median 100k, mark unchanged,
-        // no funding yet.
-        let oa = AccountId([5; 32]);
-        let ob = AccountId([6; 32]);
-        s.oracle_bonds.insert(oa, minuend_types::ORACLE_BOND_PERP);
-        s.oracle_bonds.insert(ob, minuend_types::ORACLE_BOND_PERP);
-        s.apply_report(oa, BTC_USD, 100_000 * minuend_types::PRICE_SCALE as i64, 1)
-            .unwrap();
-        let pre_funding = s.accounts[&long].collateral() + s.accounts[&short].collateral();
-
-        // Tick 2: reports {89k, 100k}; median = sorted[(len-1)/2] = 89k
-        // (the smaller middle when even). |89k − 100k| = 11k > 10k, so the
-        // ±10% cap holds the spot mark at 100k while the index drops to
-        // 89k: premium > 0 → long pays short.
-        s.apply_report(ob, BTC_USD, 89_000 * minuend_types::PRICE_SCALE as i64, 2)
-            .unwrap();
-
-        let long_bal = s.accounts[&long].collateral();
-        let short_bal = s.accounts[&short].collateral();
-        // Long paid, short received (premium > 0).
-        assert!(long_bal < short_bal, "long must fund short in premium");
-        // Peer-to-peer funding must conserve collateral (sub-unit dust at
-        // most): nothing leaks to or from other accounts here.
-        assert!(
-            pre_funding - (long_bal + short_bal) < USD_SCALE as i128,
-            "funding must conserve total collateral"
-        );
-    }
     #[test]
     fn aa_proof_for_refuses_over_deep_trees() {
         // 2^16 leaves need exactly MAX_AA_TREE_DEPTH siblings; one more leaf
@@ -1541,26 +1358,26 @@ mod tests {
         let mut s = ChainState::new();
         let keeper = AccountId([7; 32]);
         // One sample: below FUNDING_TWAP_MIN_SAMPLES → None.
-        s.apply_external_price(keeper, BTC_USD, 90_000 * PRICE_SCALE as i64, 0, 1);
-        assert_eq!(s.external_twap(BTC_USD), None);
+        s.apply_external_price(keeper, AssetId(0), 90_000 * PRICE_SCALE as i64, 0, 1);
+        assert_eq!(s.external_twap(AssetId(0)), None);
         // Second distinct-height sample: TWAP forms.
         s.height += 1;
-        s.apply_external_price(keeper, BTC_USD, 92_000 * PRICE_SCALE as i64, 0, 2);
+        s.apply_external_price(keeper, AssetId(0), 92_000 * PRICE_SCALE as i64, 0, 2);
         assert_eq!(
-            s.external_twap(BTC_USD),
+            s.external_twap(AssetId(0)),
             Some((90_000 * PRICE_SCALE as i64 + 92_000 * PRICE_SCALE as i64) / 2)
         );
         // Feed dies: past FUNDING_EXTERNAL_MAX_STALENESS the ring reads as
-        // stale (None) so effective_funding_index falls back (doc 06 §2.6).
+        // stale (None) so index_price falls back (doc 06 §2.6).
         s.height += minuend_types::FUNDING_EXTERNAL_MAX_STALENESS + 1;
-        assert_eq!(s.external_twap(BTC_USD), None);
+        assert_eq!(s.external_twap(AssetId(0)), None);
         // Window cap holds the ring bounded at FUNDING_TWAP_WINDOW samples.
         for i in 0..(minuend_types::FUNDING_TWAP_WINDOW + 10) {
             s.height += 1;
-            s.apply_external_price(keeper, BTC_USD, 50_000 * PRICE_SCALE as i64, 0, i);
+            s.apply_external_price(keeper, AssetId(0), 50_000 * PRICE_SCALE as i64, 0, i);
         }
         assert_eq!(
-            s.external_price_ring[&BTC_USD].len(),
+            s.external_price_ring[&AssetId(0)].len(),
             minuend_types::FUNDING_TWAP_WINDOW as usize
         );
     }
@@ -1572,51 +1389,127 @@ mod tests {
         let ob = AccountId([6; 32]);
         s.oracle_bonds.insert(oa, minuend_types::ORACLE_BOND_PERP);
         s.oracle_bonds.insert(ob, minuend_types::ORACLE_BOND_PERP);
-        // Two reporters, same height, same median → one funding sample.
-        s.apply_report(oa, BTC_USD, 90_000 * PRICE_SCALE as i64, 1)
+        // Two reporters, same height, same median → one TWAP sample.
+        s.apply_report(oa, AssetId(0), 90_000 * PRICE_SCALE as i64, 1)
             .unwrap();
-        s.apply_report(ob, BTC_USD, 90_000 * PRICE_SCALE as i64, 2)
+        s.apply_report(ob, AssetId(0), 90_000 * PRICE_SCALE as i64, 2)
             .unwrap();
-        assert_eq!(s.funding_twap[&BTC_USD].len(), 1);
+        assert_eq!(s.oracle_twap[&AssetId(0)].len(), 1);
         // New height, new median → new sample with that height's seq.
         s.height += 1;
-        s.apply_report(oa, BTC_USD, 91_000 * PRICE_SCALE as i64, 7)
+        s.apply_report(oa, AssetId(0), 91_000 * PRICE_SCALE as i64, 7)
             .unwrap();
-        let q = &s.funding_twap[&BTC_USD];
+        let q = &s.oracle_twap[&AssetId(0)];
         assert_eq!(q.len(), 2);
         assert_eq!(q.back().unwrap().seq, 7);
         assert_eq!(q.back().unwrap().height, 1);
     }
-    #[test]
-    fn negative_mark_moves_by_capped_steps() {
-        let mut s = ChainState::new();
+    fn bonded_pair(s: &mut ChainState) -> (AccountId, AccountId) {
         let oa = AccountId([5; 32]);
         let ob = AccountId([6; 32]);
         s.oracle_bonds.insert(oa, minuend_types::ORACLE_BOND_PERP);
         s.oracle_bonds.insert(ob, minuend_types::ORACLE_BOND_PERP);
-        // Seed a negative mark directly (fills can print negative; oracles
-        // never saw this market, so no median exists yet).
-        s.marks.insert(BTC_USD, -100_000 * PRICE_SCALE as i64);
-        // Two +5%-magnitude steps: each median sits inside the ±10% band
-        // measured on |old|, so the negative mark keeps moving instead of
-        // freezing (the pre-signed bug: `dev <= negative` never held).
-        for (px, seq) in [
-            (-105_000 * PRICE_SCALE as i64, 1),
-            (-110_250 * PRICE_SCALE as i64, 2),
-        ] {
-            s.apply_report(oa, BTC_USD, px, seq).unwrap();
-            s.apply_report(ob, BTC_USD, px, seq + 10).unwrap();
-            assert_eq!(*s.marks.get(&BTC_USD).unwrap(), px);
+        (oa, ob)
+    }
+
+    fn report_both(s: &mut ChainState, (oa, ob): (AccountId, AccountId), px: Price) {
+        s.apply_report(oa, AssetId(1), px, s.seq).unwrap();
+        s.apply_report(ob, AssetId(1), px, s.seq + 1).unwrap();
+    }
+
+    #[test]
+    fn negative_price_moves_by_capped_steps() {
+        let mut s = ChainState::new();
+        let pair = bonded_pair(&mut s);
+        let p = |x: i64| x * PRICE_SCALE as i64;
+        // Unpriced at genesis; the first quote sets the price outright.
+        assert_eq!(s.price(AssetId(1)), None);
+        report_both(&mut s, pair, p(-100_000));
+        assert_eq!(s.price(AssetId(1)), Some(p(-100_000)));
+        // +5%-magnitude steps on later heights stay inside both bands
+        // (measured on |old|), so a negative price keeps moving.
+        for px in [p(-105_000), p(-110_250)] {
+            s.height += 1;
+            report_both(&mut s, pair, px);
+            assert_eq!(s.price(AssetId(1)), Some(px));
         }
-        // A jump beyond the band still clamps: +200% spike rejected.
-        s.apply_report(oa, BTC_USD, -300_000 * PRICE_SCALE as i64, 3)
-            .unwrap();
-        s.apply_report(ob, BTC_USD, -300_000 * PRICE_SCALE as i64, 13)
-            .unwrap();
+        // A spike is CLAMPED to one 10% step, not adopted.
+        s.height += 1;
+        report_both(&mut s, pair, p(-300_000));
+        assert_eq!(s.price(AssetId(1)), Some(p(-121_275)));
+    }
+
+    #[test]
+    fn price_follows_a_real_crash_instead_of_freezing() {
+        // Bug fixed in D1: the per-market mark kept its old value whenever
+        // the median moved more than 10%, so after a real 50% crash it
+        // never updated again. Now it steps toward the median every height.
+        let mut s = ChainState::new();
+        let pair = bonded_pair(&mut s);
+        let p = |x: i64| x * PRICE_SCALE as i64;
+        report_both(&mut s, pair, p(100));
+        let mut last = p(100);
+        for _ in 0..40 {
+            s.height += 1;
+            report_both(&mut s, pair, p(50));
+            let now = s.price(AssetId(1)).unwrap();
+            // Never more than one 10% step per height.
+            assert!((last - now) * 10 <= last, "{last} -> {now}");
+            assert!(now <= last);
+            last = now;
+        }
+        assert_eq!(last, p(50), "the price must reach the new consensus");
+    }
+
+    #[test]
+    fn slash_is_per_asset_and_wipes_every_quote_of_the_liar() {
+        let mut s = ChainState::new();
+        let (honest, liar) = bonded_pair(&mut s);
+        let p = |x: i64| x * PRICE_SCALE as i64;
+        // The liar also quotes asset 0 honestly; slashing on asset 1 must
+        // still remove it from every asset's median.
+        s.apply_report(liar, AssetId(0), p(1), 0).unwrap();
+        for _ in 0..3 {
+            s.height += 1;
+            s.apply_report(honest, AssetId(1), p(100), s.seq).unwrap();
+            s.apply_report(liar, AssetId(1), p(200), s.seq).unwrap();
+        }
+        let challenger = AccountId([7; 32]);
+        // Wrong asset: no TWAP / no history there → not eligible.
         assert_eq!(
-            *s.marks.get(&BTC_USD).unwrap(),
-            -110_250 * PRICE_SCALE as i64
+            s.apply_slash(challenger, liar, AssetId(5)),
+            Err(StateError::NotFound)
         );
+        assert_eq!(
+            s.apply_slash(challenger, liar, AssetId(0)),
+            Err(StateError::SlashNotEligible)
+        );
+        s.apply_slash(challenger, liar, AssetId(1)).unwrap();
+        assert!(!s.oracle_bonds.contains_key(&liar));
+        assert!(s.oracle_reports.keys().all(|(_, o)| *o != liar));
+        assert_eq!(s.recompute_median(AssetId(0)), None);
+        assert!(s.perp_balance(challenger) > 0, "challenger rewarded");
+    }
+
+    #[test]
+    fn several_reports_in_one_height_move_one_step_at_most() {
+        let mut s = ChainState::new();
+        let pair = bonded_pair(&mut s);
+        let p = |x: i64| x * PRICE_SCALE as i64;
+        report_both(&mut s, pair, p(100));
+        s.height += 1;
+        // Ten report rounds inside the same height: the band anchors on the
+        // price at the start of the height, so it still moves one step.
+        for _ in 0..10 {
+            report_both(&mut s, pair, p(10));
+        }
+        assert_eq!(s.price(AssetId(1)), Some(p(90)));
+        // Prices are committed: a different price changes the root.
+        let root = s.state_root();
+        s.prices.insert(AssetId(1), p(91));
+        assert_ne!(s.state_root(), root);
+        // ...and visible to the dispute layer as px: witness leaves.
+        assert!(wit_leaves(&s).contains(&format!("px:1:{}", p(91))));
     }
     #[test]
     fn balance_leaves_are_per_asset_and_keep_w_after_zero() {

@@ -61,7 +61,8 @@ pub const ORACLE_SLASH_ACTIVATION_HEIGHT: Height = 0;
 pub const FUNDING_TWAP_ACTIVATION_HEIGHT: Height = 0;
 pub const STAKE_ORACLE_TAG: u8 = 14;
 pub const UNSTAKE_ORACLE_TAG: u8 = 15;
-pub const SLASH_ORACLE_TAG: u8 = 16;
+/// SlashOracle tag. 16 was the per-market op; per-asset since D1.
+pub const SLASH_ORACLE_TAG: u8 = 21;
 pub const ORACLE_UNBOND_HEIGHTS: Height = 256;
 pub const ORACLE_TWAP_WINDOW: Height = 256;
 pub const ORACLE_TWAP_MAX: Height = 1800;
@@ -77,7 +78,10 @@ pub const FUNDING_TWAP_WINDOW_MAX: u64 = 1800;
 pub const FUNDING_EXTERNAL_MAX_STALENESS: Height = 32;
 // ---------------------------------------------------------------------------
 /// canonical_bytes op tags reserved by the v2 additions.
-pub const UPDATE_EXTERNAL_PRICE_TAG: u8 = 17;
+/// External price tick tag. 17 was the per-market op; per-asset since D1.
+pub const UPDATE_EXTERNAL_PRICE_TAG: u8 = 22;
+/// Per-asset ReportPrice tag (D1). The per-market ReportPrice was 6.
+pub const REPORT_PRICE_TAG: u8 = 20;
 /// canonical_bytes tags of the multi-asset deposit/withdraw ops (unified
 /// account C3). The retired Deposit/Withdraw/GovDeposit/GovWithdraw tags
 /// (3, 4, 8, 9) are never reused.

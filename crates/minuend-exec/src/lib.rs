@@ -364,22 +364,22 @@ impl Engine {
             Op::Liquidate { .. } => Err(RejectReason::NotLiquidatable),
             Op::ReportPrice {
                 oracle,
-                market,
+                asset,
                 price,
             } => {
-                // Bond gate: only PERP-bonded accounts may report prices;
-                // unknown markets have no book to index either.
+                // Bond gate: only PERP-bonded accounts may report prices,
+                // and only for registered assets.
                 if !self.state.oracle_bonds.contains_key(oracle) {
                     return Err(RejectReason::BadAccount);
                 }
-                if !self.state.markets.contains_key(market) {
+                if !self.state.assets.contains_key(asset) {
                     return Err(RejectReason::NotFound);
                 }
                 // Doc 06 §2.7: pass the pre-increment global seq so TWAP
                 // samples carry intra-height ordering without wall clocks.
                 let caller_seq = self.state.seq;
                 self.state
-                    .apply_report(*oracle, *market, *price, caller_seq)
+                    .apply_report(*oracle, *asset, *price, caller_seq)
                     .map_err(map_state)?;
                 Ok(())
             }
@@ -403,16 +403,16 @@ impl Engine {
             Op::SlashOracle {
                 challenger,
                 target,
-                market,
-            } => self.slash_oracle(*challenger, *target, *market),
+                asset,
+            } => self.slash_oracle(*challenger, *target, *asset),
             Op::UpdateExternalPrice {
                 source,
-                market,
+                asset,
                 price,
                 source_id,
             } => {
                 let caller_seq = self.state.seq;
-                self.update_external_price(*source, *market, *price, *source_id, caller_seq)
+                self.update_external_price(*source, *asset, *price, *source_id, caller_seq)
             }
         }
     }
@@ -525,8 +525,11 @@ impl Engine {
             return Err(RejectReason::Risk);
         }
         if asset == COLLATERAL_ASSET {
-            // Collateral leaves only through the margin check.
-            let marks = self.state.marks.clone();
+            // Collateral leaves only through the margin check. Positions
+            // are priced per market and no market mark exists any more
+            // (the oracle prices assets), so any legacy position is
+            // unmarked and blocks the withdrawal (reduce-only).
+            let marks = std::collections::BTreeMap::new();
             let params = self.state.markets.clone();
             self.state
                 .account_mut(account)
@@ -734,21 +737,21 @@ impl Engine {
         &mut self,
         challenger: AccountId,
         target: AccountId,
-        market: MarketId,
+        asset: AssetId,
     ) -> Result<(), RejectReason> {
         self.state
-            .apply_slash(challenger, target, market)
+            .apply_slash(challenger, target, asset)
             .map_err(map_state)?;
         Ok(())
     }
 
     /// External keeper price intake (doc 06 §2.6): gated on the
     /// AggregatedExternal source selection, the governance allowlist, and a
-    /// live known market. Writes only the sidechain-internal ring.
+    /// registered asset. Writes only the sidechain-internal ring.
     fn update_external_price(
         &mut self,
         source: AccountId,
-        market: MarketId,
+        asset: AssetId,
         price: Price,
         source_id: u8,
         caller_seq: Seq,
@@ -759,11 +762,11 @@ impl Engine {
         if !self.state.external_sources.contains(&source) {
             return Err(RejectReason::BadAccount);
         }
-        if !self.state.markets.contains_key(&market) || price == 0 {
+        if !self.state.assets.contains_key(&asset) || price == 0 {
             return Err(RejectReason::NotFound);
         }
         self.state
-            .apply_external_price(source, market, price, source_id, caller_seq);
+            .apply_external_price(source, asset, price, source_id, caller_seq);
         Ok(())
     }
 }
@@ -1021,7 +1024,7 @@ mod tests {
             vec![genesis_id()],
             Op::ReportPrice {
                 oracle: acct_of(&sk(5)),
-                market: BTC_USD,
+                asset: COLLATERAL_ASSET,
                 price: 100_000 * PRICE_SCALE as i64,
             },
             &sk(5),
@@ -1908,7 +1911,7 @@ mod tests {
             parents,
             Op::ReportPrice {
                 oracle: acct_of(secret),
-                market: BTC_USD,
+                asset: COLLATERAL_ASSET,
                 price: px,
             },
             secret,
@@ -1921,13 +1924,13 @@ mod tests {
         px: Price,
         source_id: u8,
     ) -> Unit {
-        external_price_on(parents, secret, BTC_USD, px, source_id)
+        external_price_on(parents, secret, COLLATERAL_ASSET, px, source_id)
     }
 
     fn external_price_on(
         parents: Vec<UnitId>,
         secret: &[u8; 32],
-        market: MarketId,
+        asset: AssetId,
         px: Price,
         source_id: u8,
     ) -> Unit {
@@ -1935,7 +1938,7 @@ mod tests {
             parents,
             Op::UpdateExternalPrice {
                 source: acct_of(secret),
-                market,
+                asset,
                 price: px,
                 source_id,
             },
@@ -1965,7 +1968,7 @@ mod tests {
     }
 
     #[test]
-    fn external_anchor_wiring_overrides_funding_index_when_active() {
+    fn external_anchor_wiring_overrides_price_index_when_active() {
         let mut eng = activated_engine();
         eng.state.height = minuend_types::FUNDING_TWAP_ACTIVATION_HEIGHT;
         eng.state.funding_source = minuend_types::FundingSourceKind::AggregatedExternal;
@@ -1984,8 +1987,8 @@ mod tests {
         let mut tip = genesis_id();
         prime_bonded_twap(&mut eng, &mut tip, &oa, &ob, 90_000 * PRICE_SCALE as i64, 4);
         assert_eq!(
-            eng.state.funding_index_twap[&BTC_USD],
-            90_000 * PRICE_SCALE as i64
+            eng.state.compute_twap(COLLATERAL_ASSET),
+            Some(90_000 * PRICE_SCALE as i64)
         );
 
         // Keeper posts an external anchor at 95k through the real dispatch
@@ -1998,22 +2001,22 @@ mod tests {
         let _ = unit_id(&e2);
         eng.ingest(e2).unwrap();
         assert_eq!(
-            eng.state.external_twap(BTC_USD),
+            eng.state.external_twap(COLLATERAL_ASSET),
             Some(95_000 * PRICE_SCALE as i64)
         );
         assert_eq!(
             eng.state
-                .effective_funding_index(BTC_USD, 90_000 * PRICE_SCALE as i64),
+                .index_price(COLLATERAL_ASSET, 90_000 * PRICE_SCALE as i64),
             95_000 * PRICE_SCALE as i64,
             "fresh external ring must override the bonded-median TWAP"
         );
 
         // Feed dies: after MAX_STALENESS heights the index falls back to the
-        // bonded TWAP so funding never freezes (doc §2.6 rule 2).
+        // bonded TWAP so the index never freezes (doc §2.6 rule 2).
         eng.state.height += minuend_types::FUNDING_EXTERNAL_MAX_STALENESS + 1;
         assert_eq!(
             eng.state
-                .effective_funding_index(BTC_USD, 90_000 * PRICE_SCALE as i64),
+                .index_price(COLLATERAL_ASSET, 90_000 * PRICE_SCALE as i64),
             90_000 * PRICE_SCALE as i64
         );
     }

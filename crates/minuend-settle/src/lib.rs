@@ -2246,10 +2246,10 @@ mod tests {
             eng.state.oracle_unbonding.insert(oracle, 5);
             eng.state
                 .oracle_reports
-                .insert((MKT, oracle), PRICE_SCALE as i64);
+                .insert((COLLATERAL_ASSET, oracle), PRICE_SCALE as i64);
             eng.state
                 .oracle_report_history
-                .insert((MKT, oracle), Default::default());
+                .insert((COLLATERAL_ASSET, oracle), Default::default());
             let pre = eng.clone();
             (eng, pre, vec![did])
         };

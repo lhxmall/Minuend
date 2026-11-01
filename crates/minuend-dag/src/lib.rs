@@ -1,7 +1,8 @@
 use ed25519_dalek::{Signature, VerifyingKey};
 use minuend_types::{
     account_id_from_pubkey, sha256, AccountId, AssetId, MarketId, Price, UnitId, Usd,
-    ASSET_DEPOSIT_TAG, ASSET_WITHDRAW_TAG, MAX_PARENTS, UPDATE_EXTERNAL_PRICE_TAG,
+    ASSET_DEPOSIT_TAG, ASSET_WITHDRAW_TAG, MAX_PARENTS, REPORT_PRICE_TAG, SLASH_ORACLE_TAG,
+    UPDATE_EXTERNAL_PRICE_TAG,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -28,10 +29,11 @@ pub enum Op {
         nonce: u64,
     },
     /// Bonded-oracle price report: writes/updates the reporter's latest quote
-    /// for `market`; the effective mark is the median across reporters.
+    /// for `asset` (USD per whole token, scaled by `PRICE_SCALE`); the
+    /// effective price is the banded median across reporters.
     ReportPrice {
         oracle: AccountId,
-        market: MarketId,
+        asset: AssetId,
         price: Price,
     },
     /// On-chain parameter proposal for `market`; `key` is a `ParamKey` u8.
@@ -64,13 +66,13 @@ pub enum Op {
     SlashOracle {
         challenger: AccountId,
         target: AccountId,
-        market: MarketId,
+        asset: AssetId,
     },
     /// External price tick posted by an allowlisted keeper (doc 06 §2.6).
     /// Gated on `funding_source == AggregatedExternal`; rejected otherwise.
     UpdateExternalPrice {
         source: AccountId,
-        market: MarketId,
+        asset: AssetId,
         price: Price,
         source_id: u8,
     },
@@ -160,12 +162,12 @@ fn encode_op(b: &mut Vec<u8>, op: &Op) {
         }
         Op::ReportPrice {
             oracle,
-            market,
+            asset,
             price,
         } => {
-            b.push(6);
+            b.push(REPORT_PRICE_TAG);
             b.extend_from_slice(&oracle.0);
-            b.extend_from_slice(&market.0.to_le_bytes());
+            b.extend_from_slice(&asset.0.to_le_bytes());
             b.extend_from_slice(&price.to_le_bytes());
         }
         Op::CreateProposal {
@@ -219,22 +221,22 @@ fn encode_op(b: &mut Vec<u8>, op: &Op) {
         Op::SlashOracle {
             challenger,
             target,
-            market,
+            asset,
         } => {
-            b.push(16);
+            b.push(SLASH_ORACLE_TAG);
             b.extend_from_slice(&challenger.0);
             b.extend_from_slice(&target.0);
-            b.extend_from_slice(&market.0.to_le_bytes());
+            b.extend_from_slice(&asset.0.to_le_bytes());
         }
         Op::UpdateExternalPrice {
             source,
-            market,
+            asset,
             price,
             source_id,
         } => {
             b.push(UPDATE_EXTERNAL_PRICE_TAG);
             b.extend_from_slice(&source.0);
-            b.extend_from_slice(&market.0.to_le_bytes());
+            b.extend_from_slice(&asset.0.to_le_bytes());
             b.extend_from_slice(&price.to_le_bytes());
             b.push(*source_id);
         }
