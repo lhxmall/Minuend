@@ -22,7 +22,10 @@ use minuend_state::obyte_merkle;
 use serde_json::{json, Map, Value};
 
 /// Predicates the risk dispute AA judges (the poster routes these there).
-pub const RISK_PREDS: &[&str] = &["transfer"];
+pub const RISK_PREDS: &[&str] = &["transfer", "supply"];
+
+/// Every risk dispute AA (the risk AA and its children).
+pub const RISK_AA_FILES: &[&str] = &["minuend_dispute_risk.aa", "minuend_dispute_supply.aa"];
 
 /// Most decimal digits an AA input may have: two 13-digit chunks keep
 /// every partial sum below 15 significant digits.
@@ -34,6 +37,9 @@ pub fn risk_proof(batch: &Batch, k: usize, op: &str, replay_pre: &[String]) -> O
     let pre = posted_pre(batch, k, replay_pre);
     if op.starts_with("t:") {
         return transfer_proof(batch, k, op, &pre);
+    }
+    if op.starts_with("ia:") || op.starts_with("mi:") {
+        return supply_proof(batch, k, op, &pre);
     }
     None
 }
@@ -73,15 +79,13 @@ pub(crate) fn header(
     Some(d)
 }
 
-/// Read row `pfx` in the sorted tree `leaves` the way the AA's `$val`
-/// getter does: `(value, proof object)`. A member gives the field after
-/// the prefix up to the next `:`; an absent row gives `"0"` with the
-/// adjacent pair around the prefix.
-pub(crate) fn row(leaves: &[String], pfx: &str) -> Option<(String, Value)> {
+/// Row `pfx` in the sorted tree `leaves` as the AA's `$get` getter reads
+/// it: `(member leaf, proof object)`, or `("", adjacent pair)` when no
+/// leaf starts with the prefix.
+pub(crate) fn row_leaf(leaves: &[String], pfx: &str) -> Option<(String, Value)> {
     if let Some(i) = leaves.iter().position(|l| l.starts_with(pfx)) {
-        let v = leaves[i][pfx.len()..].split(':').next()?.to_string();
         return Some((
-            v,
+            leaves[i].clone(),
             json!({"leaf": leaves[i], "proof": proof_json(leaves, i)}),
         ));
     }
@@ -90,7 +94,7 @@ pub(crate) fn row(leaves: &[String], pfx: &str) -> Option<(String, Value)> {
         return None;
     }
     Some((
-        "0".into(),
+        String::new(),
         json!({
             "left": leaves[pos - 1],
             "left_proof": proof_json(leaves, pos - 1),
@@ -100,13 +104,34 @@ pub(crate) fn row(leaves: &[String], pfx: &str) -> Option<(String, Value)> {
     ))
 }
 
+/// The AA's `$fld`: first field after the prefix, `"0"` for an absent row.
+pub(crate) fn fld(leaf: &str, pfx: &str) -> String {
+    if leaf.is_empty() {
+        return "0".into();
+    }
+    let t = leaf.get(pfx.len()..).unwrap_or("");
+    t.split(':').next().unwrap_or("").to_string()
+}
+
+/// [`row_leaf`] reduced to the first field (`$get` + `$fld`).
+pub(crate) fn row(leaves: &[String], pfx: &str) -> Option<(String, Value)> {
+    let (l, o) = row_leaf(leaves, pfx)?;
+    Some((fld(&l, pfx), o))
+}
+
+/// The AA's `$dig`: a canonical non-negative decimal of any length.
+pub(crate) fn dig(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && (s == "0" || !s.starts_with('0'))
+}
+
+/// The AA's `$lt` on canonical decimals of any length.
+pub(crate) fn lt(a: &str, b: &str) -> bool {
+    a.len() < b.len() || (a.len() == b.len() && a < b)
+}
+
 /// A canonical non-negative decimal the AA can take as an input.
 pub(crate) fn aa_num(s: &str) -> Option<u128> {
-    let canonical = !s.is_empty()
-        && s.len() <= MAX_AA_DIGITS
-        && s.bytes().all(|b| b.is_ascii_digit())
-        && (s == "0" || !s.starts_with('0'));
-    if canonical {
+    if dig(s) && s.len() <= MAX_AA_DIGITS {
         s.parse().ok()
     } else {
         None
@@ -179,6 +204,100 @@ fn transfer_proof(batch: &Batch, k: usize, op: &str, pre: &[String]) -> Option<B
     None
 }
 
+/// F2 rule for `ia:{issuer}:{decimals}:{max}:{mintable}:{initial}`: the
+/// op must have been valid (cap 1..=26 digits, initial within it) and the
+/// new asset's post `sup:` leaf (id = the pre `nai:` value) must be
+/// exactly `sup:{id}:{initial}:{max}:{mintable}:{issuer}`. `None` when a
+/// field is not a canonical decimal (the AA bounces).
+pub fn issue_is_fraud(op: &str, id: &str, post_leaf: &str) -> Option<bool> {
+    let p: Vec<&str> = op.split(':').collect();
+    if p.len() != 6 || p[0] != "ia" {
+        return Some(false);
+    }
+    let (max, initial) = (p[3], p[5]);
+    if !dig(max) || !dig(initial) {
+        return None;
+    }
+    let valid = max.len() <= MAX_AA_DIGITS && max != "0" && !lt(max, initial);
+    let expected = format!("sup:{id}:{initial}:{max}:{}:{}", p[4], p[1]);
+    Some(!(valid && post_leaf == expected))
+}
+
+/// F2 rule for `mi:{issuer}:{asset}:{amount}` on the pre/post `sup:`
+/// leaves: minting needs a native asset ('' = no `sup:` row), mintable,
+/// the right issuer, a non-zero amount within `max - supply`, and the post
+/// leaf must be the pre leaf with `supply + amount`.
+pub fn mint_is_fraud(op: &str, pre_leaf: &str, post_leaf: &str) -> Option<bool> {
+    let p: Vec<&str> = op.split(':').collect();
+    if p.len() != 4 || p[0] != "mi" {
+        return Some(false);
+    }
+    let amount = p[3];
+    if !dig(amount) {
+        return None;
+    }
+    if pre_leaf.is_empty() {
+        return Some(true);
+    }
+    let s: Vec<&str> = pre_leaf.split(':').collect();
+    if s.len() < 6 {
+        return None;
+    }
+    let (supply, max) = (aa_num(s[2])?, aa_num(s[3])?);
+    if max < supply {
+        return None;
+    }
+    let room = (max - supply).to_string();
+    if s[4] != "1" || s[5] != p[1] || amount == "0" || lt(&room, amount) {
+        return Some(true);
+    }
+    let next = supply + aa_num(amount)?;
+    let expected = format!("sup:{}:{next}:{}:1:{}", p[2], s[3], s[5]);
+    Some(post_leaf != expected)
+}
+
+/// The `supply` claim for an `ia:` or `mi:` op at `k`, fraud or not.
+pub fn supply_claim(batch: &Batch, k: usize, op: &str, pre: &[String]) -> Option<BuiltProof> {
+    let post = batch.leaf_trace.get(k)?;
+    let mut d = header(batch, k, op, pre)?;
+    let p: Vec<&str> = op.split(':').collect();
+    if op.starts_with("ia:") {
+        let (nai, nai_obj) = row_leaf(pre, "nai:")?;
+        let (_, post_obj) = row_leaf(post, &format!("sup:{}:", fld(&nai, "nai:")))?;
+        d.insert("nai".into(), nai_obj);
+        d.insert("post".into(), post_obj);
+    } else {
+        let pfx = format!("sup:{}:", p.get(2)?);
+        d.insert("pre".into(), row_leaf(pre, &pfx)?.1);
+        d.insert("post".into(), row_leaf(post, &pfx)?.1);
+    }
+    Some(BuiltProof {
+        pred: "supply".into(),
+        data: Value::Object(d),
+    })
+}
+
+/// F2: an applied issuance or mint that broke the supply rules.
+fn supply_proof(batch: &Batch, k: usize, op: &str, pre: &[String]) -> Option<BuiltProof> {
+    let post = batch.leaf_trace.get(k)?;
+    let fraud = if op.starts_with("ia:") {
+        let (nai, _) = row_leaf(pre, "nai:")?;
+        let id = fld(&nai, "nai:");
+        let (l1, _) = row_leaf(post, &format!("sup:{id}:"))?;
+        issue_is_fraud(op, &id, &l1)
+    } else {
+        let pfx = format!("sup:{}:", op.split(':').nth(2)?);
+        let (l0, _) = row_leaf(pre, &pfx)?;
+        let (l1, _) = row_leaf(post, &pfx)?;
+        mint_is_fraud(op, &l0, &l1)
+    };
+    if fraud == Some(true) {
+        supply_claim(batch, k, op, pre)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -225,6 +344,25 @@ mod tests {
         let list: Vec<String> = RISK_PREDS.iter().map(|p| format!("\"{p}\"")).collect();
         let line = format!("const RISK_PREDS = [{}];", list.join(", "));
         assert!(js.contains(&line), "{line}");
+    }
+
+    /// Every risk AA carries the same header, row and math getters.
+    #[test]
+    fn risk_aas_share_their_getters() {
+        let shared = |f: &str| -> String {
+            let src = std::fs::read_to_string(format!(
+                "{}/../../obyte-local/agents/{f}",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .unwrap();
+            let a = src.find("// ---- shared risk getters").expect(f);
+            let b = src.find("// ---- end shared risk getters").expect(f);
+            src[a..b].to_string()
+        };
+        let base = shared("minuend_dispute_risk.aa");
+        for f in RISK_AA_FILES {
+            assert_eq!(shared(f), base, "{f} drifted from minuend_dispute_risk.aa");
+        }
     }
 
     #[test]

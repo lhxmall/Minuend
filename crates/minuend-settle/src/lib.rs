@@ -2730,17 +2730,20 @@ mod tests {
         assert_eq!(aa.matches(&pinned).count(), 2, "genesis wit root {genesis}");
         let empty = minuend_state::obyte_merkle::root(&[]);
         assert!(!aa.contains(&format!("'{empty}'")), "stale empty sentinel");
-        // The risk dispute AA anchors its shared header the same way.
-        let risk = std::fs::read_to_string(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../obyte-local/agents/minuend_dispute_risk.aa"
-        ))
-        .unwrap();
-        assert_eq!(
-            risk.matches(&pinned).count(),
-            1,
-            "risk AA genesis wit root {genesis}"
-        );
+        // The risk dispute AAs anchor their shared header the same way.
+        for f in ["minuend_dispute_risk.aa", "minuend_dispute_supply.aa"] {
+            // (crates/minuend-watch RISK_AA_FILES)
+            let risk = std::fs::read_to_string(format!(
+                "{}/../../obyte-local/agents/{f}",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .unwrap();
+            assert_eq!(
+                risk.matches(&pinned).count(),
+                1,
+                "{f}: genesis wit root {genesis}"
+            );
+        }
     }
 
     #[test]

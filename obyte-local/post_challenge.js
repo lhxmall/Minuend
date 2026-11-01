@@ -40,11 +40,18 @@ async function main() {
   const pred = arg("pred", "deposit");
   // Risk predicates (crates/minuend-watch/src/prove_risk.rs RISK_PREDS)
   // live in minuend_dispute_risk.aa, bound to the rollup's second slot.
-  const RISK_PREDS = ["transfer"];
+  // Predicates of a child risk AA go to that child, which passes the
+  // verdict through the risk AA (named in the claim as `risk`).
+  const RISK_PREDS = ["transfer", "supply"];
+  const RISK_CHILD_KEYS = { supply: "dispute_supply_aa_address" };
   const isRisk = RISK_PREDS.includes(pred);
-  const dispute = isRisk
-    ? deploy.dispute_risk_aa_address || process.env.MINUEND_DISPUTE_RISK_AA
-    : deploy.dispute_aa_address || process.env.MINUEND_DISPUTE_AA;
+  const riskAa = deploy.dispute_risk_aa_address || process.env.MINUEND_DISPUTE_RISK_AA;
+  const childKey = RISK_CHILD_KEYS[pred];
+  const dispute = childKey
+    ? deploy[childKey]
+    : isRisk
+      ? riskAa
+      : deploy.dispute_aa_address || process.env.MINUEND_DISPUTE_AA;
   const rollup = deploy.rollup_aa_address || process.env.MINUEND_ROLLUP_AA;
   if (!dispute || !rollup) throw new Error("deployment.json dispute(_risk)_aa_address/rollup_aa_address missing");
   const proofFile = arg("proof");
@@ -98,10 +105,10 @@ async function main() {
 
   // The rollup address rides every challenge (#13: the rollup hardcodes
   // the dispute addresses, the disputes reference the rollup per-trigger).
-  const data = Object.assign({ height, pred, rollup }, proof);
+  const data = Object.assign({ height, pred, rollup }, childKey ? { risk: riskAa } : {}, proof);
   const r = await challenger.triggerAaWithData({
     toAddress: dispute,
-    amount: 20000,
+    amount: childKey ? 30000 : 20000,
     data,
   });
   if (r.error) throw new Error("challenge failed: " + r.error);
