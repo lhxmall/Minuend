@@ -86,6 +86,7 @@ const CHILDREN = {
   liqx: "RISK_LIQX_AA_HERE",
   liqp: "RISK_LIQP_AA_HERE",
   liqs: "RISK_LIQS_AA_HERE",
+  bond: "RISK_BOND_AA_HERE",
 };
 // The health AA (F4/F5 walk) hardcodes its two row AAs, which hash first.
 const ROW_SRC = {

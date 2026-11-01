@@ -8,8 +8,9 @@
 //   health                          <- hbal, hloan
 //   supply, borrow, repay, lpin, lpout, venue, vpost, vpos, frame, fend,
 //   eval, eint, pflow, pfchain,
-//   pfsum, liq, liqx, liqp, liqs    (risk children)
-//   risk                            <- the nineteen children above + health
+//   pfsum, liq, liqx, liqp, liqs,
+//   bond                            (risk children)
+//   risk                            <- the twenty children above + health
 //   dispute                         (first dispute AA, no addresses)
 //   rollup                          <- dispute (slot 1), risk (slot 2)
 //   vault                           <- rollup, PERP asset id
@@ -49,6 +50,7 @@ const PLAN = [
   ["liqx", "minuend_dispute_liqx.aa", {}],
   ["liqp", "minuend_dispute_liqp.aa", {}],
   ["liqs", "minuend_dispute_liqs.aa", {}],
+  ["bond", "minuend_dispute_bond.aa", {}],
   ["risk", "minuend_dispute_risk.aa", {
     RISK_SUPPLY_AA_HERE: "supply",
     RISK_BORROW_AA_HERE: "borrow",
@@ -70,6 +72,7 @@ const PLAN = [
     RISK_LIQX_AA_HERE: "liqx",
     RISK_LIQP_AA_HERE: "liqp",
     RISK_LIQS_AA_HERE: "liqs",
+    RISK_BOND_AA_HERE: "bond",
   }],
   ["dispute", "minuend_dispute.aa", {}],
   ["rollup", "minuend_rollup.aa", { DISPUTE_AA_HERE: "dispute", DISPUTE2_AA_HERE: "risk" }],

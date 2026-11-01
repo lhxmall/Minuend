@@ -93,6 +93,10 @@ pub fn build_proof(
         if let Some(p) = crate::prove_health::liq_target_proof(batch, k, &op, &pre_leaves) {
             return Some(p);
         }
+        // H19: an executor/oracle bond op wrote amounts it could not.
+        if let Some(p) = crate::prove_bond::bond_proof(batch, k, &op, &pre_leaves) {
+            return Some(p);
+        }
         // H7: the op's rows add up, but the step changed another row.
         let pre = crate::prove_risk::posted_pre(batch, k, &pre_leaves);
         if let Some(p) = crate::prove_frame::frame_proof(batch, k, &op, &pre) {

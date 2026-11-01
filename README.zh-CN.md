@@ -26,7 +26,7 @@ cd obyte-local && node aa_plan.js --check        # 解析全部 AA 地址（需�
 cd obyte-local && node test_settlement_aa.js     # rollup + dispute 生命周期（Linux）
 cd obyte-local && node test_vault_withdraw_aa.js # vault：多资产、原生资产镜像
 cd obyte-local && node test_dispute_risk_aa.js   # 风险谓词 F1–F6
-cd obyte-local && node deploy_mainnet.js         # 部署全部 26 个 AA（需要 MINUEND_DEPLOY_MNEMONIC、PERP_ASSET_ID）
+cd obyte-local && node deploy_mainnet.js         # 部署全部 27 个 AA（需要 MINUEND_DEPLOY_MNEMONIC、PERP_ASSET_ID）
 ```
 
 ## 架构
@@ -142,7 +142,7 @@ Merkle 树）、vault 用来核对提现证明的 16 分片 hex 域 `aa_forest`
 
 ### 6. 结算 AA
 
-26 个 AA，全部由 `obyte-local/aa_plan.js` 解析地址并按顺序部署：
+27 个 AA，全部由 `obyte-local/aa_plan.js` 解析地址并按顺序部署：
 
 1. **rollup**——常备池（≥1000 GBYTE）；`submit` 提交 `h == last_submitted + 1`
    和它的各个根；活着的高度不能重复提交；3600 秒内没有判决，任何人都可以
@@ -173,7 +173,7 @@ obyte-local/
   agents/minuend_rollup.aa      断言链、常备池、finalize、判决
   agents/minuend_dispute.aa     存款 / 提现 / reject 谓词
   agents/minuend_dispute_risk.aa  F1 + 风险子 AA 的路由
-  agents/minuend_dispute_*.aa   supply、borrow、repay、lpin、lpout、venue、vpost、vpos、frame、fend、eval、eint、pflow、pfchain、pfsum、liq、liqx、liqp、liqs、health、hbal、hloan
+  agents/minuend_dispute_*.aa   supply、borrow、repay、lpin、lpout、venue、vpost、vpos、frame、fend、eval、eint、pflow、pfchain、pfsum、liq、liqx、liqp、liqs、bond、health、hbal、hloan
   agents/minuend_vault.aa       托管 + 原生资产镜像
   aa_plan.js                    哪个 AA 写死哪个地址
   deploy_mainnet.js / deploy_testnet.js  部署全部 AA 并绑定两个 dispute 槽

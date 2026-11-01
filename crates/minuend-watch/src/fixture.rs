@@ -154,7 +154,16 @@ impl Scenario {
     fn new(name: &str, b: &Batch, p: BuiltProof, verdict: bool) -> Self {
         let height = matches!(
             p.pred.as_str(),
-            "borrow" | "repay" | "health" | "fend" | "eval" | "eint" | "pflow" | "pfsum" | "liq"
+            "borrow"
+                | "repay"
+                | "health"
+                | "fend"
+                | "eval"
+                | "eint"
+                | "pflow"
+                | "pfsum"
+                | "liq"
+                | "bond"
         )
         .then_some(b.checkpoint.height);
         Self {
@@ -2151,6 +2160,55 @@ fn liq_scenarios_on(c: Chain, tag: &str) -> Vec<Scenario> {
     out
 }
 
+/// H19 scenarios on [`frame_chain`] (judged at [`FRAME_HEIGHT`]): every
+/// bond op there (k > 0) bounces honest; the oracle stake booking a bond
+/// one PERP bigger than it took, and the oracle unstake moving the unlock
+/// one height later, are verdicts the frame rule cannot see.
+pub fn bond_scenarios() -> Vec<Scenario> {
+    use crate::prove_bond::{bond_claim, bond_keys, bond_proof};
+    let c = frame_chain();
+    let b = c.batch();
+    let mut out = Vec::new();
+    let mut lies = Vec::new();
+    for k in 1..b.ops.len() {
+        let op = b.ops[k].clone();
+        let Some((ty, _, _, rk, _)) = bond_keys(&op) else {
+            continue;
+        };
+        let pre = b.leaf_trace[k - 1].clone();
+        assert!(bond_proof(&b, k, &op, &pre).is_none(), "honest {op}");
+        out.push(Scenario::new(
+            &format!("H19 honest {ty} bond rows"),
+            &b,
+            bond_claim(&b, k, &op, &pre).unwrap(),
+            false,
+        ));
+        let lie = match ty {
+            "os" => Some((format!("H19 {ty} books a bond one PERP bigger"), 0)),
+            "ou" => Some((format!("H19 {ty} unlocks one height later"), 1)),
+            "eb" => Some((format!("H19 {ty} books a bond one unit bigger"), 0)),
+            _ => None,
+        };
+        if let Some((name, field)) = lie {
+            let liar = bump_row(&b, k, &rk, field, 1);
+            assert!(
+                minuend_settle::frame::op_violation(
+                    &op,
+                    &liar.leaf_trace[k - 1],
+                    &liar.leaf_trace[k]
+                )
+                .is_none(),
+                "{name}: the frame rule must not see it"
+            );
+            let p = bond_proof(&liar, k, &op, &pre).expect(&name);
+            lies.push(Scenario::new(&name, &liar, p, true));
+        }
+    }
+    assert!(lies.len() >= 2, "frame_chain has os and ou ops");
+    out.extend(lies);
+    out
+}
+
 /// H7 scenarios. End of height (judged at [`FRAME_HEIGHT`]): bob credited
 /// with no loan or bond to explain it, and oracle A paid back a bond that
 /// only unlocks at height 266, are verdicts; the second executor's bond
@@ -2793,6 +2851,7 @@ pub fn risk_scenarios() -> Vec<Scenario> {
             trig_scenarios(),
             pflow_scenarios(),
             liq_net_scenarios(),
+            bond_scenarios(),
             frame_scenarios(),
         ]
         .concat(),
@@ -3236,6 +3295,21 @@ pub fn aa_verdict_at(pred: &str, d: &Value, h: u64) -> Option<bool> {
         return aa_pflow(pred, d, h);
     }
     aa_header(d)?;
+    if pred == "bond" {
+        let op = d["op"].as_str()?;
+        let Some((_, _, _, rk, bk)) = crate::prove_bond::bond_keys(op) else {
+            return Some(false);
+        };
+        let (w0, w1) = (d["pre_wit"].as_str()?, d["post_wit"].as_str()?);
+        return crate::prove_bond::bond_is_fraud(
+            op,
+            h,
+            &aa_get(&d["r0"], &rk, w0)?,
+            &aa_get(&d["r1"], &rk, w1)?,
+            &aa_get(&d["b0"], &bk, w0)?,
+            &aa_get(&d["b1"], &bk, w1)?,
+        );
+    }
     match pred {
         "venue" => {
             let op = d["op"].as_str()?;
@@ -3521,5 +3595,26 @@ mod tests {
             "al's GOLD row was dropped"
         );
         assert_eq!(s[5].data["side"], "to");
+    }
+}
+#[cfg(test)]
+mod bond_tests {
+    /// H19 on the executor bonds of [`super::venue_chain`] (eb twice, eu):
+    /// the honest rows never read as fraud.
+    #[test]
+    fn honest_executor_bonds_bounce() {
+        let b = super::venue_chain().batch();
+        let mut n = 0;
+        for (k, op) in b.ops.iter().enumerate().skip(1) {
+            if crate::prove_bond::bond_keys(op).is_some() {
+                let pre = b.leaf_trace[k - 1].clone();
+                assert!(
+                    crate::prove_bond::bond_proof(&b, k, op, &pre).is_none(),
+                    "{op}"
+                );
+                n += 1;
+            }
+        }
+        assert!(n >= 3);
     }
 }

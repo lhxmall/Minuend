@@ -403,7 +403,7 @@ Oscript 的 `sha256()` 对 UTF-8 文本做哈希，字节域树在 AA 里复算�
 
 ## 10. 结算 AA 状态机（CHAIN_ID=minuend-v2）
 
-26 个 AA：`minuend_rollup.aa`（主张链）、`minuend_dispute.aa`（第一 dispute
+27 个 AA：`minuend_rollup.aa`（主张链）、`minuend_dispute.aa`（第一 dispute
 槽：存取款、reject）、`minuend_dispute_risk.aa`（第二 dispute 槽：F1，
 并转发子 AA 的判决）和它的子 AA（supply、borrow、repay、lpin、lpout、
 venue、vpost、vpos（F6）、frame、fend（frame 规则）、eval、eint（高度结束的数）、pflow、pfchain、pfsum（高度结束的池子总数）、liq、liqx、liqp、liqs（清算金额）、health；health 又有行 AA hbal、hloan）、`minuend_vault.aa`（托管）。地址和
@@ -471,6 +471,7 @@ sbond_<addr>, reward_<addr>, slash_reward_<addr>（sbond 仅遗留 claim 路径�
 | 高度结束的数（账户/资产） | eval | `bal:{a}:{x}:` 和 `loan:{a}:{x}:`：W 变了；或者（bond = 到期退回的执行器（x=0，`vex:`）/预言机（x=1，`ob:`）保证金，否则 0）之前没借款：之后有借款或余额 ≠ 前 + bond；借款行没变：余额 ≠ 前 + bond；借款行变了：owed = debt + floor(debt×rate×(h−since)/1e12)，后借款必须没有或是 `{debt'}:{h}` 且 0 < debt' < owed，并且 前 + bond = 后 + (owed − debt')。后状态的数不是规范十进制（≤26 位）也算欺诈 |
 | 高度结束的池子总数（H15） | pflow / pfchain / pfsum | 高度结束这一步给每笔被它改动的借款写一行 `pf:{x}:{a}:{d0}:{d1}:{paid}:{S0}:{S1}:{SP}`（S = 这个资产的行按叶子顺序的累加和）。pflow：六个数不规范；前状态没有 `loan:{a}:{x}:` 或 d0 ≠ 它的 debt；后借款行不是「没有（d1=0）」或 `{d1}:{h}`；d1 > owed 或 paid ≠ owed − d1（owed 按前状态池子利率计息到 h）。pfchain：前一片叶子是同资产的 pf 行时，它的账户必须严格更小且 S = S(前) + (d0, d1, paid)，否则 S = (d0, d1, paid)。pfsum：last——下一片叶子不是同资产 pf 行的那一行，后池子现金 ≠ 前现金 + SP 或 后 lent + S0 ≠ 前 lent + S1；none——没有这个资产的 pf 行而 `pool:{x}:` 变了；miss——`loan:{a}:{x}:` 变了却没有 `pf:{x}:{a}:` 行 |
 | H16 清算金额（`L:`） | liq / liqx / liqp / liqs | op 在 h−1 执行。liq：目标没有前状态 `loan:{t}:{D}:`；或（owed = debt 计息到 h−1）后借款不是「没有」或 `{d1}:{h−1}`（d1 > 0）、d1 ≥ owed、r = owed − d1 > max、后池子不是 `{cash + r}:{lent + owed − debt − r}:…`（份额、利率、管理人不变）。liqx/liqp/liqs 的 r = 后池子现金 − 前现金：caller = target、碰到的余额行 W 变了或后值不规范都是欺诈；净额（D = S）：r > have、r × 10100 > have × 10000、r ≠ max 且借款还在且 have × 10000 ≥ (r + 1) × 10100、目标 D ≠ have − r − 奖励、清算人 D ≠ 前 + 奖励（奖励 = min(floor(r/100), have − r)）；买入（D ≠ S）：目标 D 变了、清算人 D ≠ 前 − r、目标 S 没减少、清算人 S 增加的不等于目标 S 减少的、r ≠ max 且借款还在且目标 S 没清零。按价格该拿多少 S 不判（目标是否可清算见 H18） |
+| H19 保证金金额 | bond | `eb:{a}:{amt}`：前状态 `vex:` 不在解押、后 `vex:{a}:{bond0+amt}:0` 且 ≥ 最低保证金、`bal:{a}:0:` 的 D 少 amt、W 不变；`eu:`/`ou:`：前行在且未解押，后行 `{bond0}:{h−1+256}`；`os:`：前无 `ob:`，后 `ob:{a}:50000:0`、`bal:{a}:1:` 的 D 少 50000；`ox:{c}:{t}:{x}`：前 `ob:{t}:` 在、后删除、挑战者 `bal:{c}:1:` 的 D 多 B − floor(B/2)。不符就是欺诈（举报是否满足 TWAP 偏离条件不判：报价历史不在树里） |
 | H18 被清算目标健康 | health（`liq` 模式，+ hbal、hloan） | applied 的 `L:{caller}:{target}:…`：在 k 的**前状态**上遍历 target（计息到 h−1，和 F4 同一套逐行遍历）；没有没价格的债务且 抵押 ≥ 负债（健康）就是欺诈——引擎只清算不健康的账户 |
 | 高度结束的数（池子、减仓意图） | eint | `pool:{x}:` 新建或删除、份额/利率/管理人变了、lent 不规范、现金比前少（总数见 H15）；新建的 `int:{a}:{id}:` 不等于触发器 t = id − 2^63 − h×256 生成的减仓意图（前状态 `tg:{a}:{t}:` kind 1 且之后被删，执行器取前状态 `ven:`，数量 min(qty, |仓位|)，仓位为负就买、限价 2^63−1，否则卖、限价 1，filled 0） |
 | F6 换执行器 / 仓位 | vpos | 前状态 `ven:` 是别的执行器时它必须已不活跃（`vex:` 不存在或在解押）；后状态 `vpos:{acct}:{venue}:{market}:` = 前 ± fill（买加卖减，0 时没有行，i64 以内）；上限：前状态没有这个场所账户而账户已有 4 个（两片 `ven:{acct}:` 叶子下标差 3），或新开仓位而这个场所账户已有 16 个（两片 `vpos:{acct}:{venue}:` 叶子下标差 15），都是欺诈 |
