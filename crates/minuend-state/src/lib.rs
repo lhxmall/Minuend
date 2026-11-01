@@ -672,11 +672,19 @@ impl ChainState {
     }
 
     /// Overwrite `who`'s PERP balance (creates the account when needed).
+    /// A zero balance drops the row, like `Account::debit_asset`, so it
+    /// stops counting against the per-account asset cap (any `W` stays
+    /// committed through the withdrawal ledger). Internal PERP moves
+    /// (bonds, slash rewards) bypass the cap: they never add a new holder
+    /// of a non-PERP asset.
     pub fn set_perp_balance(&mut self, who: AccountId, v: u128) {
         let v = i128::try_from(v).unwrap_or(i128::MAX);
-        self.account_mut(who)
-            .balances
-            .insert(minuend_types::PERP_ASSET_ID, v);
+        let balances = &mut self.account_mut(who).balances;
+        if v == 0 {
+            balances.remove(&minuend_types::PERP_ASSET_ID);
+        } else {
+            balances.insert(minuend_types::PERP_ASSET_ID, v);
+        }
     }
 
     /// Every PERP holder with a non-zero balance, by account id.

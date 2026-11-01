@@ -65,6 +65,39 @@ pub struct AssetInfo {
 }
 
 impl AssetInfo {
+    /// A Minuend-issued asset with the default risk settings: no collateral
+    /// value at all (100% haircut, `collateral: false`). Self-issued assets
+    /// have no external price source or liquidity yet, so they only count
+    /// once governance gives them a haircut explicitly.
+    pub fn native(
+        symbol: &str,
+        decimals: u8,
+        issuer: AccountId,
+        max_supply: u128,
+        mintable: bool,
+    ) -> Self {
+        Self {
+            symbol: symbol16(symbol),
+            decimals,
+            issuer,
+            max_supply,
+            mintable,
+            haircut_bps: FULL_HAIRCUT_BPS,
+            collateral: false,
+            origin: AssetOrigin::Native,
+        }
+    }
+
+    /// Fraction of an asset's market value that counts toward health, in
+    /// bps (0 when the asset is not collateral or fully haircut).
+    pub fn collateral_weight_bps(&self) -> Bps {
+        if self.collateral {
+            FULL_HAIRCUT_BPS.saturating_sub(self.haircut_bps)
+        } else {
+            0
+        }
+    }
+
     /// Whether the real units live outside Minuend (in the Obyte vault).
     pub fn is_external(&self) -> bool {
         !matches!(self.origin, AssetOrigin::Native)
@@ -141,6 +174,21 @@ mod tests {
         assert!(!p.collateral && p.is_external());
         assert_eq!(p.haircut_bps, FULL_HAIRCUT_BPS);
         assert_eq!(p.origin, AssetOrigin::ObyteAsset(PERP_ASSET));
+    }
+
+    #[test]
+    fn native_assets_default_to_no_collateral_value() {
+        let n = AssetInfo::native("MINE", 2, AccountId([4; 32]), 1_000, true);
+        assert_eq!(n.haircut_bps, FULL_HAIRCUT_BPS);
+        assert!(!n.collateral && !n.is_external());
+        assert_eq!(n.collateral_weight_bps(), 0);
+        let g = genesis_assets();
+        assert_eq!(g[&COLLATERAL_ASSET].collateral_weight_bps(), 10_000);
+        assert_eq!(g[&PERP_ASSET_ID].collateral_weight_bps(), 0);
+        // A collateral flag with a partial haircut keeps the remainder.
+        let mut c = g[&COLLATERAL_ASSET].clone();
+        c.haircut_bps = 2_500;
+        assert_eq!(c.collateral_weight_bps(), 7_500);
     }
 
     #[test]

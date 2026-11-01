@@ -14,6 +14,9 @@ pub use order::ExecStatus;
 use serde::{Deserialize, Serialize};
 
 pub const PRICE_SCALE: u64 = 100_000_000;
+/// Most distinct assets one account may hold (balance rows). Bounds the
+/// per-account health sum so an on-chain predicate can recompute it.
+pub const MAX_ASSETS_PER_ACCOUNT: usize = 16;
 pub const QTY_SCALE: u64 = 100_000_000;
 pub const USD_SCALE: u64 = 1_000_000;
 pub const CHAIN_ID: &str = "minuend-v2";

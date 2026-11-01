@@ -457,13 +457,11 @@ impl Engine {
         }
         // First deposit binds the address; rebinding to a different one would
         // orphan or duplicate the account's AA leaves.
-        match self.state.aa_addresses.get(&account) {
+        let bind = match self.state.aa_addresses.get(&account) {
             Some(bound) if bound != addr => return Err(RejectReason::BadAccount),
-            Some(_) => {}
-            None => {
-                self.state.aa_addresses.insert(account, addr.to_string());
-            }
-        }
+            Some(_) => false,
+            None => true,
+        };
         // PERP keeps its redeemable-supply counter (governance quorum).
         let new_supply = if asset == PERP_ASSET_ID {
             Some(
@@ -475,16 +473,30 @@ impl Engine {
         } else {
             None
         };
-        self.state
-            .account_mut(account)
-            .credit_asset(asset, amount)
-            .map_err(map_acct)?;
+        // Credit a copy first: a rejected deposit (overflow, asset cap)
+        // must leave no trace — before D2 the address was bound even when
+        // the credit then failed.
+        let mut acct = self.account_copy(account);
+        acct.credit_asset(asset, amount).map_err(map_acct)?;
+        self.state.accounts.insert(account, acct);
+        if bind {
+            self.state.aa_addresses.insert(account, addr.to_string());
+        }
         if let Some(v) = new_supply {
             self.state.perp_supply = v;
         }
         self.state.seen_aa_units.insert(aa_unit, self.state.height);
         self.state.consumed_deposits.insert(aa_unit);
         Ok(())
+    }
+
+    /// The account as stored, or a fresh one (not inserted).
+    fn account_copy(&self, account: AccountId) -> minuend_account::Account {
+        self.state
+            .accounts
+            .get(&account)
+            .cloned()
+            .unwrap_or_else(|| minuend_account::Account::new(account))
     }
 
     fn asset_withdraw(
@@ -524,23 +536,29 @@ impl Engine {
         if self.state.withdrawals.len() >= WITHDRAWALS_CAP {
             return Err(RejectReason::Risk);
         }
+        // Debit a copy, then require the account to stay healthy (D2):
+        // a withdrawal may never leave health below zero or an unpriced
+        // debt behind. Nothing is written unless both checks pass.
+        let mut acct = self.account_copy(account);
         if asset == COLLATERAL_ASSET {
-            // Collateral leaves only through the margin check. Positions
-            // are priced per market and no market mark exists any more
-            // (the oracle prices assets), so any legacy position is
-            // unmarked and blocks the withdrawal (reduce-only).
+            // Collateral also passes the legacy margin check. Positions are
+            // priced per market and no market mark exists any more (the
+            // oracle prices assets), so any legacy position is unmarked and
+            // blocks the withdrawal (reduce-only).
             let marks = std::collections::BTreeMap::new();
-            let params = self.state.markets.clone();
-            self.state
-                .account_mut(account)
-                .debit(amount, &marks, &params)
+            acct.debit(amount, &marks, &self.state.markets)
                 .map_err(map_acct)?;
         } else {
-            self.state
-                .account_mut(account)
-                .debit_asset(asset, amount)
-                .map_err(map_acct)?;
+            acct.debit_asset(asset, amount).map_err(map_acct)?;
         }
+        // Lending debt (E1) and venue liabilities (E2) join here.
+        if !acct
+            .health(&self.state.prices, &self.state.assets, 0)
+            .is_healthy()
+        {
+            return Err(RejectReason::Risk);
+        }
+        self.state.accounts.insert(account, acct);
         if asset == PERP_ASSET_ID {
             self.state.perp_supply = self.state.perp_supply.saturating_sub(amount as u128);
         }
@@ -786,7 +804,9 @@ fn apply_param(params: &mut MarketParams, key: ParamKey, value: u64) {
 fn map_acct(e: AccountError) -> RejectReason {
     match e {
         AccountError::Insufficient | AccountError::NonPositive => RejectReason::Insufficient,
-        AccountError::Overflow | AccountError::QtyTooLarge => RejectReason::Risk,
+        AccountError::Overflow | AccountError::QtyTooLarge | AccountError::TooManyAssets => {
+            RejectReason::Risk
+        }
     }
 }
 
@@ -1223,6 +1243,57 @@ mod tests {
             );
             assert_eq!(eng.state.perp_balance(acct_of(&sk(1))), 50);
         }
+    }
+
+    #[test]
+    fn deposit_past_the_asset_cap_is_rejected_without_side_effects() {
+        let mut eng = Engine::new();
+        let who = acct_of(&sk(1));
+        // Fill the account to the cap with 15 extra registered vault assets.
+        for i in 2..=(minuend_types::MAX_ASSETS_PER_ACCOUNT as u32) {
+            let mut info = minuend_types::genesis_assets()[&PERP_ASSET_ID].clone();
+            info.origin = minuend_types::AssetOrigin::ObyteAsset([i as u8; 32]);
+            eng.state.assets.insert(AssetId(i), info);
+            eng.state
+                .account_mut(who)
+                .credit_asset(AssetId(i), 1)
+                .unwrap();
+        }
+        assert_eq!(
+            eng.state.accounts[&who].balances.len(),
+            minuend_types::MAX_ASSETS_PER_ACCOUNT
+        );
+        eng.state.deposits_allowed.insert(([8; 32], PERP_ASSET_ID));
+        let evs = eng.ingest(asset_dep(&sk(1), PERP_ASSET_ID, 10, 8)).unwrap();
+        assert!(rejected_with(&evs, RejectReason::Risk));
+        // Rejected = no trace: no address binding, no consumed anchor.
+        assert!(!eng.state.aa_addresses.contains_key(&who));
+        assert!(!eng.state.consumed_deposits.contains(&[8; 32]));
+        assert_eq!(eng.state.perp_supply, 0);
+        assert_eq!(eng.state.perp_balance(who), 0);
+    }
+
+    #[test]
+    fn withdrawal_must_leave_the_account_healthy() {
+        let mut eng = Engine::new();
+        allow_all(&mut eng);
+        let who = acct_of(&sk(1));
+        eng.ingest(asset_dep(&sk(1), PERP_ASSET_ID, 100, 1))
+            .unwrap();
+        // Bad debt in collateral, priced at $1: PERP has no collateral
+        // weight, so health = -$5 and nothing may leave the account.
+        *eng.state.account_mut(who).collateral_mut() = -5 * USD_SCALE as i128;
+        eng.state
+            .prices
+            .insert(COLLATERAL_ASSET, PRICE_SCALE as i64);
+        let evs = eng.ingest(asset_wd(&sk(1), PERP_ASSET_ID, 10, 1)).unwrap();
+        assert!(rejected_with(&evs, RejectReason::Risk));
+        assert_eq!(eng.state.perp_balance(who), 100);
+        assert_eq!(eng.state.withdrawn(who, PERP_ASSET_ID), 0);
+        // Debt repaid (balance back to zero): the same withdrawal passes.
+        *eng.state.account_mut(who).collateral_mut() = 0;
+        eng.ingest(asset_wd(&sk(1), PERP_ASSET_ID, 10, 2)).unwrap();
+        assert_eq!(eng.state.perp_balance(who), 90);
     }
 
     #[test]
