@@ -1,9 +1,10 @@
 use ed25519_dalek::{Signature, VerifyingKey};
 use minuend_types::{
     account_id_from_pubkey, sha256, AccountId, AssetId, MarketId, Price, UnitId, Usd,
-    ASSET_DEPOSIT_TAG, ASSET_WITHDRAW_TAG, BORROW_TAG, CREATE_POOL_TAG, MAX_PARENTS,
-    POOL_DEPOSIT_TAG, POOL_WITHDRAW_TAG, REPAY_TAG, REPORT_PRICE_TAG, SET_CREDIT_LIMIT_TAG,
-    SLASH_ORACLE_TAG, UPDATE_EXTERNAL_PRICE_TAG,
+    ASSET_DEPOSIT_TAG, ASSET_WITHDRAW_TAG, BOND_EXECUTOR_TAG, BORROW_TAG, CANCEL_INTENT_TAG,
+    CREATE_POOL_TAG, MAX_PARENTS, POOL_DEPOSIT_TAG, POOL_WITHDRAW_TAG, REPAY_TAG, REPORT_PRICE_TAG,
+    SET_CREDIT_LIMIT_TAG, SLASH_ORACLE_TAG, SUBMIT_INTENT_TAG, UNBOND_EXECUTOR_TAG,
+    UPDATE_EXTERNAL_PRICE_TAG, VENUE_REPORT_TAG,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -114,6 +115,38 @@ pub enum Op {
         account: AccountId,
         asset: AssetId,
         amount: Usd,
+    },
+    /// Lock `amount` of asset 0 as executor bond.
+    BondExecutor { account: AccountId, amount: Usd },
+    /// Stop executing; the bond returns after the unbonding delay.
+    UnbondExecutor { account: AccountId },
+    /// User-signed intent `id`: `executor` may trade `qty` of venue
+    /// `market` on `venue`, buying (`buy`) or selling, no worse than
+    /// `limit` (`PRICE_SCALE`).
+    SubmitIntent {
+        account: AccountId,
+        id: u64,
+        executor: AccountId,
+        venue: u8,
+        market: u32,
+        buy: bool,
+        qty: u64,
+        limit: Price,
+    },
+    /// Withdraw an intent.
+    CancelIntent { account: AccountId, id: u64 },
+    /// Executor-signed report of `account`'s venue account, citing intent
+    /// `intent`: a fill of `fill_qty` at `fill_px` (0 = no fill) plus the
+    /// venue account's equity and maintenance margin (USD).
+    VenueReport {
+        executor: AccountId,
+        account: AccountId,
+        venue: u8,
+        intent: u64,
+        fill_qty: u64,
+        fill_px: Price,
+        equity: Usd,
+        mm: Usd,
     },
 }
 
@@ -326,6 +359,60 @@ fn encode_op(b: &mut Vec<u8>, op: &Op) {
             asset,
             amount,
         } => encode_acct_asset_amount(b, REPAY_TAG, account, asset, *amount),
+        Op::BondExecutor { account, amount } => {
+            b.push(BOND_EXECUTOR_TAG);
+            b.extend_from_slice(&account.0);
+            b.extend_from_slice(&amount.to_le_bytes());
+        }
+        Op::UnbondExecutor { account } => {
+            b.push(UNBOND_EXECUTOR_TAG);
+            b.extend_from_slice(&account.0);
+        }
+        Op::SubmitIntent {
+            account,
+            id,
+            executor,
+            venue,
+            market,
+            buy,
+            qty,
+            limit,
+        } => {
+            b.push(SUBMIT_INTENT_TAG);
+            b.extend_from_slice(&account.0);
+            b.extend_from_slice(&id.to_le_bytes());
+            b.extend_from_slice(&executor.0);
+            b.push(*venue);
+            b.extend_from_slice(&market.to_le_bytes());
+            b.push(u8::from(*buy));
+            b.extend_from_slice(&qty.to_le_bytes());
+            b.extend_from_slice(&limit.to_le_bytes());
+        }
+        Op::CancelIntent { account, id } => {
+            b.push(CANCEL_INTENT_TAG);
+            b.extend_from_slice(&account.0);
+            b.extend_from_slice(&id.to_le_bytes());
+        }
+        Op::VenueReport {
+            executor,
+            account,
+            venue,
+            intent,
+            fill_qty,
+            fill_px,
+            equity,
+            mm,
+        } => {
+            b.push(VENUE_REPORT_TAG);
+            b.extend_from_slice(&executor.0);
+            b.extend_from_slice(&account.0);
+            b.push(*venue);
+            b.extend_from_slice(&intent.to_le_bytes());
+            b.extend_from_slice(&fill_qty.to_le_bytes());
+            b.extend_from_slice(&fill_px.to_le_bytes());
+            b.extend_from_slice(&equity.to_le_bytes());
+            b.extend_from_slice(&mm.to_le_bytes());
+        }
     }
 }
 
@@ -416,6 +503,11 @@ fn account_matches(unit: &Unit) -> bool {
         | Op::PoolWithdraw { account, .. }
         | Op::Borrow { account, .. }
         | Op::Repay { account, .. } => *account == expected,
+        Op::BondExecutor { account, .. }
+        | Op::UnbondExecutor { account }
+        | Op::SubmitIntent { account, .. }
+        | Op::CancelIntent { account, .. } => *account == expected,
+        Op::VenueReport { executor, .. } => *executor == expected,
     }
 }
 

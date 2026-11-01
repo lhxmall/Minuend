@@ -1,5 +1,5 @@
 //! Unified-account health with every liability source counted (D2 + E1,
-//! venue liabilities join in E2).
+//! plus E2 venue shortfalls).
 
 use crate::{Account, ChainState};
 use minuend_account::{asset_value_usd, Health};
@@ -53,11 +53,6 @@ impl ChainState {
             add(oa, owed);
         }
         (total, unpriced)
-    }
-
-    /// Venue liabilities of `who` in USD (E2; none yet).
-    pub fn venue_liability(&self, _who: AccountId) -> Usd {
-        0
     }
 
     /// Health of `acct` (a stored account or a pending copy) with its

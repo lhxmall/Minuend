@@ -97,6 +97,12 @@ pub const POOL_DEPOSIT_TAG: u8 = 25;
 pub const POOL_WITHDRAW_TAG: u8 = 26;
 pub const BORROW_TAG: u8 = 27;
 pub const REPAY_TAG: u8 = 28;
+/// Venue op tags (unified account E2).
+pub const BOND_EXECUTOR_TAG: u8 = 29;
+pub const UNBOND_EXECUTOR_TAG: u8 = 30;
+pub const SUBMIT_INTENT_TAG: u8 = 31;
+pub const CANCEL_INTENT_TAG: u8 = 32;
+pub const VENUE_REPORT_TAG: u8 = 33;
 pub const ESCAPE_STALL_SECS: u64 = 604800;
 pub const ESCAPE_STALL_SECS_TESTNET: u64 = 3600;
 pub const BOUNCE_FEE_BASE: u64 = 10_000;

@@ -11,7 +11,9 @@ pub mod lending;
 pub mod obyte_merkle;
 pub mod persist;
 mod risk;
+pub mod venue;
 pub use lending::{Loan, Pool};
+pub use venue::{Executor, Intent, Report, VenueAccount};
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Withdrawal {
     pub asset: AssetId,
@@ -114,6 +116,14 @@ pub struct ChainState {
     pub lp_shares: BTreeMap<(AccountId, AssetId), u128>,
     /// Credit line per (borrower, asset), set by the pool manager.
     pub credit_limits: BTreeMap<(AccountId, AssetId), u128>,
+    // -----------------------------------------------------------------------
+    // External venues (unified account E2), see `venue.rs`.
+    /// Bonded executors.
+    pub executors: BTreeMap<AccountId, Executor>,
+    /// User-signed intents per (account, intent id).
+    pub intents: BTreeMap<(AccountId, u64), Intent>,
+    /// Reported venue accounts per (account, venue id).
+    pub venues: BTreeMap<(AccountId, u8), VenueAccount>,
 }
 
 /// An open governance proposal. `deadline_seq` and the quorum denominator
@@ -250,6 +260,9 @@ impl ChainState {
             loans: BTreeMap::new(),
             lp_shares: BTreeMap::new(),
             credit_limits: BTreeMap::new(),
+            executors: BTreeMap::new(),
+            intents: BTreeMap::new(),
+            venues: BTreeMap::new(),
         }
     }
     /// General window prune (new path, activation-gated). Legacy wrappers below.
@@ -664,6 +677,9 @@ impl ChainState {
         // Lending books: the state root commits the very strings the
         // witness tree carries, so the two can never disagree.
         for w in self.lending_wit_leaves() {
+            leaves.push(sha256(w.as_bytes()));
+        }
+        for w in self.venue_wit_leaves() {
             leaves.push(sha256(w.as_bytes()));
         }
         // Permanently-consumed deposit anchors (#24): one leaf per unit so
@@ -1338,6 +1354,7 @@ pub fn wit_leaves(state: &ChainState) -> Vec<String> {
         ));
     }
     leaves.extend(state.lending_wit_leaves());
+    leaves.extend(state.venue_wit_leaves());
     leaves.sort();
     if leaves.is_empty() {
         leaves.push(minuend_types::WIT_EMPTY_ELEMENT.to_string());

@@ -268,6 +268,37 @@ fn decode_op(r: &mut Reader) -> Result<minuend_dag::Op, GossipError> {
             asset: AssetId(r.u32()?),
             amount: r.i128()?,
         },
+        minuend_types::BOND_EXECUTOR_TAG => Op::BondExecutor {
+            account: AccountId(r.arr32()?),
+            amount: r.i128()?,
+        },
+        minuend_types::UNBOND_EXECUTOR_TAG => Op::UnbondExecutor {
+            account: AccountId(r.arr32()?),
+        },
+        minuend_types::SUBMIT_INTENT_TAG => Op::SubmitIntent {
+            account: AccountId(r.arr32()?),
+            id: r.u64()?,
+            executor: AccountId(r.arr32()?),
+            venue: r.u8()?,
+            market: r.u32()?,
+            buy: r.bool()?,
+            qty: r.u64()?,
+            limit: r.i64()?,
+        },
+        minuend_types::CANCEL_INTENT_TAG => Op::CancelIntent {
+            account: AccountId(r.arr32()?),
+            id: r.u64()?,
+        },
+        minuend_types::VENUE_REPORT_TAG => Op::VenueReport {
+            executor: AccountId(r.arr32()?),
+            account: AccountId(r.arr32()?),
+            venue: r.u8()?,
+            intent: r.u64()?,
+            fill_qty: r.u64()?,
+            fill_px: r.i64()?,
+            equity: r.i128()?,
+            mm: r.i128()?,
+        },
         _ => return Err(GossipError::Malformed),
     })
 }
@@ -314,6 +345,13 @@ impl<'a> Reader<'a> {
         let mut a = [0u8; 8];
         a.copy_from_slice(self.take(8)?);
         Ok(i64::from_le_bytes(a))
+    }
+    fn bool(&mut self) -> Result<bool, GossipError> {
+        match self.u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(GossipError::Malformed),
+        }
     }
     fn u128(&mut self) -> Result<u128, GossipError> {
         let mut a = [0u8; 16];
@@ -631,6 +669,35 @@ mod tests {
                 account: acct,
                 asset: minuend_types::AssetId(2),
                 amount: 77,
+            },
+            Op::BondExecutor {
+                account: acct,
+                amount: 5,
+            },
+            Op::UnbondExecutor { account: acct },
+            Op::SubmitIntent {
+                account: acct,
+                id: u64::MAX,
+                executor: AccountId([6; 32]),
+                venue: 255,
+                market: 7,
+                buy: true,
+                qty: 3,
+                limit: i64::MIN,
+            },
+            Op::CancelIntent {
+                account: acct,
+                id: 1,
+            },
+            Op::VenueReport {
+                executor: acct,
+                account: AccountId([8; 32]),
+                venue: 1,
+                intent: 2,
+                fill_qty: 3,
+                fill_px: -4,
+                equity: -5,
+                mm: 6,
             },
             Op::SlashOracle {
                 challenger: acct,

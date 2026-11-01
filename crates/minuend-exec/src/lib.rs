@@ -247,6 +247,8 @@ impl Engine {
         self.state.prune_deposits_allowed(height);
         // #37-15: oracle bonds whose unbonding finished go back to PERP.
         self.state.prune_oracle_unbonding(height);
+        // E2: executor bonds whose unbonding finished go back to asset 0.
+        self.state.release_executor_bonds(height);
     }
 
     /// Whether `id` applied (`Some(true)`) or was rejected (`Some(false)`),
@@ -499,6 +501,67 @@ impl Engine {
             } => self
                 .state
                 .apply_repay(*account, *asset, *amount)
+                .map_err(map_state),
+            Op::BondExecutor { account, amount } => self
+                .state
+                .apply_bond_executor(*account, *amount)
+                .map_err(map_state),
+            Op::UnbondExecutor { account } => self
+                .state
+                .apply_unbond_executor(*account)
+                .map_err(map_state),
+            Op::SubmitIntent {
+                account,
+                id,
+                executor,
+                venue,
+                market,
+                buy,
+                qty,
+                limit,
+            } => self
+                .state
+                .apply_submit_intent(
+                    *account,
+                    *id,
+                    minuend_state::Intent {
+                        executor: *executor,
+                        venue: *venue,
+                        market: *market,
+                        buy: *buy,
+                        qty: *qty,
+                        limit: *limit,
+                        filled: 0,
+                    },
+                )
+                .map_err(map_state),
+            Op::CancelIntent { account, id } => self
+                .state
+                .apply_cancel_intent(*account, *id)
+                .map_err(map_state),
+            Op::VenueReport {
+                executor,
+                account,
+                venue,
+                intent,
+                fill_qty,
+                fill_px,
+                equity,
+                mm,
+            } => self
+                .state
+                .apply_venue_report(
+                    *executor,
+                    *account,
+                    minuend_state::Report {
+                        venue: *venue,
+                        intent: *intent,
+                        fill_qty: *fill_qty,
+                        fill_px: *fill_px,
+                        equity: *equity,
+                        mm: *mm,
+                    },
+                )
                 .map_err(map_state),
         }
     }

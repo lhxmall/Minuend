@@ -273,6 +273,53 @@ pub fn ops_element(unit_hex: &str, op: &minuend_dag::Op) -> String {
             asset,
             amount,
         } => format!("r:{}:{}:{}", hex::encode(account.0), asset.0, amount),
+        // Venues (E2): the F6 predicate compares a `vr:` fill with the
+        // cited `int:` leaf.
+        BondExecutor { account, amount } => {
+            format!("eb:{}:{}", hex::encode(account.0), amount)
+        }
+        UnbondExecutor { account } => format!("eu:{}", hex::encode(account.0)),
+        SubmitIntent {
+            account,
+            id,
+            executor,
+            venue,
+            market,
+            buy,
+            qty,
+            limit,
+        } => format!(
+            "in:{}:{}:{}:{}:{}:{}:{}:{}",
+            hex::encode(account.0),
+            id,
+            hex::encode(executor.0),
+            venue,
+            market,
+            u8::from(*buy),
+            qty,
+            limit
+        ),
+        CancelIntent { account, id } => format!("ic:{}:{}", hex::encode(account.0), id),
+        VenueReport {
+            executor,
+            account,
+            venue,
+            intent,
+            fill_qty,
+            fill_px,
+            equity,
+            mm,
+        } => format!(
+            "vr:{}:{}:{}:{}:{}:{}:{}:{}",
+            hex::encode(executor.0),
+            hex::encode(account.0),
+            venue,
+            intent,
+            fill_qty,
+            fill_px,
+            equity,
+            mm
+        ),
         _ => format!("x:{unit_hex}"),
     }
 }
@@ -2449,6 +2496,113 @@ mod tests {
             liar.validate_against(prev_root, &mut pre.clone()),
             Err(SettleError::RootMismatch)
         );
+    }
+
+    /// Venue flow through signed ops and two batches: bond, intent,
+    /// report (with a rejected over-fill), unbond; the bond comes back in
+    /// the end-of-height hook of a later batch on producer and replay
+    /// alike, and the committed wit_root already shows it.
+    #[test]
+    fn venue_batch_replays_and_releases_executor_bond() {
+        use minuend_state::venue::{EXECUTOR_MIN_BOND, EXECUTOR_UNBOND_HEIGHTS};
+        use minuend_types::PRICE_SCALE;
+        let mut eng = Engine::new();
+        let (ex, al) = (sk(7), sk(1));
+        let (a_ex, a_al) = (acct_of(&ex), acct_of(&al));
+        let bond = EXECUTOR_MIN_BOND as i128;
+        eng.state.account_mut(a_ex).credit(bond).unwrap();
+        let pre = eng.clone();
+        let px = 100 * PRICE_SCALE as i64;
+        let ops: Vec<(Op, [u8; 32])> = vec![
+            (
+                Op::BondExecutor {
+                    account: a_ex,
+                    amount: bond,
+                },
+                ex,
+            ),
+            (
+                Op::SubmitIntent {
+                    account: a_al,
+                    id: 1,
+                    executor: a_ex,
+                    venue: 1,
+                    market: 5,
+                    buy: true,
+                    qty: 10,
+                    limit: px,
+                },
+                al,
+            ),
+            (
+                Op::VenueReport {
+                    executor: a_ex,
+                    account: a_al,
+                    venue: 1,
+                    intent: 1,
+                    fill_qty: 4,
+                    fill_px: px,
+                    equity: 7,
+                    mm: 3,
+                },
+                ex,
+            ),
+            (
+                Op::VenueReport {
+                    executor: a_ex,
+                    account: a_al,
+                    venue: 1,
+                    intent: 1,
+                    fill_qty: 7,
+                    fill_px: px,
+                    equity: 7,
+                    mm: 3,
+                },
+                ex,
+            ),
+            (Op::UnbondExecutor { account: a_ex }, ex),
+        ];
+        let mut parent = genesis_id();
+        let mut ids = Vec::new();
+        for (op, who) in ops {
+            let u = sign_unit(vec![parent], op, &who);
+            parent = unit_id(&u);
+            ids.push(parent);
+            eng.ingest(u).unwrap();
+        }
+        let batch = Batch::from_applied(&pre.state, &mut eng, &ids).unwrap();
+        assert!(batch.ops[2].starts_with("vr:") && batch.ops[3].starts_with("R:"));
+        assert!(batch.ops[1].starts_with("in:") && batch.ops[4].starts_with("eu:"));
+        let mut rp = pre.clone();
+        batch
+            .validate_against(pre.state.state_root(), &mut rp)
+            .unwrap();
+        assert_eq!(rp.state.venues[&(a_al, 1)].positions[&5], 4);
+        // Fast-forward past the unlock and commit a filler batch.
+        eng.state.height = EXECUTOR_UNBOND_HEIGHTS + 5;
+        rp.state.height = eng.state.height;
+        let prev = eng.clone();
+        let f = sign_unit(
+            vec![parent],
+            Op::CancelIntent {
+                account: a_ex,
+                id: 9,
+            },
+            &ex,
+        );
+        let fid = unit_id(&f);
+        eng.ingest(f).unwrap();
+        let b2 = Batch::from_applied(&prev.state, &mut eng, &[fid]).unwrap();
+        assert!(eng.state.executors.is_empty());
+        assert_eq!(eng.state.accounts[&a_ex].collateral(), bond);
+        let post = minuend_state::wit_leaves(&eng.state);
+        assert_eq!(
+            b2.checkpoint.wit_root,
+            minuend_state::obyte_merkle::root(&post)
+        );
+        b2.validate_against(prev.state.state_root(), &mut rp)
+            .unwrap();
+        assert_eq!(rp.state.state_root(), eng.state.state_root());
     }
 
     #[test]
