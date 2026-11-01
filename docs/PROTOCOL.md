@@ -120,7 +120,7 @@ aa_forest = shard0_root ‖ … ‖ shard15_root     # 恰好 1024 hex
 
 每个（绑定了 Obyte 地址的账户, 资产）一片叶子。vault 在声明的 shard 里
 折叠证明，`substring(shard*64, 64)` 取 shard 根比较；空 shard 提交哨兵根
-`hex(sha256("empty:<shard>"))`。超过 15 位的余额以 `"q<数字>"` 传给 vault
+`hex(sha256("empty:<shard>"))`。超过 15 位的余额和累计提现 W 以 `"q<数字>"` 传给 vault
 （ocore 会把 trigger.data 里的数字串读成 15 位精度的数）。
 
 ### 4.3 见证树与描述串

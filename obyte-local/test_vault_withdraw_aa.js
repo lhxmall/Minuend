@@ -167,6 +167,8 @@ function bounceDetail(res) {
   return (reason ? reason + " :: " : "") + JSON.stringify(r).slice(0, 1500);
 }
 
+// wd_ watermarks are stored as "q<digits>" (H13: exact past 15 digits).
+const wdOf = (v) => (v === undefined || v === null ? "0" : String(v).replace(/^q/, ""));
 // --- hex-domain sharded forest (mirrors minuend_state aa_* fns) ---
 const wdShard = (addr) => parseInt(sha256Hex(addr).slice(0, 2), 16) & 15;
 // Rows are [addr, balance, asset, W]; leaf = sha256('bal:addr:asset:balance:W').
@@ -279,7 +281,7 @@ async function main() {
       throw new Error("withdraw bounced: " + bounceDetail(res));
     const st = await vars(vault);
     const key = `wd_${asset}_${wdAcct}`;
-    if (Number(st[key] || 0) !== wantWd)
+    if (wdOf(st[key]) !== String(wantWd))
       throw new Error(`${key} == ${st[key]}, want ${wantWd}`);
     console.log(`  paid, ${key} == ${wantWd}`);
     return r;
@@ -383,7 +385,7 @@ async function main() {
   const wr = await withdrawOk(f4, 300, 300, 200, 300, 1);
   {
     const st = await vars(vault);
-    if (Number(st["wd_0_" + wdAcct] || 0) !== 1000000)
+    if (wdOf(st["wd_0_" + wdAcct]) !== "1000000")
       throw new Error("asset-1 payout moved wd_0_: " + st["wd_0_" + wdAcct]);
     const res = await network.getAaResponseToUnit(wr.unit).catch(() => null);
     const respUnit = res && (res.response_unit || (res.response && res.response.response_unit));
@@ -457,6 +459,26 @@ async function main() {
     withdraw: 1, asset: 5, amount: 1, withdrawn: 400, leaf_account: wdAcct,
     balance: "q" + BIG, shard: f5.shard, proof: f5.sibs,
   }, 20000, "bad claim amount");
+
+  // h6 (H13): W past 15 digits rides as "q<digits>" and the wd_ watermark
+  // stays exact past 15 digits: two 5e15 payouts take wd_5 from 400 to
+  // 10000000000000400 (17 digits); W = 10000000000000401 then admits 1
+  // more and refuses 2. A plain-number W is lossy and misses the leaf.
+  const W6 = "10000000000000401";
+  const f6 = await submitForest(6, [[wdAcct, 0, 0, 1000000], [wdAcct, BIG, 5, W6], [DECOY, 500, 0, 0]], 5);
+  await finalize(6);
+  await triggerBounce(operator, vault, {
+    withdraw: 1, asset: 5, amount: 1, withdrawn: Number(W6), leaf_account: wdAcct,
+    balance: "q" + BIG, shard: f6.shard, proof: f6.sibs,
+  }, 20000, "bad merkle root");
+  await withdrawOk(f6, 5000000000000000, "q" + W6, "q" + BIG, "5000000000000400", 5);
+  await withdrawOk(f6, 5000000000000000, "q" + W6, "q" + BIG, "10000000000000400", 5);
+  await triggerBounce(operator, vault, {
+    withdraw: 1, asset: 5, amount: 2, withdrawn: "q" + W6, leaf_account: wdAcct,
+    balance: "q" + BIG, shard: f6.shard, proof: f6.sibs,
+  }, 20000, "bad claim amount");
+  await withdrawOk(f6, 1, "q" + W6, "q" + BIG, W6, 5);
+  console.log("  h6: 17-digit W and wd_ stay exact");
 
   // Deposit the mirror back: credited to dep_5_ and destroyed.
   async function mirrorDeposit(amount, data) {

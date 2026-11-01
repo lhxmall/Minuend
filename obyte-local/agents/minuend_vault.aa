@@ -28,7 +28,8 @@
 	// replays, and later forests raise W so sequential withdrawals never
 	// dead-end (the old min(collateral, withdrawn) gate brick accounts
 	// whose W exceed their residual collateral; amount non-negative;
-	// withdrawn capped at 15 chars, balance at 26). proof = sibling list within the
+	// withdrawn and balance capped at 26 digits; over 15 digits they are
+	// sent as "q<digits>", and wd_ is stored as "q<digits>"). proof = sibling list within the
 	// shard tree (depth <= 16); the AA folds it, extracts the claimed
 	// shard root via substring(shard*64, 64) and compares.
 	// #37-4: the finalized forest must fold to the rollup's stored
@@ -56,7 +57,7 @@
 	// (= issue) the mirror against the asset's own leaf W; deposits of the
 	// mirror ({deposit:1, asset:<id>}) are credited and destroyed. Ids
 	// without a mirror bounce 'unknown asset' like any unknown id.
-	// State vars: mir_<id> (mirror asset of native id), wd_<asset>_<addr> (cumulative paid out of that asset),
+	// State vars: mir_<id> (mirror asset of native id), wd_<asset>_<addr> ("q" + cumulative paid out of that asset),
 	// dep_<asset>_<addr> (deposits received; reconciliation mirror of the
 	// sidechain's AssetDeposit credits, which key on the paying unit).
 	bounce_fees: { base: 10000 },
@@ -211,15 +212,34 @@
 					// ("q<digits>") and is used as the exact text after the q.
 					$bal = (typeof(trigger.data.balance) == 'string' AND starts_with(trigger.data.balance, 'q'))
 						? substring(trigger.data.balance, 1) : trigger.data.balance;
+					// H13: W (cumulative, grows past 15 digits over deposit /
+					// withdraw cycles and for native mirrors) rides as
+					// "q<digits>" too, up to 26 digits; wd_ is stored as
+					// "q<digits>". The gate amount + wd_ <= W is exact in
+					// 13-digit halves (a malformed W errors or fails the
+					// leaf hash below: either way the trigger bounces).
+					$W = ((typeof(trigger.data.withdrawn) == 'string' AND starts_with(trigger.data.withdrawn, 'q'))
+						? substring(trigger.data.withdrawn, 1) : trigger.data.withdrawn) || '';
+					$w0 = var[$wd] ? substring(var[$wd], 1) : '0';
 					if (trigger.data.leaf_account != trigger.address
-						OR length($bal) > 26 OR length(trigger.data.withdrawn) > 15
-						OR trigger.data.amount < 0
-						OR trigger.data.amount + (var[$wd] otherwise 0) > trigger.data.withdrawn)
+						OR length($bal) > 26 OR length($W) > 26 OR starts_with($W, '-')
+						OR !is_integer(trigger.data.amount) OR trigger.data.amount < 0)
 						bounce('bad claim amount');
+					$amt = trigger.data.amount || '';
+					$hi = ($a) => length($a) > 13 ? 0 + substring($a, 0, length($a) - 13) : 0;
+					$lo = ($a) => 0 + substring($a, length($a) > 13 ? length($a) - 13 : 0);
+					$l = $lo($w0) + $lo($amt);
+					$c = $l >= 10000000000000 ? 1 : 0;
+					$sh = $hi($w0) + $hi($amt) + $c;
+					$sl = $l - $c * 10000000000000;
+					if ($sh > $hi($W) OR ($sh == $hi($W) AND $sl > $lo($W)))
+						bounce('bad claim amount');
+					$pad = '0000000000000' || $sl;
+					$sum = $sh > 0 ? $sh || substring($pad, length($pad) - 13) : $sl || '';
 					$fold = ($acc, $i, $sib) => (!$acc OR !$sib.hash) ? false
 						: sha256(($sib.right ? $acc || $sib.hash : $sib.hash || $acc), 'hex');
 					$root = reduce(trigger.data.proof, 16, $fold,
-						sha256('bal:' || trigger.data.leaf_account || ':' || $aid || ':' || $bal || ':' || trigger.data.withdrawn, 'hex'));
+						sha256('bal:' || trigger.data.leaf_account || ':' || $aid || ':' || $bal || ':' || $W, 'hex'));
 					// Extract the claimed shard's root from the 1024-hex forest.
 					if ($root != substring($src, $shard * 64, 64))
 						bounce('bad merkle root');
@@ -243,7 +263,7 @@
 					{
 						app: "state",
 						state: "{
-							var[$wd] += trigger.data.amount;
+							var[$wd] = 'q' || $sum;
 						}"
 					}
 				]

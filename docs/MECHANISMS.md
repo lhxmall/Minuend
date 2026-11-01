@@ -176,8 +176,10 @@ PERP）/ `Native`。每个资产一片 `ast:{id}:{decimals}:{weight}` 叶进状�
 
 `AssetWithdraw{account, asset, amount, nonce}`：nonce 严格递增（所有资产
 共用；验证重放用自己的水位）；在副本上扣款后必须健康；成功后 `W += amount`，
-vault 按 `amount + wd_<资产>_<地址> ≤ W` 付款。原生资产的 `W` 不能超过
-15 位（`MAX_VAULT_W`），否则 vault 永远付不出来。
+vault 按 `amount + wd_<资产>_<地址> ≤ W` 付款。任何资产的 `W` 不能超过
+26 位（`MAX_VAULT_W`），否则 vault 永远付不出来；超过 15 位的 `W` 以
+`"q<数字>"` 传给 vault，vault 用 13 位一段的字符串运算精确比较，`wd_` 也存成
+`"q<数字>"`（每笔付款仍受 Obyte 单个输出 9e15 的限制，大额分几次提）。
 
 ### 3.5 原生资产镜像（vault）
 
@@ -391,7 +393,7 @@ aa_forest = shard0_root ‖ … ‖ shard15_root     # 恰好 1024 hex
 
 Oscript 的 `sha256()` 对 UTF-8 文本做哈希，字节域树在 AA 里复算不了；
 字符串域森林让 vault 只用字符串拼接和 `sha256(x, 'hex')` 就能折叠证明。
-余额超过 15 位时以 `"q<数字>"` 传给 vault，因为 ocore 会把 trigger.data
+余额和 W 超过 15 位时以 `"q<数字>"` 传给 vault，因为 ocore 会把 trigger.data
 里的数字串读成 15 位精度的数。
 
 ---
@@ -497,8 +499,8 @@ risk AA，risk AA 只接受它写死的子 AA 地址。
 先复核 `sha256($src,'hex') == var[ROLLUP]['aa_root_'||$lf]`。资产表
 `{0: base, 1: PERP}` 写死在定义里，其他号查 `mir_<id>`。叶子
 `bal:addr:asset:balance:W`，16 深折叠，`amount + wd_<asset>_<addr> ≤ W`
-（W 是侧链已扣款的累计提现，唯一的付款依据）；`withdrawn` ≤ 15 位，
-`balance` ≤ 26 位（只参与哈希）。`define_mirror` 见 §3.5。
+（W 是侧链已扣款的累计提现，唯一的付款依据）；`withdrawn` ≤ 26 位（13 位
+一段精确比较，`wd_` 存成 `"q<数字>"`），`balance` ≤ 26 位（只参与哈希）。`define_mirror` 见 §3.5。
 
 ### 10.6 pool / force / claim — rollup
 

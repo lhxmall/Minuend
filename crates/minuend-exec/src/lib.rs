@@ -15,9 +15,10 @@ use std::path::{Path, PathBuf};
 /// pending, further withdrawals are rejected with Risk until entries clear.
 /// Keeps ChainState.withdrawals bounded.
 const WITHDRAWALS_CAP: usize = 65_536;
-/// Largest cumulative withdrawn total the vault AA can pay against: it caps
-/// the leaf's `withdrawn` column at 15 decimal digits (G1 native mirrors).
-pub const MAX_VAULT_W: i128 = 999_999_999_999_999;
+/// Largest cumulative withdrawn total the vault AA can pay against: it
+/// takes the leaf's `withdrawn` column (and keeps its `wd_` watermark) as
+/// exact decimal text of up to 26 digits (H13; 15 before, as a number).
+pub const MAX_VAULT_W: i128 = 99_999_999_999_999_999_999_999_999;
 
 #[derive(Clone, Debug)]
 pub struct Engine {
@@ -781,7 +782,8 @@ impl Engine {
         if amount <= 0 {
             return Err(RejectReason::Insufficient);
         }
-        let native = self.vault_asset(asset)?;
+        // Registered assets only (native or Obyte-backed).
+        self.vault_asset(asset)?;
         // Strictly increasing nonce watermark per account, shared by every
         // asset: any nonce at or below the highest consumed one is a
         // replay, and gaps are allowed.
@@ -808,16 +810,17 @@ impl Engine {
         if self.state.withdrawals.len() >= WITHDRAWALS_CAP {
             return Err(RejectReason::Risk);
         }
-        // G1: a native asset's cumulative W must stay payable by the vault
-        // (15-digit decimal cap on `withdrawn`, below Obyte's 9e15 asset
-        // cap); a W past it would be debited here but never redeemable.
+        // G1/H13: an asset's cumulative W must stay payable by the vault
+        // (26-digit decimal cap on `withdrawn`; each payout is a separate
+        // claim below Obyte's 9e15 output cap); a W past it would be
+        // debited here but never redeemable.
         let w_prev = self
             .state
             .withdrawn_total
             .get(&(account, asset))
             .copied()
             .unwrap_or(0);
-        if native && w_prev.saturating_add(amount) > MAX_VAULT_W {
+        if w_prev.saturating_add(amount) > MAX_VAULT_W {
             return Err(RejectReason::Risk);
         }
         // Debit a copy, then require the account to stay healthy (D2):
@@ -1401,7 +1404,7 @@ mod tests {
             .unwrap();
         eng.ingest(asset_wd(&sk(1), native, 5, 1)).unwrap();
         assert_eq!(eng.state.withdrawn_total[&(acct_of(&sk(1)), native)], 5);
-        // W may reach the vault's 15-digit cap but not pass it.
+        // W may reach the vault's 26-digit cap but not pass it.
         let evs = eng
             .ingest(asset_wd(&sk(1), native, MAX_VAULT_W - 4, 2))
             .unwrap();
