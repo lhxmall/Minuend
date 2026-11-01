@@ -123,6 +123,10 @@ pub struct Batch {
     /// proof building). Empty on oversize batches (>4MB serialized source).
     /// `validate_against` checks each entry against the replay when present.
     pub leaf_trace: Vec<Vec<String>>,
+    /// The witness leaves behind `wit_root` (after the end-of-height
+    /// hooks: the F5 predicate walks accounts in them). DA like
+    /// `leaf_trace`: carried as `w` on the last frame, empty when stripped.
+    pub end_leaves: Vec<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TempDataPayload {
@@ -481,6 +485,7 @@ impl Batch {
             counts,
             leaf_trace: engine.wit_leaf_trace[engine.wit_leaf_trace.len() - applied.len()..]
                 .to_vec(),
+            end_leaves: post_leaves,
         })
     }
     pub fn temp_data_payload(&self) -> TempDataPayload {
@@ -531,6 +536,12 @@ impl Batch {
                 if !l.is_empty() {
                     frame.insert("l".to_string(), serde_json::to_value(l).unwrap());
                 }
+            }
+            if k + 1 == self.units.len() && !self.end_leaves.is_empty() {
+                frame.insert(
+                    "w".to_string(),
+                    serde_json::to_value(&self.end_leaves).unwrap(),
+                );
             }
             let anchor: Option<[u8; 32]> = match &u.op {
                 minuend_dag::Op::AssetDeposit { aa_unit, .. } => Some(*aa_unit),
@@ -599,6 +610,7 @@ impl Batch {
                         serde_json::from_str(f).unwrap_or(serde_json::Value::Null);
                     if let Some(m) = v.as_object_mut() {
                         m.remove("l");
+                        m.remove("w");
                     }
                     serde_json::to_string(&v).unwrap()
                 })
@@ -792,6 +804,14 @@ impl Batch {
                     return Err(SettleError::RootMismatch);
                 }
             }
+        }
+        // `end_leaves` (watcher DA): the replay's post-hook leaves, which
+        // hash to the committed wit_root.
+        if !self.end_leaves.is_empty()
+            && (self.end_leaves != minuend_state::wit_leaves(&replay.state)
+                || obyte_merkle::root(&self.end_leaves) != self.checkpoint.wit_root)
+        {
+            return Err(SettleError::RootMismatch);
         }
         Ok(())
     }
@@ -1088,8 +1108,12 @@ pub fn batch_from_frames(
     let mut leaf_trace: Vec<Vec<String>> = Vec::with_capacity(frames.len());
     let mut deposit_evidences: Vec<DepositEvidence> = Vec::new();
     let mut derived_ids: Vec<UnitId> = Vec::with_capacity(frames.len());
+    let mut end_leaves: Vec<String> = Vec::new();
     for f in frames {
         let v: serde_json::Value = serde_json::from_str(f).map_err(|_| SettleError::Replay)?;
+        if let Some(w) = v.get("w") {
+            end_leaves = serde_json::from_value(w.clone()).map_err(|_| SettleError::Replay)?;
+        }
         let (unit, t, o, c, l, e) = unit_frame_from_json(&v)?;
         derived_ids.push(minuend_dag::unit_id(&unit));
         units.push(unit);
@@ -1144,6 +1168,7 @@ pub fn batch_from_frames(
         ops,
         counts,
         leaf_trace,
+        end_leaves,
     })
 }
 
@@ -2778,6 +2803,9 @@ mod tests {
         assert_eq!(rebuilt.ops, batch.ops);
         assert_eq!(rebuilt.counts, batch.counts);
         assert_eq!(rebuilt.leaf_trace, batch.leaf_trace);
+        // The post-hook leaves ride the last frame (F5 DA).
+        assert!(!batch.end_leaves.is_empty());
+        assert_eq!(rebuilt.end_leaves, batch.end_leaves);
         assert_eq!(rebuilt.deposit_evidences, batch.deposit_evidences);
         assert_eq!(rebuilt.checkpoint, batch.checkpoint);
         let mut rp = pre.clone();

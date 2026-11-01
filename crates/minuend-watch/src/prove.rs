@@ -90,7 +90,9 @@ pub fn build_proof(
             return Some(p);
         }
     }
-    None
+    // F5: every unit checks out, but the end-of-height pass left an
+    // account it should have netted.
+    crate::prove_health::end_proof(batch)
 }
 
 /// P-reject: the posted trace shows a different witness root after a unit

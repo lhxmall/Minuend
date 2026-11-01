@@ -748,12 +748,122 @@ pub fn health_scenarios() -> Vec<Scenario> {
     out
 }
 
+/// Setup as [`health_chain`] (al: 1000 held + 800 borrowed at height 1),
+/// 40 empty heights, then governance-like haircut of 60% on asset 0
+/// (written into both engines: the batch's prev state carries it), and a
+/// batch at height 42 with two deposits. The end-of-height pass finds al
+/// at 1800 × 40% = 720 against 800 owed and nets the loan from al's own
+/// asset-0 balance.
+pub fn end_chain() -> Chain {
+    let mut c = Chain::new();
+    c.eng
+        .state
+        .prices
+        .insert(COLLATERAL_ASSET, minuend_types::PRICE_SCALE as i64);
+    let (a_al, a_carol) = (acct_of(&al()), acct_of(&carol()));
+    let a0 = COLLATERAL_ASSET;
+    c.deposit(&al(), a0, 1_000_000_000);
+    c.deposit(&carol(), a0, 5_000_000_000);
+    for (op, who) in [
+        (
+            Op::CreatePool {
+                creator: a_carol,
+                asset: a0,
+                rate: 1_000_000,
+            },
+            carol(),
+        ),
+        (
+            Op::PoolDeposit {
+                account: a_carol,
+                asset: a0,
+                amount: 3_000_000_000,
+            },
+            carol(),
+        ),
+        (
+            Op::SetCreditLimit {
+                manager: a_carol,
+                asset: a0,
+                borrower: a_al,
+                limit: 1_000_000_000,
+            },
+            carol(),
+        ),
+        (
+            Op::Borrow {
+                account: a_al,
+                asset: a0,
+                amount: 800_000_000,
+            },
+            al(),
+        ),
+    ] {
+        assert!(c.run(op, &who));
+    }
+    c.seal(40);
+    for e in [&mut c.eng, &mut c.base] {
+        e.state.assets.get_mut(&a0).unwrap().haircut_bps = 6_000;
+    }
+    c.deposit(&carol(), a0, 7);
+    c.deposit(&carol(), a0, 8);
+    c
+}
+
+/// F5 scenarios at height 42: an end-of-height tree that claims a full
+/// scan with no liquidation while al stays unhealthy with a nettable loan
+/// is a verdict; al's walk in the honest tree (netted, healthy) bounces.
+pub fn end_scenarios() -> Vec<Scenario> {
+    use crate::prove_health::{end_claim, end_is_fraud};
+    let c = end_chain();
+    let b = c.batch();
+    assert_eq!(b.checkpoint.height, 42);
+    assert!(
+        build_proof(&b, &mut c.replay(), &[], 0).is_none(),
+        "honest end batch"
+    );
+    let acct = hex::encode(acct_of(&al()).0);
+    let trg = prove_risk::row_leaf(&b.end_leaves, "trg:").unwrap().0;
+    let g: Vec<&str> = trg.split(':').collect();
+    assert!(g[4] != "0", "the honest pass netted: {trg}");
+    // The liar skips the netting but reports a full scan.
+    let mut st = c.eng.state.clone();
+    st.height = b.checkpoint.height;
+    let n = st.at_risk_accounts().len() as u32;
+    st.trigger_stats = minuend_state::TriggerStats {
+        at_risk: n,
+        checked: n,
+        liquidations: 0,
+        fired: 0,
+    };
+    st.trigger_cursor = st.at_risk_accounts().last().copied();
+    let mut liar = b.clone();
+    liar.end_leaves = minuend_state::wit_leaves(&st);
+    liar.checkpoint.wit_root = obyte_merkle::root(&liar.end_leaves);
+    liar.checkpoint.wit_count = liar.end_leaves.len() as u32;
+    let p = proven(&c, &liar);
+    assert_eq!(p.pred, "health");
+    let (_, w) = end_claim(&liar.end_leaves, 42, &acct).unwrap();
+    assert_eq!(end_is_fraud(&liar.end_leaves, &w), Some(true));
+    let honest = end_claim(&b.end_leaves, 42, &acct).unwrap().0;
+    vec![
+        Scenario::new(
+            "F5 unhealthy nettable loan left by the pass",
+            &liar,
+            p,
+            true,
+        ),
+        Scenario::new("F5 honest netted account walk", &b, honest, false),
+    ]
+}
+
 /// Every risk scenario in E2E order (heights of height-bound claims grow).
 pub fn risk_scenarios() -> Vec<Scenario> {
     let mut all = transfer_scenarios();
     all.extend(supply_scenarios());
     all.extend(lend_scenarios());
     all.extend(health_scenarios());
+    all.extend(end_scenarios());
     all
 }
 
@@ -1042,8 +1152,10 @@ mod tests {
                 s.name
             );
             // E2E anchors pre wit through the trace, never a previous height.
-            let k = s.data["k"].as_u64().or(s.data["open"]["k"].as_u64());
-            assert!(k.unwrap() > 0, "{}", s.name);
+            if s.data["open"]["mode"] != "end" {
+                let k = s.data["k"].as_u64().or(s.data["open"]["k"].as_u64());
+                assert!(k.unwrap() > 0, "{}", s.name);
+            }
             assert!(
                 s.submit["unit_count"].as_u64().unwrap() >= 2,
                 "{}: empty proof arrays",

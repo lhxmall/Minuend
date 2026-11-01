@@ -29,6 +29,7 @@
 use crate::prove::{proof_json, BuiltProof};
 use crate::prove_risk::{aa_num, fld, header, lt, posted_pre, row_leaf, MAX_AA_DIGITS};
 use minuend_settle::Batch;
+use minuend_state::obyte_merkle;
 use serde_json::{json, Map, Value};
 
 /// Ops whose account must stay healthy after them, and where the
@@ -281,6 +282,8 @@ pub fn end_claim(end: &[String], h: u64, acct: &str) -> Option<(BuiltProof, Walk
     open.insert("mode".into(), "end".into());
     open.insert("acct".into(), acct.into());
     open.insert("trg".into(), trg);
+    // Not read by the AA (it anchors at wit_root_h): the mirror's anchor.
+    open.insert("end_wit".into(), obyte_merkle::root(end).into());
     Some((claim(open, end, &w), w))
 }
 
@@ -292,6 +295,25 @@ pub fn end_is_fraud(end: &[String], w: &Walk) -> Option<bool> {
     let g: Vec<&str> = t.split(':').collect();
     let full = g.get(2)? == g.get(3)? && g.get(4)?.parse::<u64>().ok()? < 64;
     Some(full && w.unhealthy() && w.nettable)
+}
+
+/// F5 over a batch's posted end-of-height leaves (DA): the first account
+/// with a loan that the pass should have netted.
+pub fn end_proof(batch: &Batch) -> Option<BuiltProof> {
+    let end = &batch.end_leaves;
+    if end.is_empty() || obyte_merkle::root(end) != batch.checkpoint.wit_root {
+        return None;
+    }
+    let mut accts: Vec<&str> = end
+        .iter()
+        .filter_map(|l| l.strip_prefix("loan:"))
+        .filter_map(|t| t.get(..64))
+        .collect();
+    accts.dedup();
+    accts.into_iter().find_map(|a| {
+        let (p, w) = end_claim(end, batch.checkpoint.height, a)?;
+        (end_is_fraud(end, &w) == Some(true)).then_some(p)
+    })
 }
 
 /// The AA's `$lt` on two sums (exported for the mirror).
