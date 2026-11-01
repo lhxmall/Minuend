@@ -3,7 +3,9 @@
 // count. ocore accumulates both over the WHOLE definition — getters and
 // every case — so these are the numbers the network enforces against
 // MAX_COMPLEXITY (100) and MAX_OPS (2000). Getter functions are inlined at
-// every call site for both counts. Exit 1 on an invalid AA, 2 over a limit.
+// every call site for both counts. Exit 1 on an invalid AA, 2 over a limit,
+// 3 when an AA leaves less than OPS_HEADROOM ops spare (the next predicate
+// fix must not have to start with a rewrite to fit).
 // Usage: node tools/check_aa_complexity.js agents/*.aa
 const fs = require('fs');
 const path = require('path');
@@ -20,6 +22,7 @@ const SUBSTITUTIONS = {
 
 // ocore logs every function it validates; keep the report readable.
 const log = console.log;
+const OPS_HEADROOM = 150;
 async function check(f) {
 	let src = fs.readFileSync(f, 'utf8');
 	for (const [k, v] of Object.entries(SUBSTITUTIONS)) src = src.split(k).join(v);
@@ -37,8 +40,10 @@ async function check(f) {
 		console.error(`${f}: INVALID ${err}`);
 		return 1;
 	}
-	log(`${f}: complexity ${res.complexity}/${constants.MAX_COMPLEXITY}, ops ${res.count_ops}/${constants.MAX_OPS}`);
-	return res.complexity > constants.MAX_COMPLEXITY || res.count_ops > constants.MAX_OPS ? 2 : 0;
+	const tight = res.count_ops > constants.MAX_OPS - OPS_HEADROOM;
+	log(`${f}: complexity ${res.complexity}/${constants.MAX_COMPLEXITY}, ops ${res.count_ops}/${constants.MAX_OPS}${tight ? ` — less than ${OPS_HEADROOM} ops spare` : ''}`);
+	if (res.complexity > constants.MAX_COMPLEXITY || res.count_ops > constants.MAX_OPS) return 2;
+	return tight ? 3 : 0;
 }
 
 (async () => {

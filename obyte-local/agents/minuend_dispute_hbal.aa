@@ -17,13 +17,14 @@
 	bounce_fees: { base: 10000 },
 	getters: "{
 		// ---- shared risk getters (identical in every minuend_dispute_* risk AA) ----
-		$in = ($l, $p, $root) => typeof($l) == 'string' AND typeof($p) == 'object'
-			AND is_valid_merkle_proof($l, $p) AND $p.root == $root;
+		// A non-object proof fails is_valid_merkle_proof (a serialized
+		// string proof errors on .root): either way the trigger bounces.
+		$in = ($l, $p, $root) => is_valid_merkle_proof($l, $p) AND $p.root == $root;
 		// Shared challenge header: rollup, live height, committed roots,
 		// the op at k, the pre wit anchor and the post wit at k.
 		$head = ($d) => {
 			$rollup = $d.rollup;
-			if (typeof($rollup) != 'string' OR length($rollup) != 32 OR !is_valid_address($rollup))
+			if (!is_valid_address($rollup))
 				bounce('bad rollup');
 			$h = $d.height;
 			$n = var[$rollup]['unit_count_' || $h];
@@ -51,11 +52,13 @@
 		// absence (adjacent pair around the prefix), false otherwise.
 		$get = ($o, $pfx, $root) => {
 			if (typeof($o) != 'object') return false;
-			if ($o.leaf)
-				return ($in($o.leaf, $o.proof, $root) AND starts_with($o.leaf, $pfx)) ? $o.leaf : false;
-			return ($in($o.left, $o.left_proof, $root) AND $in($o.right, $o.right_proof, $root)
-				AND $o.right_proof.index == $o.left_proof.index + 1
-				AND $o.left < $pfx AND $pfx < $o.right AND !starts_with($o.right, $pfx)) ? '' : false;
+			$m = $o.leaf;
+			$r = $m ? $m : $o.right;
+			$rp = $m ? $o.proof : $o.right_proof;
+			if (!$in($r, $rp, $root)) return false;
+			if ($m) return starts_with($m, $pfx) ? $m : false;
+			return ($in($o.left, $o.left_proof, $root) AND $rp.index == $o.left_proof.index + 1
+				AND $o.left < $pfx AND $pfx < $r AND !starts_with($r, $pfx)) ? '' : false;
 		};
 		// First field after the prefix ('0' for an absent row).
 		$fld = ($l, $pfx) => {
