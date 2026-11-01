@@ -188,12 +188,16 @@ docs/PROTOCOL.md / MECHANISMS.md / ROLLUP-UPGRADE.md
    的后状态（`vpost`：执行器仍在押、意图 filled 增加、场所行权益和维持保证金）
    以及换执行器规则和仓位行（`vpos`）；不判每账户上限（4 个场所账户、16 个
    仓位）（见项目任务清单的已知问题）。
-4. **AA 预算很紧。** 好几个风险 AA 接近 2000 ops 上限；每次改动都要重跑
-   `tools/check_aa_complexity.js`。
+4. **AA 预算。** 每个 AA 都要在 2000 ops 里留出 150 的余量
+   （`tools/check_aa_complexity.js` 不够就以 3 退出）。
 5. **执行序是 UnitId 字典序**，可以被刷；孤儿驱逐在 DA 重放收敛之前可能
    在副本之间短暂不同。
 6. **没有审计，没有生产 watcher。** `post_challenge.js` 是本地 aa-testkit
    命令行；`temp_data` 内容 24 小时后消失。
+7. **无关行没人判。** 每个谓词只核对这个 op 自己的行；同一步里顺手改了别的
+   行（第三个账户的余额、别人的借款、`sup:`），以及高度结束钩子里 F5 之外的
+   变化，目前都没有一枪谓词，只有全量重放（`Batch::validate_against`）能
+   发现。下一步要设计通用的 frame 谓词。
 
 ## 许可证
 

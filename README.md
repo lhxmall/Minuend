@@ -218,12 +218,18 @@ docs/PROTOCOL.md / MECHANISMS.md / ROLLUP-UPGRADE.md
    position row (`vpos`); it does not judge the per-account caps (4 venue
    accounts, 16 positions) (see the known-issues list in the project
    tracker).
-4. **AA budgets are tight.** Several risk AAs sit close to the 2000-op
-   limit; every change re-runs `tools/check_aa_complexity.js`.
+4. **AA budgets.** Every AA must keep 150 of its 2000 ops spare
+   (`tools/check_aa_complexity.js` exits 3 otherwise).
 5. **Order is UnitId-lexicographic**, hence grindable; orphan eviction can
    briefly differ between replicas until DA replay converges them.
 6. **No audit, no production watcher.** `post_challenge.js` is a local
    aa-testkit CLI; `temp_data` bodies vanish after 24 h.
+7. **Unrelated rows are not judged.** Each predicate checks the rows its
+   op owns; a step that also rewrites another row (a third account's
+   balance, a loan, a supply row), and the end-of-height hooks apart from
+   F5, have no one-shot predicate yet — only full replay
+   (`Batch::validate_against`) catches them. A frame predicate is the next
+   design step.
 
 ## License
 
