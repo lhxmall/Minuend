@@ -38,6 +38,32 @@ async function main() {
 			parseOjson(src, (err, res) => (err ? reject(new Error(`${f}: ${err}`)) : resolve(res)))
 		);
 		const items = formulas(def, f, []);
+		// Getters declare the functions every case may call: validate them
+		// first and hand each formula a copy of the declared locals.
+		const getterLocals = {};
+		if (typeof def.getters === 'string') {
+			const g = def.getters.startsWith('{') ? def.getters.slice(1, -1) : def.getters;
+			const res = await new Promise((r) =>
+				validate(
+					{
+						formula: g,
+						bAA: true,
+						bGetters: true,
+						bStatementsOnly: true,
+						complexity: 0,
+						count_ops: 0,
+						locals: getterLocals,
+						readGetterProps: (aa, name, cb) => cb(null),
+					},
+					(x) => r(x)
+				)
+			);
+			const err = res && typeof res === 'object' ? res.error : res;
+			if (err) {
+				console.error(`${f}.getters: ${err}`);
+				process.exit(1);
+			}
+		}
 		for (const [itemPath, v] of items) {
 			if (typeof v !== 'string') continue;
 			const formula = v.startsWith('{') ? v.slice(1, -1) : v;
@@ -52,7 +78,7 @@ async function main() {
 						bAssetCondition: itemPath.endsWith('.if'),
 						complexity: 0,
 						count_ops: 0,
-						locals: {},
+						locals: JSON.parse(JSON.stringify(getterLocals)),
 						readGetterProps: (aa, name, cb) => cb(null),
 					},
 					(x) => r(x)

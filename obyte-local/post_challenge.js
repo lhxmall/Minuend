@@ -36,11 +36,17 @@ let network;
 
 async function main() {
   const deploy = JSON.parse(fs.readFileSync(path.join(__dirname, "deployment.json"), "utf8"));
-  const dispute = deploy.dispute_aa_address || process.env.MINUEND_DISPUTE_AA;
-  const rollup = deploy.rollup_aa_address || process.env.MINUEND_ROLLUP_AA;
-  if (!dispute || !rollup) throw new Error("deployment.json dispute_aa_address/rollup_aa_address missing");
   const height = Number(arg("height"));
   const pred = arg("pred", "deposit");
+  // Risk predicates (crates/minuend-watch/src/prove_risk.rs RISK_PREDS)
+  // live in minuend_dispute_risk.aa, bound to the rollup's second slot.
+  const RISK_PREDS = ["transfer"];
+  const isRisk = RISK_PREDS.includes(pred);
+  const dispute = isRisk
+    ? deploy.dispute_risk_aa_address || process.env.MINUEND_DISPUTE_RISK_AA
+    : deploy.dispute_aa_address || process.env.MINUEND_DISPUTE_AA;
+  const rollup = deploy.rollup_aa_address || process.env.MINUEND_ROLLUP_AA;
+  if (!dispute || !rollup) throw new Error("deployment.json dispute(_risk)_aa_address/rollup_aa_address missing");
   const proofFile = arg("proof");
   if (!height || !proofFile) throw new Error("usage: node post_challenge.js --height N --pred deposit --proof proof.json");
   // #37-2: the proof path used to be stored and never read — the script
@@ -76,7 +82,7 @@ async function main() {
   // bind bounces 'not authorized' — the rollup keeps the first binder).
   const rv = await challenger.readAAStateVars(rollup);
   const rvars = rv.vars || rv;
-  const boundKey = "dispute_aa";
+  const boundKey = isRisk ? "dispute2_aa" : "dispute_aa";
   if (!rvars[boundKey]) {
     const bind = await challenger.triggerAaWithData({
       toAddress: dispute,

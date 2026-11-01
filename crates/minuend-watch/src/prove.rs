@@ -14,14 +14,16 @@ use minuend_state::obyte_merkle;
 /// A fraud proof ready for `post_challenge.js --pred PRED --proof PATH`.
 #[derive(Clone, Debug)]
 pub struct BuiltProof {
-    /// Dispute predicate name (`deposit`, `withdraw`, `omit`).
+    /// Dispute predicate name (`deposit`, `withdraw`, `reject`, `omit` go
+    /// to minuend_dispute.aa; the risk predicates in
+    /// [`crate::prove_risk::RISK_PREDS`] go to minuend_dispute_risk.aa).
     pub pred: String,
     /// Exact `trigger.data` supplement (merged with `height`/`pred` by the
     /// poster): `k`, `op`, proofs, leaves, roots the AA stale-checks.
     pub data: serde_json::Value,
 }
 
-fn proof_json(elements: &[String], index: usize) -> serde_json::Value {
+pub(crate) fn proof_json(elements: &[String], index: usize) -> serde_json::Value {
     let p = obyte_merkle::proof(elements, index);
     serde_json::json!({"root": p.root, "siblings": p.siblings, "index": p.index})
 }
@@ -77,6 +79,8 @@ pub fn build_proof(
             if let Some(p) = deposit_proof(batch, k, &op, &pre_leaves, false) {
                 return Some(p);
             }
+        } else if let Some(p) = crate::prove_risk::risk_proof(batch, k, &op, &pre_leaves) {
+            return Some(p);
         }
     }
     None
@@ -104,7 +108,7 @@ fn reject_proof(batch: &Batch, k: usize, op: &str, pre_leaves: &[String]) -> Opt
     })
 }
 
-fn trace_roots(batch: &Batch) -> serde_json::Value {
+pub(crate) fn trace_roots(batch: &Batch) -> serde_json::Value {
     serde_json::json!({
         "trace_root": batch.checkpoint.trace_root,
         "ops_root": batch.checkpoint.ops_root,
@@ -113,7 +117,7 @@ fn trace_roots(batch: &Batch) -> serde_json::Value {
     })
 }
 
-fn pre_wit_fields(batch: &Batch, k: usize, pre_leaves: &[String]) -> serde_json::Value {
+pub(crate) fn pre_wit_fields(batch: &Batch, k: usize, pre_leaves: &[String]) -> serde_json::Value {
     let pre_wit = obyte_merkle::root(pre_leaves);
     if k == 0 {
         serde_json::json!({"pre_wit": pre_wit})

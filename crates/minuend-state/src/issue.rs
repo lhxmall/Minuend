@@ -20,6 +20,11 @@ use minuend_types::{AccountId, AssetId, AssetInfo, AssetOrigin, Usd};
 pub const MAX_REGISTERED_ASSETS: usize = 4_096;
 /// Most decimal places an issued asset may declare.
 pub const MAX_ISSUED_DECIMALS: u8 = 18;
+/// Largest supply cap an issued asset may declare: 26 decimal digits, the
+/// widest number the risk dispute AA adds and subtracts exactly (Oscript
+/// keeps only 15 significant digits, so the AA works in 13-digit chunks).
+/// Every balance, transfer and mint of the asset stays provable.
+pub const MAX_NATIVE_SUPPLY: u128 = 99_999_999_999_999_999_999_999_999;
 
 /// `IssueAsset` parameters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,7 +59,7 @@ impl ChainState {
         if p.decimals > MAX_ISSUED_DECIMALS
             || p.max_supply == 0
             || p.initial > p.max_supply
-            || p.max_supply > i128::MAX as u128
+            || p.max_supply > MAX_NATIVE_SUPPLY
             || p.symbol[0] == 0
         {
             return Err(StateError::Invalid);
@@ -213,9 +218,14 @@ mod tests {
                 symbol: [0; 16],
                 ..issue(5, true, 0)
             },
+            // Past the 26 digits the risk dispute AA can add exactly.
+            issue(MAX_NATIVE_SUPPLY + 1, true, 0),
         ] {
             assert_eq!(st.apply_issue_asset(bob(), p), Err(StateError::Invalid));
         }
+        assert!(st
+            .apply_issue_asset(bob(), issue(MAX_NATIVE_SUPPLY, true, 0))
+            .is_ok());
     }
 
     #[test]

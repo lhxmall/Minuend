@@ -13,7 +13,9 @@
 //! The core [`HubClient`] is abstracted so the replay/verify logic is fully
 //! unit-testable without a live hub; the binary supplies an HTTP client.
 
+pub mod fixture;
 pub mod prove;
+pub mod prove_risk;
 use minuend_exec::Engine;
 use minuend_settle::{Batch, SettleError};
 

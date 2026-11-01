@@ -1,0 +1,200 @@
+{
+	// MINUEND risk dispute AA (minuend-v2) — one-shot fraud predicates over
+	// the unified-account state (phase 1, F1–F6).
+	//
+	// Bound to the rollup's SECOND dispute slot: {bind:1, rollup:<addr>}
+	// payment 20000 forwards 10000 to the rollup with {set_dispute2:1}. The
+	// rollup hardcodes THIS address (DISPUTE2_AA_HERE); this definition
+	// carries no rollup address (mutual hardcoding is a chash cycle), so
+	// the rollup rides every trigger and is checked against its own vars.
+	//
+	// Challenge: {pred, height, rollup, k, op, ops_proof, trace_root,
+	// ops_root, pre_wit, pre_proof (k>0), post_wit, post_proof, ...}
+	// payment 20000. A proven predicate forwards {verdict:'fraud', height,
+	// challenger} with 10000 bytes to the rollup; anything else bounces
+	// and the coins return. Proofs are built by crates/minuend-watch/src/
+	// prove_risk.rs, which mirrors every rule below.
+	//
+	// Numbers: Oscript keeps 15 significant digits, so balances are never
+	// added as numbers. $add/$sub work on decimal strings in two 13-digit
+	// chunks (exact up to 26 digits, MAX_AA_DIGITS in Rust); inputs that
+	// are longer bounce 'out of range' (Rust caps native supply at 26
+	// digits, Obyte assets stay below 1e16), and the posted post value is
+	// only compared as a string.
+	//
+	// Rows: a value lives in the one witness leaf starting with its row
+	// prefix (bal:{acct}:{asset}:...). A row with no leaf reads as '0',
+	// proven by two ADJACENT members around the prefix (every tree has an
+	// ast: leaf below and a nai: leaf above any bal: row).
+	//
+	// Genesis wit root (k==0 at height 1), pinned by the Rust test
+	// dispute_aa_pins_the_genesis_wit_root together with minuend_dispute.aa.
+	bounce_fees: { base: 10000 },
+	getters: "{
+		$in = ($l, $p, $root) => typeof($l) == 'string' AND typeof($p) == 'object'
+			AND is_valid_merkle_proof($l, $p) AND $p.root == $root;
+		// Shared challenge header: rollup, live height, committed roots,
+		// the op at k, the pre wit anchor and the post wit at k.
+		$head = ($d) => {
+			$rollup = $d.rollup;
+			if (typeof($rollup) != 'string' OR length($rollup) != 32 OR !is_valid_address($rollup))
+				bounce('bad rollup');
+			$h = $d.height;
+			$n = var[$rollup]['unit_count_' || $h];
+			if (!$h OR !$n) bounce('no height');
+			if (var[$rollup]['frozen_' || $h] OR timestamp >= (var[$rollup]['submitted_at_' || $h] otherwise 0) + 3600)
+				bounce('challenge not possible');
+			if ($d.trace_root != var[$rollup]['trace_root_' || $h] OR $d.ops_root != var[$rollup]['ops_root_' || $h])
+				bounce('stale roots');
+			$k = $d.k;
+			if (!is_integer($k) OR $k < 0 OR $k >= $n) bounce('bad k');
+			if (!$in($d.op, $d.ops_proof, $d.ops_root) OR $d.ops_proof.index != $k) bounce('bad ops proof');
+			$pre_wit = $d.pre_wit;
+			if ($k == 0){
+				if ($h == 1){
+					if ($pre_wit != '9O3Q8XIbeCtG/w9STgGEjZ/VtU2f2Ed2ZIcRjr59pKA=') bounce('bad pre wit');
+				} else {
+					if ($pre_wit != var[$rollup]['wit_root_' || ($h - 1)]) bounce('bad pre wit');
+				}
+			} else {
+				if (!$in($pre_wit, $d.pre_proof, $d.trace_root) OR $d.pre_proof.index != $k - 1) bounce('bad pre proof');
+			}
+			if (!$in($d.post_wit, $d.post_proof, $d.trace_root) OR $d.post_proof.index != $k) bounce('bad post proof');
+		};
+		// Row $pfx in tree $root: the proven member leaf, '' for a proven
+		// absence (adjacent pair around the prefix), false otherwise.
+		$get = ($o, $pfx, $root) => {
+			if (typeof($o) != 'object') return false;
+			if ($o.leaf)
+				return ($in($o.leaf, $o.proof, $root) AND starts_with($o.leaf, $pfx)) ? $o.leaf : false;
+			return ($in($o.left, $o.left_proof, $root) AND $in($o.right, $o.right_proof, $root)
+				AND $o.right_proof.index == $o.left_proof.index + 1
+				AND $o.left < $pfx AND $pfx < $o.right AND !starts_with($o.right, $pfx)) ? '' : false;
+		};
+		// First field after the prefix ('0' for an absent row).
+		$fld = ($l, $pfx) => {
+			if ($l == '') return '0';
+			$t = substring($l, length($pfx));
+			$i = index_of($t, ':');
+			return $i < 0 ? $t : substring($t, 0, $i);
+		};
+		// Exact decimal-string math (non-negative integers, <= 26 digits).
+		$num = ($s) => typeof($s) == 'string' AND length($s) >= 1 AND length($s) <= 26
+			AND ($s == '0' OR !starts_with($s, '0'))
+			AND index_of($s, '.') < 0 AND index_of($s, 'e') < 0 AND index_of($s, 'E') < 0
+			AND index_of($s, '-') < 0 AND index_of($s, '+') < 0;
+		$hi = ($a) => length($a) > 13 ? 0 + substring($a, 0, length($a) - 13) : 0;
+		$lo = ($a) => 0 + substring($a, length($a) > 13 ? length($a) - 13 : 0);
+		$fmt = ($x, $y) => {
+			$p = '0000000000000' || $y;
+			return $x > 0 ? $x || substring($p, length($p) - 13) : $y || '';
+		};
+		$add = ($a, $b) => {
+			$l = $lo($a) + $lo($b);
+			$c = $l >= 10000000000000 ? 1 : 0;
+			return $fmt($hi($a) + $hi($b) + $c, $l - $c * 10000000000000);
+		};
+		// $a >= $b required ($lt first).
+		$sub = ($a, $b) => {
+			$l = $lo($a) - $lo($b);
+			$c = $l < 0 ? 1 : 0;
+			return $fmt($hi($a) - $hi($b) - $c, $l + $c * 10000000000000);
+		};
+		$lt = ($a, $b) => length($a) < length($b) OR (length($a) == length($b) AND $a < $b);
+	}",
+	messages: {
+		cases: [
+			{
+				if: "{trigger.data.bind}",
+				init: "{
+					if (trigger.output[[asset=base]] < 20000) bounce('need fee');
+					if (typeof(trigger.data.rollup) != 'string' OR length(trigger.data.rollup) != 32 OR !is_valid_address(trigger.data.rollup))
+						bounce('bad rollup');
+				}",
+				messages: [
+					{
+						app: "payment",
+						payload: {
+							asset: "base",
+							outputs: [
+								{
+									address: "{trigger.data.rollup}",
+									amount: 10000
+								}
+							]
+						}
+					},
+					{
+						app: "data",
+						payload: {
+							set_dispute2: 1
+						}
+					},
+					{
+						app: "state",
+						state: "{
+							var['bound'] = 1;
+						}"
+					}
+				]
+			},
+			{
+				// F1 P-transfer: op t:{from}:{to}:{asset}:{amount}. Side
+				// 'from': the sender row must have held amount and end at
+				// pre - amount; side 'to': the receiver row ends at
+				// pre + amount. Either side off is fraud.
+				if: "{trigger.data.pred == 'transfer'}",
+				init: "{
+					$head(trigger.data);
+					$op = trigger.data.op;
+					if (!starts_with($op, 't:') OR substring($op, 66, 1) != ':' OR substring($op, 131, 1) != ':')
+						bounce('no fraud');
+					$rest = substring($op, 132);
+					$c = index_of($rest, ':');
+					if ($c < 1) bounce('no fraud');
+					$out = trigger.data.side == 'from';
+					if (!$out AND trigger.data.side != 'to') bounce('bad side');
+					$pfx = 'bal:' || substring($op, $out ? 2 : 67, 64) || ':' || substring($rest, 0, $c) || ':';
+					$amt = substring($rest, $c + 1);
+					$l0 = $get(trigger.data.pre, $pfx, trigger.data.pre_wit);
+					$l1 = $get(trigger.data.post, $pfx, trigger.data.post_wit);
+					if (typeof($l0) == 'boolean' OR typeof($l1) == 'boolean') bounce('bad leaf proof');
+					$b0 = $fld($l0, $pfx);
+					$b1 = $fld($l1, $pfx);
+					if (!$num($b0) OR !$num($amt)) bounce('out of range');
+					if ($out ? (!$lt($b0, $amt) AND $sub($b0, $amt) == $b1) : ($add($b0, $amt) == $b1))
+						bounce('no fraud');
+					if (trigger.output[[asset=base]] < 20000) bounce('need fee');
+				}",
+				messages: [
+					{
+						app: "payment",
+						payload: {
+							asset: "base",
+							outputs: [
+								{
+									address: "{trigger.data.rollup}",
+									amount: 10000
+								}
+							]
+						}
+					},
+					{
+						app: "data",
+						payload: {
+							verdict: "fraud",
+							height: "{trigger.data.height}",
+							challenger: "{trigger.address}"
+						}
+					},
+					{
+						app: "state",
+						state: "{
+							var['fraud_' || trigger.data.height] = trigger.address;
+						}"
+					}
+				]
+			}
+		]
+	}
+}
