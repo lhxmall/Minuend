@@ -2390,6 +2390,19 @@ pub fn eval_scenarios() -> Vec<Scenario> {
             &|x: &mut Batch| tamper_end(x, &lk, Some(bump(&l1, &lk, 1))),
         );
     }
+    // H17: a post value with a letter. The AA's old $dig let it through
+    // and its string math then errored (bounce), so the lie stood.
+    let al0n = al0.clone();
+    let a1n = a1.clone();
+    lie(
+        "H17 netting balance written with a letter",
+        &al0n,
+        &|x: &mut Batch| {
+            let v = fld(&a1n, &al0n);
+            let w = a1n[al0n.len() + v.len()..].to_string();
+            tamper_end(x, &al0n, Some(format!("{al0n}{v}a{w}")))
+        },
+    );
     let p1 = row(&end, "pool:0:");
     let pf: Vec<&str> = p1["pool:0:".len()..].split(':').collect();
     let p0 = row(&last, "pool:0:");

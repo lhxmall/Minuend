@@ -81,9 +81,7 @@
 		// $dig: canonical decimal of any length ($lt compares those);
 		// $num: one $add/$sub may take (<= 26 digits).
 		$dig = ($s) => typeof($s) == 'string' AND length($s) >= 1
-			AND ($s == '0' OR !starts_with($s, '0'))
-			AND index_of($s, '.') < 0 AND index_of($s, 'e') < 0 AND index_of($s, 'E') < 0
-			AND index_of($s, '-') < 0 AND index_of($s, '+') < 0;
+			AND ($s == '0' OR !starts_with($s, '0')) AND has_only($s, '0-9');
 		$num = ($s) => $dig($s) AND length($s) <= 26;
 		$hi = ($a) => length($a) > 13 ? 0 + substring($a, 0, length($a) - 13) : 0;
 		$lo = ($a) => 0 + substring($a, length($a) > 13 ? length($a) - 13 : 0);

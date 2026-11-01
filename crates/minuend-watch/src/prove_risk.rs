@@ -1173,6 +1173,15 @@ mod tests {
         }
     }
 
+    /// `.e2e_*.aa` files are written by the E2E scripts from the sources
+    /// and stay behind untracked; a stale one from an older run is not
+    /// the code under test.
+    fn is_generated(path: &std::path::Path) -> bool {
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with('.'))
+    }
+
     /// ocore caps an object assigned to a local at 4096 characters
     /// (isTooBigObj after the PEM-curves fix): `$d = trigger.data` makes
     /// every claim with a few deep proofs error out, so a real fraud on a
@@ -1182,7 +1191,7 @@ mod tests {
         let dir = format!("{}/../../obyte-local/agents", env!("CARGO_MANIFEST_DIR"));
         for e in std::fs::read_dir(&dir).unwrap() {
             let path = e.unwrap().path();
-            if path.extension().and_then(|x| x.to_str()) != Some("aa") {
+            if path.extension().and_then(|x| x.to_str()) != Some("aa") || is_generated(&path) {
                 continue;
             }
             let src = std::fs::read_to_string(&path).unwrap();
@@ -1194,6 +1203,25 @@ mod tests {
                     path.display(),
                     i + 1
                 );
+            }
+        }
+    }
+
+    /// `$dig` must reject every non-digit: with only '.', 'e', '-', '+'
+    /// excluded, a post value like `12a` passed it and the string math
+    /// then errored, so the claim bounced instead of proving the lie.
+    #[test]
+    fn every_dig_is_digits_only() {
+        let dir = format!("{}/../../obyte-local/agents", env!("CARGO_MANIFEST_DIR"));
+        for e in std::fs::read_dir(&dir).unwrap() {
+            let path = e.unwrap().path();
+            if is_generated(&path) {
+                continue;
+            }
+            let src = std::fs::read_to_string(&path).unwrap_or_default();
+            if let Some(i) = src.find("$dig = ") {
+                let def = &src[i..i + src[i..].find(';').unwrap()];
+                assert!(def.contains("has_only($s, '0-9')"), "{}", path.display());
             }
         }
     }
