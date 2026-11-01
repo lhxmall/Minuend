@@ -91,9 +91,8 @@ signatures). Every op binds its owner's key: deposits, orders and cancels
 must be signed by their account; liquidations must be signed by the *keeper*
 (`Op::Liquidate { caller, .. }`), which makes self-liquidation impossible.
 
-Default ordering stays UnitId-lexicographic; an additive v2 commit-reveal
-path (`Op::Commit` / `Op::Reveal`) is active from height 0 and lets users
-blind-order to reduce ordering MEV — see [Limitations](#limitations--mainnet-readiness).
+Default ordering stays UnitId-lexicographic. (The v2 commit-reveal path,
+`Op::Commit` / `Op::Reveal`, was removed in the unified-account refactor.)
 
 ### 2. Deterministic matching, integer-only math
 
@@ -156,7 +155,7 @@ Every batch (≤ BATCH_MAX_UNITS=200000 units / 2 s) produces a `Checkpoint`:
   market's `(mark, funding index)` plus its TWAP rings, the full oracle set
   (bonds, unbonding queue, latest reports, per-reporter history, slash
   nonce, per-market configs), open proposals with their voting snapshots,
-  mirrored PERP balances/supply/burns, pending commit-reveal commitments,
+  mirrored PERP balances/supply/burns,
   the external-price ring and allowlist, and the funding-source selector —
   replays cannot diverge on any consensus state outside the account tree.
   The root also includes a separate, permanent `dep`-prefixed leaf for every
@@ -343,11 +342,8 @@ This codebase meets the plan's bar of *"deployable to Obyte testnet"*. It is
    still bias the median mark between slashes; TWAP smoothing dampens, not
    removes, this.
 4. **Default execution order is UnitId-lexicographic, hence grindable**
-   (queue-jumping MEV). The v2 commit-reveal path has landed additively
-   (`Op::Commit`/`Op::Reveal`, tags 18/19, TTL 16 heights, 8 live commits
-   per account, `reveal_commit_hash = sha256(op_bytes ‖ salt)`), but it is
-   active from height 0; users must choose the Commit/Reveal path to use it.
-   The fee race and deterministic matching
+   (queue-jumping MEV). The v2 commit-reveal path was removed in the
+   unified-account refactor. The fee race and deterministic matching
    bound what grinding can extract either way.
 5. **Orphan eviction leaves a transient fork window across replicas.**
    Eviction salts rotate per epoch from `(finalized_root, epoch)`, but
@@ -430,7 +426,7 @@ format change), canonical `data_hash`/`data_length` unified across Rust and
 JS via ocore `getJsonSource`, deposit evidences carrying the full joint
 unit, fail-fast on unset `PERP_ASSET_ID`, the lock bond gate
 (`active_bond_` presence), the sharded aa-forest, `escape_finalize`,
-commit-reveal v2, WantUnits gossip, and the funding
+WantUnits gossip, and the funding
 external-anchor wiring.
 
 Post-audit follow-ups restored `{deposit_perp}` crediting (the vault
@@ -448,7 +444,7 @@ disabled cases and deferred work are listed below and in the mechanism docs:
 
 - [x] **01 Fraud slashing** — `01-fraud-slashing.md`: `validity_proof_hash` plug + dispute-verdict slashing (5e11 off the operator's standing pool to `slash_reward_<challenger>`, height reopens), no matcher re-execution in Oscript
 - [x] **02 Deposit independent verification** — `temp_data.deposit_evidences` carries FULL Obyte joint units; `unit_hash(joint)` recomputed inside `validate_against` via `minuend_settle::obyte_hash::get_unit_hash`; payee/asset checked against caller-supplied `expected_vault`/`perp_asset`, failures map to `SettleError::DepositEvidence`; watchers rehydrate via `evidences_from_payload`
-- [x] **03 Commit-reveal ordering** — v1 salted sort shipped earlier and **desalted this round** (execution order is deterministic lex; the salt remains for orphan eviction only — Limitations #13); **v2 additive landed this round**: `Op::Commit` (tag 18) / `Op::Reveal` (tag 19), TTL `COMMIT_TTL_HEIGHTS = 16`, ≤ 8 live commits/account, `reveal_commit_hash = sha256(inner_op_bytes ‖ salt)`, live at height 0
+- [x] **03 Ordering** — v1 salted sort shipped earlier and **desalted** (execution order is deterministic lex; the salt remains for orphan eviction only — Limitations #13); the v2 commit-reveal path (`Op::Commit`/`Op::Reveal`) and doc 03 were **removed** in the unified-account refactor
 - [x] **04 Salted orphan eviction + WantUnits gossip** — `argmin sha256(salt‖unit_id)` with `Engine::note_finalized` rotating the salt per epoch (`sha256(ORDERING_SALT_DOMAIN ‖ root ‖ epoch_le)`); **gossip landed this round**: new `crates/minuend-gossip` (WantUnits/HaveUnits, debounced fanout, bounded requests/responses) as a pure operator/P2P layer — wire transport per doc OQ5
 - [x] **05 Oracle slashing + TWAP** — 50k PERP stake/unstake (256-height unbond)/slash, TWAP rings, 500 bps ×3-streak double condition, `SlashOracle` tag 16, live at height 0
 - [x] **06 Funding external anchor** — funding-index abstraction + activation height 0 (live at genesis); **operator wiring landed this round**: `Op::UpdateExternalPrice` (tag 17), source allowlist, `AggregatedExternal` mode, staleness fallback external TWAP → bonded-median TWAP → instant median (`FUNDING_EXTERNAL_MAX_STALENESS = 32`)

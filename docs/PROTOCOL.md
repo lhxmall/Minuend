@@ -210,7 +210,7 @@ book_leaf    = sha256(params_59B ‖ 簿承诺)
                #   ——市场参数本身成为被承诺状态
 meta_leaf    = sha256("meta" ‖ 全部规范化共识元数据)
                # 包含 height/seq/last_unit、市场与预言机状态、资金费时钟、
-               # commit-reveal、治理提案/投票及 PERP 供应等；精确序列化见
+               # 治理提案/投票及 PERP 供应等；精确序列化见
                # docs/MECHANISMS.md §9.1，不限于下方示意字段
 ```
 
@@ -373,7 +373,7 @@ Oscript 实现细节（踩过的坑）：
 仓位 entry 比较允许 ±1 最小单位容差；提供的充值 joint 也不证明 Obyte inclusion/
 stability。P-escrow 只验证 Cancel 退款的精确变化，不覆盖 Place escrow。`temp_data`
 正文保留 24h。默认执行序 UnitId 字典序
-（v2 commit-reveal 高度 0 生效）；报价质量受债券多数约束。
+（v2 commit-reveal 已删除）；报价质量受债券多数约束。
 主网部署前需正式 oscript 审计。「纯永续 → 图灵完备」升级路径见
 [ROLLUP-UPGRADE.md](ROLLUP-UPGRADE.md)。
 

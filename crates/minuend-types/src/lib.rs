@@ -108,19 +108,8 @@ pub const FUNDING_TWAP_WINDOW_MAX: u64 = 1800;
 /// external keepers cannot freeze funding (doc 06 §2.6 rule 2).
 pub const FUNDING_EXTERNAL_MAX_STALENESS: Height = 32;
 // ---------------------------------------------------------------------------
-// Commit-reveal ordering v2 (doc 03 §2.3) — additive on top of the salted
-// sort (v1). Commits carry no content MEV; reveals must parent their commit
-// and re-derive sha256(inner_op_bytes || salt).
-pub const COMMIT_REVEAL_ACTIVATION_HEIGHT: Height = 0;
-/// Reveal deadline: commits expire COMMIT_TTL_HEIGHTS after creation
-/// (~32 s at 2 s/batch), bounding the pending-commit set.
-pub const COMMIT_TTL_HEIGHTS: Height = 16;
-/// Per-account cap on live (unrevealed, unexpired) commits (doc 03 §2.3.5).
-pub const MAX_PENDING_COMMITS_PER_ACCOUNT: usize = 8;
 /// canonical_bytes op tags reserved by the v2 additions.
 pub const UPDATE_EXTERNAL_PRICE_TAG: u8 = 17;
-pub const COMMIT_TAG: u8 = 18;
-pub const REVEAL_TAG: u8 = 19;
 pub const ESCAPE_STALL_SECS: u64 = 604800;
 pub const ESCAPE_STALL_SECS_TESTNET: u64 = 3600;
 pub const BOUNCE_FEE_BASE: u64 = 10_000;

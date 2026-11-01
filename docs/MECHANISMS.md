@@ -106,8 +106,8 @@ Unit {
 | FinalizeProposal | 13 | caller, proposal_id_le8 |
 后续轮次追加的 v2 操作使用新的 canonical 前缀 `ODX2`（与上表 `ODX1`
 区分）：StakeOracle(tag 14)、UnstakeOracle(15)、SlashOracle(16)、
-UpdateExternalPrice(17，外部喂价锚，§6.2 末)、Commit(18)/Reveal(19)
-（v2 commit-reveal 排序，§2.5）。
+UpdateExternalPrice(17，外部喂价锚，§6.2 末)。（原 Commit(18)/Reveal(19)
+commit-reveal 排序已在统一账户改造中删除。）
 canonical 尾部追加 pubkey。签名验证用 ed25519 **verify_strict**：
 拒绝可延展签名（非规范 s 值、小阶分量）。
 
@@ -156,23 +156,6 @@ orphan 缓冲容量 4096。驱逐按**盐化序**执行：对缓冲单元取
 排序盐而互不认同执行序，盐化执行序待 finalize 批内确定性设计落地后
 回归）。这是唯一公开全序——任何副本对同一 pending 集算出同一执行
 顺序，无需通信。该排序即撮合"价格时间优先"中的时间。
-
-### 2.5 v2 commit-reveal 排序（additive，高度 0 生效；用户选择使用）
-
-默认排序仍可被"签名多个候选挑最小 id"磨队（MEV）。v2 追加两条操作：
-
-- **Commit(tag 18)** `{account, commit, ttl_height}`：提交
-  `reveal_commit_hash = sha256(inner_op_bytes ‖ salt)`，不含内容 MEV；
-  每账户同时存活的未揭示 commit 上限 `MAX_PENDING_COMMITS_PER_ACCOUNT
-  = 8`，过期期限 `COMMIT_TTL_HEIGHTS = 16` 个高度（~32 s），meta 叶承诺
-  全部 pending commitments（§9.1）。
-- **Reveal(tag 19)** `{account, commit_ref, op, salt}`：必须引用自己的
-  Commit 单元为父，重算哈希一致后才执行内层 op；TTL 过期未揭示的
-  commit 作废并剪枝。
-
-与确定性字典序叠加：Commit 阶段外界看不到 op 内容，揭示后按既有全序
-执行。`COMMIT_REVEAL_ACTIVATION_HEIGHT = 0`，因此该路径自高度 0 可用；
-用户仍需主动提交 Commit/Reveal 才会使用它。
 
 ### 2.6 WantUnits gossip（纯 P2P 层）
 
@@ -626,7 +609,7 @@ meta_leaf    = sha256(b"meta" ‖ height ‖ seq ‖ last_unit
                       ‖ oracle_twap ‖ funding_twap ‖ funding_index_twap
                       ‖ external_price_ring ‖ external_sources
                       ‖ last_funding_height(资金费 peg 时钟)
-                      ‖ commits(commit-reveal) ‖ funding_source
+                      ‖ funding_source
                       ‖ oracle_configs ‖ oracle_reports
                       ‖ oracle_report_history
                       ‖ proposals(含投票集合与权重快照)

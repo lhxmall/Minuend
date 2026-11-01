@@ -1,8 +1,7 @@
 use ed25519_dalek::{Signature, VerifyingKey};
 use minuend_types::{
-    account_id_from_pubkey, sha256, AccountId, Bps, Height, MarketId, OrderId, OrderType, Price,
-    Qty, Side, TimeInForce, UnitId, Usd, COMMIT_TAG, MAX_PARENTS, REVEAL_TAG,
-    UPDATE_EXTERNAL_PRICE_TAG,
+    account_id_from_pubkey, sha256, AccountId, Bps, MarketId, OrderId, OrderType, Price, Qty, Side,
+    TimeInForce, UnitId, Usd, MAX_PARENTS, UPDATE_EXTERNAL_PRICE_TAG,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -137,21 +136,6 @@ pub enum Op {
         target: AccountId,
         market: MarketId,
     },
-    /// v2 commit-reveal (doc 03 §2.3): registers `sha256(op_bytes(inner) ||
-    /// salt)` until `ttl_height`. Carries no content MEV; ordered salted.
-    Commit {
-        account: AccountId,
-        commit: [u8; 32],
-        ttl_height: Height,
-    },
-    /// v2 commit-reveal reveal half: proves the preimage of a prior Commit
-    /// and executes the inner operation. Must parent its Commit unit.
-    Reveal {
-        account: AccountId,
-        commit_ref: [u8; 32],
-        op: Box<Op>,
-        salt: [u8; 32],
-    },
     /// External price tick posted by an allowlisted keeper (doc 06 §2.6).
     /// Gated on `funding_source == AggregatedExternal`; rejected otherwise.
     UpdateExternalPrice {
@@ -199,10 +183,10 @@ pub fn genesis_id() -> UnitId {
 
 pub fn canonical_bytes(unit: &Unit) -> Vec<u8> {
     let mut b = Vec::new();
-    // v2 commit-reveal / external-price ops hash under the ODX2 domain so
-    // their unit ids can never collide with a legacy ODX1 id (doc 03 §2.3.2).
+    // v2 external-price ops hash under the ODX2 domain so their unit ids
+    // can never collide with a legacy ODX1 id.
     b.extend_from_slice(match &unit.op {
-        Op::Commit { .. } | Op::Reveal { .. } | Op::UpdateExternalPrice { .. } => &b"ODX2"[..],
+        Op::UpdateExternalPrice { .. } => &b"ODX2"[..],
         _ => &b"ODX1"[..],
     });
     b.push(unit.parents.len() as u8);
@@ -214,8 +198,7 @@ pub fn canonical_bytes(unit: &Unit) -> Vec<u8> {
     b
 }
 
-/// Op payload encoding shared by `canonical_bytes` and the commit-reveal
-/// hash: tag byte followed by the op's fields in fixed wire order.
+/// Op payload encoding used by `canonical_bytes`: tag byte followed by the op's fields in fixed wire order.
 fn encode_op(b: &mut Vec<u8>, op: &Op) {
     match op {
         Op::Place {
@@ -403,39 +386,7 @@ fn encode_op(b: &mut Vec<u8>, op: &Op) {
             b.extend_from_slice(&price.to_le_bytes());
             b.push(*source_id);
         }
-        Op::Commit {
-            account,
-            commit,
-            ttl_height,
-        } => {
-            b.push(COMMIT_TAG);
-            b.extend_from_slice(&account.0);
-            b.extend_from_slice(commit);
-            b.extend_from_slice(&ttl_height.to_le_bytes());
-        }
-        Op::Reveal {
-            account,
-            commit_ref,
-            op,
-            salt,
-        } => {
-            b.push(REVEAL_TAG);
-            b.extend_from_slice(&account.0);
-            b.extend_from_slice(commit_ref);
-            // Inner payload in the same tagged wire order, so the commit
-            // hash (encode_op(inner) || salt) is derivable from bytes alone.
-            encode_op(b, op);
-            b.extend_from_slice(salt);
-        }
     }
-}
-
-/// Commit-reveal binding (doc 03 §2.3.1): sha256(op_bytes(inner) || salt).
-pub fn reveal_commit_hash(inner: &Op, salt: &[u8; 32]) -> [u8; 32] {
-    let mut buf = Vec::new();
-    encode_op(&mut buf, inner);
-    buf.extend_from_slice(salt);
-    sha256(&buf)
 }
 
 pub fn unit_id(unit: &Unit) -> UnitId {
@@ -504,7 +455,6 @@ fn account_matches(unit: &Unit) -> bool {
         | Op::GovWithdraw { account, .. } => *account == expected,
         Op::StakeOracle { account } | Op::UnstakeOracle { account } => *account == expected,
         Op::SlashOracle { challenger, .. } => *challenger == expected,
-        Op::Commit { account, .. } | Op::Reveal { account, .. } => *account == expected,
         Op::UpdateExternalPrice { source, .. } => *source == expected,
         Op::Liquidate { caller, .. } | Op::FinalizeProposal { caller, .. } => *caller == expected,
         Op::ReportPrice { oracle, .. } => *oracle == expected,

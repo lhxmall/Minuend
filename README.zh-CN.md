@@ -82,9 +82,8 @@ WantUnits/HaveUnits gossip 层（`minuend-gossip`）按需补齐——它同时�
 密钥：充值/下单/撤单必须由其账户签名；清算必须由 *keeper* 签名
 （`Op::Liquidate { caller, .. }`），自我清算因此不可能。
 
-默认排序保持 UnitId 字典序；叠加式 v2 commit-reveal 路径
-（`Op::Commit` / `Op::Reveal`）从高度 0 生效，允许用户选择盲序下单降低
-排序 MEV——见[局限与主网就绪度](#局限与主网就绪度)。
+默认排序保持 UnitId 字典序。（v2 commit-reveal 路径 `Op::Commit` /
+`Op::Reveal` 已在统一账户改造中删除。）
 
 ### 2. 确定性撮合，纯整数运算
 
@@ -136,7 +135,7 @@ TWAP 环与连续偏移罚没从高度 0 生效，外部价锚须治理启用并
   `height`、`seq`、`last_unit`、治理游标、每市场的 `(mark, 资金费 index)`
   及其 TWAP 环、全套预言机状态（债券、解锁队列、最新报价、每记者历史、
   罚没 nonce、每市场配置）、在途提案及其投票快照、镜像 PERP
-  余额/流通量/烧毁、pending commit-reveal 承诺、外部价环与白名单、资金源
+  余额/流通量/烧毁、外部价环与白名单、资金源
   选择器——账户树之外的任何共识状态重放都无法分叉。根跨批次成链，重组
   必然断链可见。只有*已应用*单元推进全局 `seq`；被拒操作不消耗序号。
   根还包含每个已消费充值锚点各自独立且永久保留的 `dep` 前缀叶；普通重放
@@ -273,9 +272,7 @@ cd obyte-local && node post_batch.js
    TWAP 连续偏移罚没已经落地（高度 0 起生效），但合谋的债券多数仍能在两次罚没
    之间偏置中位数 mark；TWAP 只是平滑而非消除。
 4. **默认执行序是 UnitId 字典序、可磨队**（插队 MEV）。v2 commit-reveal
-   已叠加落地（`Op::Commit`/`Op::Reveal`，tag 18/19，TTL 16 高度、每账户
-   8 个存活 commit、`reveal_commit_hash = sha256(op_bytes ‖ salt)`），但与其
-   他 v2 路径现已高度 0 生效。费率竞速与确定性
+   已在统一账户改造中删除。费率竞速与确定性
    撮合无论何时都在压缩磨队可榨取的空间。
 5. **孤儿驱逐在副本间留下瞬时分叉窗口。** 驱逐盐按 `(finalized_root,
    epoch)` 每 epoch 轮换，但观测到 finalize 的时刻不同的副本在收敛前可能
@@ -336,7 +333,7 @@ PnL 定标、`RetryMismatch`/`AddrTooLong` DAG 防护、meta 叶对全部共识�
 承诺扩展（`state_root` 格式破坏性变更）、canonical `data_hash`/`data_length`
 经 ocore `getJsonSource` 在 Rust/JS 两侧统一、充值证据携带完整 joint 单元、
 `PERP_ASSET_ID` 未设置的 fail-fast、lock 债券门（`active_bond_` 在位）、
-分片 aa 森林、`escape_finalize`、commit-reveal v2、
+分片 aa 森林、`escape_finalize`、
 WantUnits gossip、资金费外部锚接线。
 
 审计后追加：恢复 `{deposit_perp}` 入账（vault 保留 PERP 并镜像记入
@@ -356,11 +353,9 @@ WantUnits gossip、资金费外部锚接线。
   `minuend_settle::obyte_hash::get_unit_hash` 复算；收款人/资产以调用方提供的
   `expected_vault`/`perp_asset` 绑定核对，失败映射
   `SettleError::DepositEvidence`；watcher 拼接 `e` 字段取回（完整 joint 仍在 `validate_against` 内验证）
-- [x] **03 commit-reveal 排序** — v1 盐化排序早前已发、**本轮去盐**（执行序
-  为确定性字典序，盐仅用于孤儿驱逐——局限 #13）；**v2 叠加落地**：
-  `Op::Commit`（tag 18）/ `Op::Reveal`（tag 19），TTL
-  `COMMIT_TTL_HEIGHTS = 16`、每账户 ≤ 8 个存活 commit、
-  `reveal_commit_hash = sha256(inner_op_bytes ‖ salt)`，高度 0 起生效
+- [x] **03 排序** — v1 盐化排序早前已发、已去盐（执行序为确定性字典序，盐仅用于
+  孤儿驱逐——局限 #13）；v2 commit-reveal（`Op::Commit`/`Op::Reveal`）与文档 03
+  已在统一账户改造中**删除**
 - [x] **04 盐化孤儿驱逐 + WantUnits gossip** — `argmin sha256(salt‖unit_id)`，
   `Engine::note_finalized` 每 epoch 轮换盐
   （`sha256(ORDERING_SALT_DOMAIN ‖ root ‖ epoch_le)`）；**gossip 本轮落地**：

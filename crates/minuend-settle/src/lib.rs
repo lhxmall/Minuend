@@ -397,7 +397,6 @@ impl Batch {
         engine.state.prune_withdrawals(height);
         engine.state.prune_aa_units(height);
         engine.state.prune_deposits_allowed(height);
-        engine.state.prune_commits(height);
         // #37-15: an oracle bond that finished unbonding is returned to the
         // reporter's PERP balance here (and removed from the bond/report
         // maps), so the lock cannot outlive its unlock height. Batches are
@@ -764,7 +763,6 @@ impl Batch {
         replay.state.prune_withdrawals(replay.state.height);
         replay.state.prune_aa_units(replay.state.height);
         replay.state.prune_deposits_allowed(replay.state.height);
-        replay.state.prune_commits(replay.state.height);
         // #37-15: same bond release as `from_applied` (same height), or the
         // replay would hash a state that still holds an expired bond.
         replay.state.prune_oracle_unbonding(replay.state.height);
@@ -2380,88 +2378,6 @@ mod tests {
         let _ = batch_a;
     }
 
-    #[test]
-    fn commit_reveal_batch_replays_same_root() {
-        // v2 (doc 03 §2.3): commit/reveal units flow through the ordinary
-        // batch commitment — the pending-commit set lives in meta_leaf, so a
-        // watcher replay that diverges on reveal semantics fails RootMismatch
-        let mut eng = Engine::new();
-        eng.state
-            .markets
-            .insert(BTC_USD, minuend_types::genesis_params());
-        eng.state.height = minuend_types::COMMIT_REVEAL_ACTIVATION_HEIGHT;
-        // Evidence-consistent deposit anchor (same pattern as one_deposit_fixture).
-        let j = payment_joint(7, 10_000 * USD_SCALE, None, &test_addr(1));
-        let a: [u8; 32] = obyte_hash::get_unit_hash(&j).unwrap();
-        eng.state.deposits_allowed.insert((a, false));
-        let prev_root = eng.state.state_root();
-        let mut pre = eng.clone();
-        let alice = sk(1);
-        let mut applied = Vec::new();
-        let d1 = sign_unit(
-            vec![genesis_id()],
-            Op::Deposit {
-                account: acct_of(&alice),
-                addr: test_addr(1),
-                amount: 10_000 * USD_SCALE as i128,
-                aa_unit: a,
-            },
-            &alice,
-        );
-        applied.push(unit_id(&d1));
-        eng.ingest(d1).unwrap();
-        let inner = Op::Place {
-            account: acct_of(&alice),
-            market: BTC_USD,
-            side: Side::Bid,
-            typ: OrderType::Limit,
-            tif: TimeInForce::Gtc,
-            price: 100 * PRICE_SCALE as i64,
-            qty: QTY_SCALE / 1000,
-            client_seq: 1,
-            isolated: false,
-            margin: 0,
-        };
-        let salt = [5u8; 32];
-        let hash = minuend_dag::reveal_commit_hash(&inner, &salt);
-        let c = sign_unit(
-            vec![applied[0]],
-            Op::Commit {
-                account: acct_of(&alice),
-                commit: hash,
-                ttl_height: eng.state.height + minuend_types::COMMIT_TTL_HEIGHTS,
-            },
-            &alice,
-        );
-        applied.push(unit_id(&c));
-        eng.ingest(c).unwrap();
-        let r = sign_unit(
-            vec![applied[1]],
-            Op::Reveal {
-                account: acct_of(&alice),
-                commit_ref: hash,
-                op: Box::new(inner),
-                salt,
-            },
-            &alice,
-        );
-        applied.push(unit_id(&r));
-        eng.ingest(r).unwrap();
-
-        let mut batch = Batch::from_applied(&pre.state, &mut eng, &applied).unwrap();
-        batch.deposit_evidences = vec![evidence_from(
-            &j,
-            (10_000 * USD_SCALE as i128).to_string(),
-            false,
-        )];
-        batch.validate_against(prev_root, &mut pre).unwrap();
-        assert_eq!(pre.state.state_root(), eng.state.state_root());
-        assert!(eng.state.commits[&hash].revealed);
-        assert_eq!(
-            pre.state.commits[&hash].revealed,
-            eng.state.commits[&hash].revealed
-        );
-    }
     #[test]
     fn frames_roundtrip_batch_equality() {
         let (mut eng, pre, applied, prev_root, evidences) = seed_trade();

@@ -34,8 +34,6 @@ pub const MAX_WANT_IDS: usize = 64;
 pub const MAX_HAVE_UNITS: usize = 64;
 /// Min interval between responses to the same peer (doc 04 §2.4.3).
 pub const RESPONSE_RATE_LIMIT_MS: u64 = 100;
-/// Max nesting of Reveal ops accepted on decode (matches consensus intent).
-pub(crate) const MAX_REVEAL_DEPTH: u32 = 32;
 /// Hard cap on any inbound gossip message.
 pub(crate) const MAX_MESSAGE_BYTES: usize = 1 << 20;
 
@@ -150,7 +148,7 @@ pub fn decode_unit(bytes: &[u8]) -> Result<Unit, GossipError> {
     for _ in 0..nparents {
         parents.push(UnitId(r.arr32()?));
     }
-    let op = decode_op(&mut r, 0)?;
+    let op = decode_op(&mut r)?;
     let pubkey = r.arr32()?;
     let sig = r.arr::<64>()?;
     r.finish()?;
@@ -163,12 +161,8 @@ pub fn decode_unit(bytes: &[u8]) -> Result<Unit, GossipError> {
 }
 
 /// Tagged op decoder mirroring `minuend_dag::encode_op`, including the v2
-/// commit-reveal / external-price tags (ODX2 domain). Recursive for
-/// Reveal's inner payload.
-fn decode_op(r: &mut Reader, depth: u32) -> Result<minuend_dag::Op, GossipError> {
-    if depth >= MAX_REVEAL_DEPTH {
-        return Err(GossipError::Oversize);
-    }
+/// external-price tag (ODX2 domain).
+fn decode_op(r: &mut Reader) -> Result<minuend_dag::Op, GossipError> {
     use minuend_dag::Op;
     use minuend_types::{AccountId, MarketId, OrderId, OrderType, Side, TimeInForce};
     Ok(match r.u8()? {
@@ -300,25 +294,6 @@ fn decode_op(r: &mut Reader, depth: u32) -> Result<minuend_dag::Op, GossipError>
             price: r.i64()?,
             source_id: r.u8()?,
         },
-        minuend_types::COMMIT_TAG => Op::Commit {
-            account: AccountId(r.arr32()?),
-            commit: r.arr32()?,
-            ttl_height: r.u64()?,
-        },
-        minuend_types::REVEAL_TAG => {
-            let account = AccountId(r.arr32()?);
-            let commit_ref = r.arr32()?;
-            // Inner payload in the same tagged wire order (encode_op
-            // recursion in minuend-dag), followed by the 32-byte salt.
-            let inner = decode_op(r, depth + 1)?;
-            let salt = r.arr::<32>()?;
-            Op::Reveal {
-                account,
-                commit_ref,
-                op: Box::new(inner),
-                salt,
-            }
-        }
         _ => return Err(GossipError::Malformed),
     })
 }
@@ -695,29 +670,6 @@ mod tests {
                 price: 55,
                 source_id: 2,
             },
-            Op::Commit {
-                account: acct,
-                commit: [0xD; 32],
-                ttl_height: 100,
-            },
-            // Nested: Reveal wrapping an inner Place exercises recursion.
-            Op::Reveal {
-                account: acct,
-                commit_ref: [0xE; 32],
-                op: Box::new(Op::Place {
-                    account: acct,
-                    market: MarketId(9),
-                    side: minuend_types::Side::Bid,
-                    typ: minuend_types::OrderType::Limit,
-                    tif: minuend_types::TimeInForce::Gtc,
-                    price: 7,
-                    qty: 1,
-                    client_seq: 3,
-                    isolated: false,
-                    margin: 0,
-                }),
-                salt: [0xF; 32],
-            },
         ];
         for (i, op) in ops.into_iter().enumerate() {
             let unit = minuend_dag::sign_unit(g.clone(), op, &[(i + 1) as u8; 32]);
@@ -892,45 +844,6 @@ mod tests {
         eng_a.mark_executed(cid);
         assert!(eng_a.is_executed(pid));
         assert!(eng_a.is_executed(cid));
-    }
-
-    #[test]
-    fn decode_rejects_excessive_reveal_nesting() {
-        // 40 nested Reveals around a Place: over MAX_REVEAL_DEPTH.
-        let deep = (0..40).fold(
-            Op::Place {
-                account: AccountId([9; 32]),
-                market: MarketId(1),
-                side: minuend_types::Side::Bid,
-                typ: minuend_types::OrderType::Limit,
-                tif: minuend_types::TimeInForce::Gtc,
-                price: 1,
-                qty: 1,
-                client_seq: 0,
-                isolated: false,
-                margin: 0,
-            },
-            |inner, _| Op::Reveal {
-                account: AccountId([9; 32]),
-                commit_ref: [0xE; 32],
-                op: Box::new(inner),
-                salt: [0xF; 32],
-            },
-        );
-        let unit = minuend_dag::sign_unit(vec![genesis_id()], deep, &[1; 32]);
-        assert_eq!(decode_unit(&unit_wire(&unit)), Err(GossipError::Oversize));
-
-        // Shallow nesting still round-trips.
-        let shallow = Op::Reveal {
-            account: AccountId([9; 32]),
-            commit_ref: [0xE; 32],
-            op: Box::new(Op::StakeOracle {
-                account: AccountId([9; 32]),
-            }),
-            salt: [0xF; 32],
-        };
-        let u2 = minuend_dag::sign_unit(vec![genesis_id()], shallow, &[1; 32]);
-        assert_eq!(decode_unit(&unit_wire(&u2)).unwrap(), u2);
     }
 
     #[test]

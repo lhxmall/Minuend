@@ -92,8 +92,6 @@ pub struct ChainState {
     pub oracle_unbonding: BTreeMap<AccountId, Height>,
     /// Slash nonce counter for replay/debug (committed in meta leaf).
     pub oracle_slash_nonce: u64,
-    /// Pending commit-reveal commits keyed by commit hash (doc 03 §2.3.3).
-    pub commits: BTreeMap<[u8; 32], CommitEntry>,
     /// External keeper price ring (doc 06 §2.3). Empty in BondedMedianTwap.
     pub external_price_ring: BTreeMap<MarketId, VecDeque<ExternalSample>>,
     /// Keeper accounts allowed to post `UpdateExternalPrice` (governed).
@@ -109,18 +107,6 @@ pub struct ChainState {
     /// Committed as one `dep:{hex}` leaf per unit in `leaves`, so a second
     /// credit necessarily changes `state_root`.
     pub consumed_deposits: HashSet<[u8; 32]>,
-}
-
-/// A registered commit-reveal commitment (doc 03 §2.3.3). `commit_unit`
-/// records the Commit unit's id so Reveal parent-edge enforcement (doc
-/// §2.3.4) can require the reveal to descend from its commit.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct CommitEntry {
-    pub account: AccountId,
-    pub commit_unit: UnitId,
-    pub commit_height: Height,
-    pub ttl_height: Height,
-    pub revealed: bool,
 }
 
 /// An open governance proposal. `deadline_seq` and the quorum denominator
@@ -220,7 +206,6 @@ impl ChainState {
             perp_supply: 0,
             perp_burned: 0,
             proposals: BTreeMap::new(),
-            commits: BTreeMap::new(),
             external_price_ring: BTreeMap::new(),
             external_sources: BTreeSet::new(),
             last_funding_height: BTreeMap::new(),
@@ -391,13 +376,6 @@ impl ChainState {
             return None;
         }
         Self::mean_price(q.iter().map(|s| s.price), q.len())
-    }
-
-    /// Bounded cleanup for expired commit-reveal commitments: entries whose
-    /// reveal deadline has passed are dropped at batch commit (doc 03 §2.3.3
-    /// rule 4). Length is additionally bounded by the per-account cap.
-    pub fn prune_commits(&mut self, min_height: Height) {
-        self.commits.retain(|_, e| e.ttl_height >= min_height);
     }
 
     /// Signed mean over at most `FUNDING_TWAP_WINDOW` `i64` samples. The
@@ -1311,17 +1289,6 @@ fn meta_leaf(state: &ChainState) -> [u8; 32] {
     for (m, h) in &state.last_funding_height {
         b.extend_from_slice(&m.0.to_le_bytes());
         b.extend_from_slice(&h.to_le_bytes());
-    }
-    // Pending commit-reveal commitments (doc 03 §2.3.3): keyed by commit
-    // hash, BTreeMap order is deterministic.
-    b.extend_from_slice(&(state.commits.len() as u32).to_le_bytes());
-    for (h, e) in &state.commits {
-        b.extend_from_slice(h);
-        b.extend_from_slice(&e.account.0);
-        b.extend_from_slice(&e.commit_unit.0);
-        b.extend_from_slice(&e.commit_height.to_le_bytes());
-        b.extend_from_slice(&e.ttl_height.to_le_bytes());
-        b.push(e.revealed as u8);
     }
     b.extend_from_slice(&[state.funding_source as u8]);
     // oracle_configs
@@ -2304,38 +2271,6 @@ mod tests {
             s.external_price_ring[&BTC_USD].len(),
             minuend_types::FUNDING_TWAP_WINDOW as usize
         );
-    }
-
-    #[test]
-    fn prune_commits_drops_expired_entries() {
-        let mut s = ChainState::new();
-        let acct = AccountId([3; 32]);
-        s.commits.insert(
-            [1u8; 32],
-            CommitEntry {
-                account: acct,
-                commit_unit: UnitId([9u8; 32]),
-                commit_height: 100,
-                ttl_height: 116,
-                revealed: false,
-            },
-        );
-        s.commits.insert(
-            [2u8; 32],
-            CommitEntry {
-                account: acct,
-                commit_unit: UnitId([8u8; 32]),
-                commit_height: 110,
-                ttl_height: 126,
-                revealed: true,
-            },
-        );
-        // At min_height <= ttl the entries stay (reveal still legal).
-        s.prune_commits(116);
-        assert_eq!(s.commits.len(), 2);
-        // Past both TTLs everything expires (doc 03 §2.3.3 rule 4).
-        s.prune_commits(127);
-        assert!(s.commits.is_empty());
     }
 
     #[test]

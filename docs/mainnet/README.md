@@ -18,7 +18,7 @@
 |---|---|---|---|
 | 1 | Fraud is freeze-and-rollback | [01-fraud-slashing.md](01-fraud-slashing.md) | Slashing split (50% burn / 50% challenger) + `validity_proof_hash` plug, no matcher re-execution in Oscript |
 | 2 | Deposit self-attested | [02-deposit-independent-verification.md](02-deposit-independent-verification.md) | `temp_data.deposit_evidences` carries Obyte joint JSON, `object_hash.js` recomputed in `validate_against` (0 AA ops v1) |
-| 3 | UnitId grindable | [03-commit-reveal-ordering.md](03-commit-reveal-ordering.md) | v1 `sha256(salt‖unit_id)` salted ordering per epoch (`last_finalized_root/512`), v2 commit-reveal additive |
+| 3 | UnitId grindable | (doc 03 removed in the unified-account refactor) | v1 salted ordering, later desalted; v2 commit-reveal removed |
 | 4 | Orphan eviction arrival-sensitive | [04-salted-orphan-eviction.md](04-salted-orphan-eviction.md) | `argmin sha256(salt‖unit_id)` replaces `.min()`, `note_finalized` mirrors `last_finalized_root`, optional `WantUnits` gossip |
 | 5 | Oracle no slashing + median | [05-oracle-slashing-twap.md](05-oracle-slashing-twap.md) | 50k PERP stake, TWAP ring 256 batches, 500 bps ×3-streak double condition, `SlashOracle` tag 16, per-market `OracleConfig` |
 | 6 | Funding not external | [06-funding-external-anchor.md](06-funding-external-anchor.md) | Funding index = TWAP(external) vs mark premium, `FundingSourceKind` abstraction, caps preserved |
@@ -38,7 +38,7 @@ authoritative narrative lives in `README.md` "Mainnet Roadmap"):**
 |---|---|
 | 01 Fraud slashing | ✅ shipped — dispute verdict path: proven predicate → rollup slashes `5e11` off the operator's standing pool into `slash_reward_<challenger>`, height reopens. `Checkpoint.validity_proof_hash` exists but is carried as an optional header field (not AA-gated). Doc's failed-finalize 50/50 bond split / `claim_slash` handler is the old model |
 | 02 Deposit verification | ✅ shipped — per-frame `e` carries FULL Obyte joint units; `unit_hash(joint)` recomputed in `validate_against` via `minuend_settle::obyte_hash::get_unit_hash`; post_batch.js builds the joints. Doc's AA-side deposit gates superseded (vault AA is pure custody) |
-| 03 Ordering | ✅ shipped, **desalted** — deterministic lex execution; **commit-reveal v2 landed** (`Op::Commit` tag 18 / `Op::Reveal` tag 19, `COMMIT_TTL_HEIGHTS = 16`, ≤ 8 live commits/account, live at height 0) |
+| 03 Ordering | ✅ shipped, **desalted** — deterministic lex execution; commit-reveal v2 **removed** (unified-account refactor) |
 | 04 Salted eviction + gossip | ✅ shipped — `argmin sha256(salt‖unit_id)` eviction, epoch-rotated salt via `Engine::note_finalized`; WantUnits gossip in `crates/minuend-gossip` |
 | 05 Oracle slashing/TWAP | ✅ shipped — stake/unstake (256-height unbond)/slash, TWAP rings, 500 bps ×3-streak + 256-height freshness, `SlashOracle` tag 16; per-market `OracleConfig` |
 | 06 Funding anchor | ✅ shipped — funding-index abstraction live at height 0; operator wiring landed (`Op::UpdateExternalPrice` tag 17, allowlist, staleness fallback) |
