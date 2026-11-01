@@ -2,10 +2,7 @@ mod amount;
 mod ids;
 mod order;
 
-pub use amount::{
-    bps, funding_notional_usd, funding_rate_cash, i128_to_le16, notional_usd, sha256,
-    signed_notional_usd,
-};
+pub use amount::{bps, i128_to_le16, notional_usd, sha256, signed_notional_usd};
 pub use ids::{account_id_from_pubkey, liq_order_id, order_id, AccountId, OrderId, UnitId};
 pub use order::{ExecStatus, OrderType, Side, TimeInForce};
 
@@ -35,34 +32,6 @@ pub const TAKER_FEE_BPS: u64 = 5;
 /// shorts pay longs when mark < oracle. Payment per position =
 /// signed_notional(qty, oracle) * clamp(diff_bps, ±FUNDING_CAP_BPS)/10000.
 pub const FUNDING_CAP_BPS: i64 = 50;
-// ---------------------------------------------------------------------------
-// Funding-rate market (traded book price = external venue funding rate).
-// Stored price is never the raw rate: rates in bps ride on a large offset so
-// `price == 0` keeps its "invalid/market-order" meaning for every market kind
-// and a rate of exactly 0 bps stays representable.
-/// `encode_funding_price(0)` — the stored price of a 0 bps funding rate.
-pub const FUNDING_PRICE_OFFSET: Price = 10_000 * PRICE_SCALE as Price;
-/// Stored-price units per bps of funding rate.
-pub const FUNDING_BPS_UNIT: Price = (PRICE_SCALE / 10_000) as Price;
-/// Funding-rate markets settle the peg at most once per this many heights
-/// (deterministic height counter, never a wall clock).
-pub const FUNDING_PEG_INTERVAL_HEIGHTS: Height = 14_400;
-/// Freshness grace for peg settlement reporters: a report counts as fresh
-/// when it is at most this many heights old. Wider than the external-index
-/// staleness window so one silent reporter cannot freeze settlement for a
-/// full peg interval.
-pub const FUNDING_PEG_FRESH_GRACE_HEIGHTS: Height = 14_400;
-
-/// Encode a funding rate in bps into the stored (offset) price domain.
-pub fn encode_funding_price(rate_bps: i64) -> Price {
-    FUNDING_PRICE_OFFSET + rate_bps.saturating_mul(FUNDING_BPS_UNIT)
-}
-
-/// Inverse of [`encode_funding_price`]: recover the funding rate in bps.
-pub fn funding_rate_bps(price: Price) -> i64 {
-    (price - FUNDING_PRICE_OFFSET) / FUNDING_BPS_UNIT
-}
-
 pub const CHALLENGE_SECS: u64 = 3600;
 pub const OBYTE_STABILITY_SECS: u64 = 600;
 pub const BATCH_INTERVAL_MS: u64 = 2000;
@@ -189,42 +158,14 @@ pub type Seq = u64;
 pub type Height = u64;
 pub type Bps = u64;
 
-/// Single listing/param-update gate for the four market risk parameters.
-/// Funding-rate markets get the 100x gate (`im_bps >= 100`), a looser MM
-/// floor, and a per-market peg cap that IM must cover 10x over; regular
-/// markets keep today's conjuncts plus `funding_cap_bps == 0`.
-/// `spot_only` markets are FULL-COLLATERAL ONLY (`im_bps == 10_000`): they
-/// reject price reports and reporter indexes, so the mark freezes at the
-/// first qualifying fill forever. Leveraged equity there is then priced
-/// against a stale mark — the position can no longer be liquidated by the
-/// engine's margin math, and the holder withdraws collateral that unrealized
-/// losses have already consumed. Full collateral makes max loss at entry
-/// cover any move, keeping the vault solvent without an oracle.
+/// Single param-update gate for the four market risk parameters.
 pub fn risk_params_ok(
     im_bps: Bps,
     mm_bps: Bps,
     taker_fee_bps: Bps,
     keeper_reward_bps: Bps,
-    funding_rate: bool,
-    funding_cap_bps: u64,
-    spot_only: bool,
 ) -> bool {
-    if spot_only {
-        // Mutually exclusive with funding-rate funding (a funding-rate
-        // market needs a reporter index, which spot_only rejects outright).
-        if funding_rate {
-            return false;
-        }
-        return im_bps == 10_000
-            && mm_bps != 0
-            && mm_bps <= 10_000
-            && im_bps > mm_bps
-            && taker_fee_bps != 0
-            && taker_fee_bps <= 200
-            && keeper_reward_bps != 0
-            && funding_cap_bps == 0;
-    }
-    let shared = im_bps != 0
+    im_bps != 0
         && mm_bps != 0
         && taker_fee_bps != 0
         && keeper_reward_bps != 0
@@ -234,22 +175,10 @@ pub fn risk_params_ok(
         && keeper_reward_bps <= 10_000
         && im_bps > mm_bps
         && im_bps <= 5000
-        && taker_fee_bps <= 200;
-    if !shared {
-        return false;
-    }
-    if funding_rate {
-        mm_bps >= 50
-            && im_bps >= 100
-            && (1..=500).contains(&funding_cap_bps)
-            && im_bps >= 10 * funding_cap_bps
-            && keeper_reward_bps <= im_bps / 10
-    } else {
-        mm_bps >= 500
-            && keeper_reward_bps <= 500
-            && im_bps >= 10 * (FUNDING_CAP_BPS as u64)
-            && funding_cap_bps == 0
-    }
+        && taker_fee_bps <= 200
+        && mm_bps >= 500
+        && keeper_reward_bps <= 500
+        && im_bps >= 10 * (FUNDING_CAP_BPS as u64)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -277,8 +206,6 @@ pub const PERP_ASSET: AssetId = [0u8; 32];
 /// Literal marker embedded in `.aa` sources / deploy scripts, swapped for the
 /// real asset id string when PERP is issued.
 pub const PERP_ASSET_PLACEHOLDER: &str = "PERP_ASSET_ID_HERE";
-/// Permissionless market-listing fee, burned from the creator's PERP balance.
-pub const CREATE_MARKET_FEE_PERP: u128 = 10_000;
 /// Bond staked in PERP by a price reporter; forfeited bonds fund future slashing.
 pub const ORACLE_BOND_PERP: u128 = 50_000;
 /// Proposal voting window measured in global op-count seqs (deterministic,
@@ -334,36 +261,6 @@ pub struct MarketParams {
     pub taker_fee_bps: Bps,
     pub keeper_reward_bps: Bps,
     pub delisted: bool,
-    /// Meme/contract-only market: fixed at creation, no ParamKey flips it.
-    /// Spot-only markets reject every price report and never accrue funding.
-    pub spot_only: bool,
-    /// Funding-rate market: book price is an external venue funding rate
-    /// (encoded via `encode_funding_price`), reports write the index only,
-    /// fills write the mark, and funding settles as the peg. Fixed at
-    /// creation; old JSON without this field parses as `false`.
-    #[serde(default)]
-    pub funding_rate: bool,
-    /// Dollars per 1.0 qty, listing-time money scale for funding-rate
-    /// markets. 0 unless `funding_rate`. Fixed at creation.
-    #[serde(default)]
-    pub usd_per_unit: u64,
-    /// Per-window peg cap in bps for this funding-rate market. 0 unless
-    /// `funding_rate`. Fixed at creation.
-    #[serde(default)]
-    pub funding_cap_bps: u64,
-    /// Lowest price this market may ever trade at (signed price grid).
-    /// `0` = unbounded below. For a `spot_only` market (no oracle, so the
-    /// mark freezes) the max loss of a long is `qty × (entry − min_price)`,
-    /// which can exceed the notional when prices may go negative; listing a
-    /// range bounds it. Fixed at creation. Old JSON parses as `0`.
-    #[serde(default)]
-    pub min_price: Price,
-    /// Highest price this market may ever trade at (signed price grid).
-    /// `0` = unbounded above (a limit order may not exceed it: the range is
-    /// an admission gate, not a clamp). Fixed at creation. Old JSON parses
-    /// as `0`.
-    #[serde(default)]
-    pub max_price: Price,
 }
 
 /// Genesis market BTC_USD: same values as the pre-governance globals.
@@ -378,12 +275,6 @@ pub fn genesis_params() -> MarketParams {
         taker_fee_bps: TAKER_FEE_BPS,
         keeper_reward_bps: KEEPER_REWARD_BPS,
         delisted: false,
-        spot_only: false,
-        funding_rate: false,
-        usd_per_unit: 0,
-        funding_cap_bps: 0,
-        min_price: 0,
-        max_price: 0,
     }
 }
 
@@ -414,27 +305,4 @@ pub fn parse_hex64(s: &str) -> Result<[u8; 64], TypesError> {
     let v = hex::decode(s).map_err(|_| TypesError::InvalidHex)?;
     let a: [u8; 64] = v.try_into().map_err(|_| TypesError::InvalidHex)?;
     Ok(a)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn funding_price_encoding_round_trips_and_stays_positive() {
-        // A 0 bps rate stays representable and positive: `price == 0`
-        // must keep its "invalid / market-order" meaning.
-        assert!(encode_funding_price(0) > 0);
-        assert_eq!(encode_funding_price(0), FUNDING_PRICE_OFFSET);
-        // Negative rates stay positive in the stored domain.
-        let neg = encode_funding_price(-3);
-        assert!(neg > 0);
-        assert_eq!(funding_rate_bps(neg), -3);
-        // Round-trip across the representable bps range (the offset keeps
-        // every rate positive; the mul saturates before the add).
-        let max_bps = (i64::MAX - FUNDING_PRICE_OFFSET) / FUNDING_BPS_UNIT;
-        for bps in [0i64, 1, 12, 20, 500, -50, -100_000, max_bps] {
-            assert_eq!(funding_rate_bps(encode_funding_price(bps)), bps);
-        }
-    }
 }

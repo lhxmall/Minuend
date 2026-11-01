@@ -1,11 +1,10 @@
 pub use minuend_account::Account;
 use minuend_book::{Fill, OrderBook};
 use minuend_types::{
-    bps, funding_notional_usd, funding_rate_bps, genesis_params, notional_usd, sha256, AccountId,
-    ExternalSample, FundingSourceKind, Height, MarketId, MarketParams, OracleConfig, Price,
-    ReportSample, Seq, TwapSample, UnitId, Usd, BTC_USD, FUNDING_EXTERNAL_MAX_STALENESS,
-    FUNDING_TWAP_MIN_SAMPLES, FUNDING_TWAP_WINDOW, INSURANCE_ACCOUNT, INSURANCE_SEED, PRICE_SCALE,
-    USD_SCALE,
+    bps, genesis_params, notional_usd, sha256, AccountId, ExternalSample, FundingSourceKind,
+    Height, MarketId, MarketParams, OracleConfig, Price, ReportSample, Seq, TwapSample, UnitId,
+    Usd, BTC_USD, FUNDING_EXTERNAL_MAX_STALENESS, FUNDING_TWAP_MIN_SAMPLES, FUNDING_TWAP_WINDOW,
+    INSURANCE_ACCOUNT, INSURANCE_SEED, PRICE_SCALE, USD_SCALE,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 pub mod journal;
@@ -25,11 +24,8 @@ pub struct ChainState {
     pub last_unit: UnitId,
     pub seq: Seq,
     pub accounts: BTreeMap<AccountId, Account>,
-    /// Per-market parameters (permissionless markets included). BTC_USD is
-    /// seeded at genesis; CreateMarket appends.
+    /// Per-market parameters. Only BTC_USD, seeded at genesis.
     pub markets: BTreeMap<MarketId, MarketParams>,
-    /// Next market id to allocate (BTC_USD=1 is taken at genesis).
-    pub next_market_id: u32,
     pub books: BTreeMap<MarketId, OrderBook>,
     pub marks: BTreeMap<MarketId, Price>,
     /// Latest report per (market, reporter). Only bonded reporters get in
@@ -196,7 +192,6 @@ impl ChainState {
             seq: 0,
             accounts,
             markets,
-            next_market_id: 2,
             books,
             marks,
             oracle_reports: BTreeMap::new(),
@@ -350,17 +345,6 @@ impl ChainState {
         while q.len() > FUNDING_TWAP_WINDOW as usize {
             q.pop_front();
         }
-    }
-
-    /// Latest external ring sample that is still fresh at the current
-    /// height and non-zero. Used as the peg payment index — a dead feed
-    /// means the window pays nothing, never a stale or zero index.
-    pub fn fresh_external_index(&self, market: MarketId) -> Option<Price> {
-        let q = self.external_price_ring.get(&market)?;
-        q.iter()
-            .rev()
-            .find(|s| s.height + FUNDING_EXTERNAL_MAX_STALENESS > self.height && s.price != 0)
-            .map(|s| s.price)
     }
 
     /// TWAP over the external keeper ring (doc 06 §2.6 rule 2): requires
@@ -639,20 +623,6 @@ impl ChainState {
         // Funding index: unclamped median, so the premium reflects true
         // reporter consensus even while the spot mark lags behind the cap.
         self.last_index.insert(market, median);
-        // Funding-rate markets: the oracle writes the index only. The mark
-        // comes from fills, so the ±10% band and the premium block are
-        // skipped; funding settles as the peg instead. The TWAP ring is
-        // still recorded so slash sees the reporter's sample.
-        if self
-            .markets
-            .get(&market)
-            .map(|p| p.funding_rate)
-            .unwrap_or(false)
-        {
-            self.record_twap_sample(market, median, caller_seq);
-            self.settle_funding_peg(market);
-            return Ok(());
-        }
         // Signed marks: the ±10% band is measured on the old mark's
         // magnitude, so a negative mark can still move by capped steps.
         let mut capped = match self.marks.get(&market) {
@@ -763,103 +733,6 @@ impl ChainState {
         }
     }
 
-    /// Funding-rate peg settlement for a `funding_rate` market:
-    /// - needs a non-zero fill-written mark, else no-op (clock untouched);
-    /// - the first observation arms `last_funding_height` and pays nothing
-    ///   (no reporters and no external print required to arm);
-    /// - windows at least `FUNDING_PEG_INTERVAL_HEIGHTS` after the armed
-    ///   height always re-arm; payment happens only when a fresh external
-    ///   print exists — no fresh print means that window pays nothing;
-    /// - diff is `mark rate − index rate`, clamped to the market's
-    ///   `funding_cap_bps`, then paid rate-cash peer-to-peer.
-    pub fn settle_funding_peg(&mut self, market: MarketId) {
-        let mark = match self.marks.get(&market).copied() {
-            Some(m) if m != 0 => m,
-            _ => return,
-        };
-        let height = self.height;
-        match self.last_funding_height.get(&market).copied() {
-            // Not armed: arm the interval clock, pay nothing.
-            None => {
-                self.last_funding_height.insert(market, height);
-                return;
-            }
-            Some(last) if height < last + minuend_types::FUNDING_PEG_INTERVAL_HEIGHTS => {
-                return;
-            }
-            _ => {}
-        }
-        // Window elapsed: re-arm unconditionally, even with no fresh feed.
-        self.last_funding_height.insert(market, height);
-        let index = match self.fresh_external_index(market) {
-            Some(i) => i,
-            None => return,
-        };
-        let cap = self
-            .markets
-            .get(&market)
-            .map(|p| p.funding_cap_bps)
-            .unwrap_or(0) as i64;
-        if cap == 0 {
-            return;
-        }
-        let diff_bps = (funding_rate_bps(mark) - funding_rate_bps(index)).clamp(-cap, cap);
-        if diff_bps != 0 {
-            self.transfer_funding_rate(market, diff_bps);
-        }
-    }
-
-    /// Rate-cash sibling of `transfer_funding`: same two-phase debit/credit
-    /// conservation, but each payment is `funding_rate_cash(qty, diff_bps,
-    /// usd_per_unit)` of the market's listing-time multiplier.
-    fn transfer_funding_rate(&mut self, market: MarketId, diff_bps: i64) {
-        let usd = match self.markets.get(&market) {
-            Some(p) if p.funding_rate => p.usd_per_unit,
-            _ => return,
-        };
-        // Phase 1: signed payments in ascending AccountId order.
-        let payments: Vec<(AccountId, i128)> = self
-            .accounts
-            .iter()
-            .filter_map(|(id, a)| {
-                a.positions.get(&market).map(|pos| {
-                    (
-                        *id,
-                        minuend_types::funding_rate_cash(pos.qty, diff_bps, usd),
-                    )
-                })
-            })
-            .filter(|(_, p)| *p != 0)
-            .collect();
-        // Phase 2a: debit payers, clamped at non-negative collateral.
-        let mut budget: i128 = 0;
-        for (id, payment) in &payments {
-            if *payment <= 0 {
-                continue;
-            }
-            if let Some(a) = self.accounts.get_mut(id) {
-                let debit = (*payment).min(a.collateral.max(0));
-                a.collateral -= debit;
-                budget += debit;
-            }
-        }
-        // Phase 2b: credit receivers until the budget is spent.
-        for (id, payment) in &payments {
-            if budget == 0 {
-                break;
-            }
-            if *payment >= 0 {
-                continue;
-            }
-            let want = -*payment;
-            let credit = want.min(budget);
-            if let Some(a) = self.accounts.get_mut(id) {
-                a.collateral += credit;
-            }
-            budget -= credit;
-        }
-    }
-
     pub fn book_mut(&mut self, market: MarketId) -> &mut OrderBook {
         self.books
             .entry(market)
@@ -871,21 +744,6 @@ impl ChainState {
     }
 
     pub fn apply_fill_pair(&mut self, fill: &Fill) -> Result<(), minuend_account::AccountError> {
-        // A spot_only market has no price-oracle path, so its mark freezes at
-        // the first qualifying fill: equity, margin and liquidation are then
-        // priced against a stale mark and leveraged losses escape both. New
-        // listings must be full-collateral (`risk_params_ok`); this guards
-        // pre-existing leveraged listings by refusing to trade them at all.
-        if let Some(p) = self.markets.get(&fill.market) {
-            if p.spot_only && p.im_bps != 10_000 {
-                return Err(minuend_account::AccountError::Risk);
-            }
-        }
-        let funding_usd = self
-            .markets
-            .get(&fill.market)
-            .filter(|p| p.funding_rate)
-            .map(|p| p.usd_per_unit);
         // Stage both account transitions before writing either one back. In
         // particular, a maker-side overflow must not leave the taker applied.
         let mut taker = self
@@ -899,7 +757,6 @@ impl ChainState {
             fill.price,
             fill.qty,
             fill.market,
-            funding_usd,
             fill.taker_post,
             fill.taker_isolated,
         )?;
@@ -910,7 +767,6 @@ impl ChainState {
                 fill.price,
                 fill.qty,
                 fill.market,
-                funding_usd,
                 fill.maker_post,
                 fill.maker_isolated,
             )?;
@@ -927,7 +783,6 @@ impl ChainState {
                 fill.price,
                 fill.qty,
                 fill.market,
-                funding_usd,
                 fill.maker_post,
                 fill.maker_isolated,
             )?;
@@ -938,18 +793,13 @@ impl ChainState {
         // credited to the insurance fund — the fund's income leg, offsetting
         // bad-debt absorption and keeper payouts. The fee flows through the
         // same Account::apply_fill path the withdrawal-proof leaf commits.
-        // The rate is a per-market parameter since permissionless listing.
-        // Funding-rate markets charge it on the multiplier notional: their
-        // encoded price is a rate, not dollars.
+        // The rate is a per-market parameter.
         // #37-16: kind 2 (ADL transfer, not a trade) pays no taker fee —
         // the fill AA models kind 2 with fee 0, and charging here would
         // drift honest ADL collateral off the provable identity.
         if fill.taker != INSURANCE_ACCOUNT && fill.kind != 2 {
             let params = self.market_params(fill.market);
-            let notional = match funding_usd {
-                Some(usd) => funding_notional_usd(fill.qty, usd),
-                None => notional_usd(fill.qty, fill.price),
-            };
+            let notional = notional_usd(fill.qty, fill.price);
             let fee = bps(notional, params.taker_fee_bps);
             if fee > 0 {
                 if let Some(a) = self.accounts.get_mut(&fill.taker) {
@@ -993,44 +843,6 @@ impl ChainState {
                     a.collateral -= pay;
                 }
             }
-        }
-        // Funding-rate markets: fills are the mark source. Guards: the
-        // notional must be >= 100 USD (dust cannot move the peg) and the
-        // printed rate must step from the current anchor — bootstrapping
-        // from the index, then ≤10% of the old rate (min 1 bps) per fill.
-        if let Some(usd) = funding_usd {
-            let cap = self
-                .markets
-                .get(&fill.market)
-                .map(|p| p.funding_cap_bps)
-                .unwrap_or(0) as i64;
-            // The $100 gate prices the fill at the multiplier notional: the
-            // encoded rate price carries no dollar scale on this market.
-            let notional_ok = funding_notional_usd(fill.qty, usd).abs() >= 100 * USD_SCALE as i128;
-            if !notional_ok {
-                return Ok(());
-            }
-            let old = self.marks.get(&fill.market).copied().unwrap_or(0);
-            let step_ok = if old != 0 {
-                let step = (funding_rate_bps(old).unsigned_abs() / 10).max(1) as i64;
-                (funding_rate_bps(fill.price) - funding_rate_bps(old)).abs() <= step
-            } else {
-                // Bootstrap: anchor the first print to the fresh external
-                // index, gap capped at this market's peg cap.
-                match self.fresh_external_index(fill.market) {
-                    Some(index) => {
-                        (funding_rate_bps(fill.price) - funding_rate_bps(index)).abs() <= cap
-                    }
-                    _ => false,
-                }
-            };
-            if step_ok {
-                self.marks.insert(fill.market, fill.price);
-                // The mark just moved: re-evaluate the peg so its interval
-                // clock arms as soon as index + mark + fresh reports exist.
-                self.settle_funding_peg(fill.market);
-            }
-            return Ok(());
         }
         // Mark oracle guards: fills move the mark only for markets where NO
         // bonded reporter has spoken yet (oracles are authoritative once
@@ -1136,7 +948,7 @@ impl ChainState {
     }
 
     /// Params snapshot for `m`; panics on unknown markets, which cannot
-    /// exist for markets created at genesis or via CreateMarket, which exec
+    /// exist (only the genesis market exists), which exec
     /// guarantees before reaching any state path that needs params.
     pub fn market_params(&self, m: MarketId) -> MarketParams {
         self.markets[&m]
@@ -1174,12 +986,10 @@ pub fn account_leaf(acct: &Account, perp: u128, withdrawn: i128) -> [u8; 32] {
 
 /// Fixed-width per-market params encoding committed by the book leaf:
 /// symbol[16] || tick le8 || im le8 || mm le8 || taker_fee le8 ||
-/// keeper_reward le8 || delisted byte || spot_only byte || funding_rate byte
-/// || usd_per_unit le8 || funding_cap_bps le8 || min_price le8 ||
-/// max_price le8 — 91 bytes total.
+/// keeper_reward le8 || delisted byte — 57 bytes total.
 /// Books are created lazily only for markets that already have params.
-fn market_params_bytes(p: &MarketParams) -> [u8; 91] {
-    let mut b = [0u8; 91];
+fn market_params_bytes(p: &MarketParams) -> [u8; 57] {
+    let mut b = [0u8; 57];
     b[..16].copy_from_slice(&p.symbol);
     b[16..24].copy_from_slice(&p.tick_size.to_le_bytes());
     b[24..32].copy_from_slice(&p.im_bps.to_le_bytes());
@@ -1187,12 +997,6 @@ fn market_params_bytes(p: &MarketParams) -> [u8; 91] {
     b[40..48].copy_from_slice(&p.taker_fee_bps.to_le_bytes());
     b[48..56].copy_from_slice(&p.keeper_reward_bps.to_le_bytes());
     b[56] = p.delisted as u8;
-    b[57] = p.spot_only as u8;
-    b[58] = p.funding_rate as u8;
-    b[59..67].copy_from_slice(&p.usd_per_unit.to_le_bytes());
-    b[67..75].copy_from_slice(&p.funding_cap_bps.to_le_bytes());
-    b[75..83].copy_from_slice(&p.min_price.to_le_bytes());
-    b[83..91].copy_from_slice(&p.max_price.to_le_bytes());
     b
 }
 
@@ -1203,7 +1007,7 @@ fn book_leaf(book: &OrderBook, markets: &BTreeMap<MarketId, MarketParams>) -> [u
     let p = markets
         .get(&book.market())
         .unwrap_or_else(|| panic!("book without params for market {}", book.market().0));
-    let mut b = Vec::with_capacity(91 + book.commitment_bytes().len());
+    let mut b = Vec::with_capacity(57 + book.commitment_bytes().len());
     b.extend_from_slice(&market_params_bytes(p));
     b.extend_from_slice(&book.commitment_bytes());
     sha256(&b)
@@ -1218,7 +1022,6 @@ fn meta_leaf(state: &ChainState) -> [u8; 32] {
     // Governance cursors: committing them removes replay ambiguity between
     // batches that differ only in burn totals or id allocation.
     b.extend_from_slice(&state.perp_burned.to_le_bytes());
-    b.extend_from_slice(&state.next_market_id.to_le_bytes());
     b.extend_from_slice(&state.next_proposal_id.to_le_bytes());
     // Per-market price state: every market's mark and oracle funding index
     // (last_index) are committed in marks' BTreeMap order, so replays cannot
@@ -1684,7 +1487,7 @@ pub fn wit_leaves(state: &ChainState) -> Vec<String> {
     for (market, params) in &state.markets {
         let mark = state.marks.get(market).copied().unwrap_or(0);
         leaves.push(format!(
-            "meta:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
+            "meta:{}:{}:{}:{}:{}:{}:{}:{}",
             market.0,
             params.tick_size,
             params.im_bps,
@@ -1692,9 +1495,7 @@ pub fn wit_leaves(state: &ChainState) -> Vec<String> {
             params.taker_fee_bps,
             params.keeper_reward_bps,
             if params.delisted { 1 } else { 0 },
-            mark,
-            params.usd_per_unit,
-            params.funding_cap_bps
+            mark
         ));
     }
     leaves.sort();
@@ -1729,73 +1530,6 @@ mod tests {
         assert_eq!(s.compute_twap(BTC_USD), Some(-200));
         // Empty / single-sample rings stay None instead of dividing by zero.
         assert_eq!(s.compute_twap(minuend_types::MarketId(9)), None);
-    }
-
-    #[test]
-    fn peg_mark_band_rejects_dust_and_wild_steps() {
-        use minuend_types::{encode_funding_price, QTY_SCALE};
-        let mut s = ChainState::new();
-        // A fresh funding-rate market (no genesis mark) with a 12 bps
-        // reporter index.
-        let m = minuend_types::MarketId(2);
-        let mut params = s.markets[&BTC_USD];
-        params.funding_rate = true;
-        params.usd_per_unit = 10_000;
-        params.funding_cap_bps = 50;
-        s.markets.insert(m, params);
-        s.last_index.insert(m, encode_funding_price(12));
-        // Bootstrap anchors on the fresh external ring, not the reporter
-        // median: post the index print the fill will step from.
-        s.external_price_ring
-            .entry(m)
-            .or_default()
-            .push_back(ExternalSample {
-                seq: 0,
-                height: s.height,
-                price: encode_funding_price(12),
-                source_id: 0,
-            });
-        let taker = AccountId([9; 32]);
-        let maker = AccountId([8; 32]);
-        for id in [taker, maker] {
-            s.account_mut(id)
-                .credit(10_000_000 * USD_SCALE as i128)
-                .unwrap();
-        }
-        let mk_fill = |price: Price, qty: minuend_types::Qty| Fill {
-            taker_id: minuend_types::OrderId([0u8; 32]),
-            maker_id: minuend_types::OrderId([0u8; 32]),
-            taker,
-            maker,
-            market: m,
-            price,
-            qty,
-            seq: 1,
-            taker_side: minuend_types::Side::Bid,
-            taker_post: 0,
-            maker_post: 0,
-            taker_isolated: false,
-            maker_isolated: false,
-            kind: 0,
-        };
-        // Raw price 500 with qty >= QTY_SCALE/100 (the old gate's shape):
-        // degenerate rate and negligible notional — mark never appears.
-        s.apply_fill_pair(&mk_fill(500, QTY_SCALE / 100)).unwrap();
-        assert!(s.marks.get(&m).is_none_or(|p| *p == 0));
-        // Bootstrap: encode(20) after index 12 — gap 8 <= FUNDING_CAP_BPS
-        // arms the first mark.
-        s.apply_fill_pair(&mk_fill(encode_funding_price(20), QTY_SCALE))
-            .unwrap();
-        assert_eq!(s.marks.get(&m).copied(), Some(encode_funding_price(20)));
-        // encode(5000): step would be 4980 bps vs max(20/10, 1) = 2 —
-        // rejected, mark untouched.
-        s.apply_fill_pair(&mk_fill(encode_funding_price(5_000), QTY_SCALE))
-            .unwrap();
-        assert_eq!(s.marks.get(&m).copied(), Some(encode_funding_price(20)));
-        // A 1 bps step is always allowed (min step 1).
-        s.apply_fill_pair(&mk_fill(encode_funding_price(21), QTY_SCALE))
-            .unwrap();
-        assert_eq!(s.marks.get(&m).copied(), Some(encode_funding_price(21)));
     }
 
     #[test]
@@ -2013,7 +1747,6 @@ mod tests {
                 100_000 * minuend_types::PRICE_SCALE as i64,
                 minuend_types::QTY_SCALE,
                 BTC_USD,
-                None,
                 0,
                 false,
             )
@@ -2095,7 +1828,6 @@ mod tests {
                 100_000 * minuend_types::PRICE_SCALE as i64,
                 2 * minuend_types::QTY_SCALE,
                 BTC_USD,
-                None,
                 0,
                 false,
             )
@@ -2174,7 +1906,6 @@ mod tests {
                 100_000 * minuend_types::PRICE_SCALE as i64,
                 minuend_types::QTY_SCALE,
                 BTC_USD,
-                None,
                 0,
                 false,
             )
@@ -2186,7 +1917,6 @@ mod tests {
                 5_000 * minuend_types::PRICE_SCALE as i64,
                 minuend_types::QTY_SCALE,
                 BTC_USD,
-                None,
                 0,
                 false,
             )

@@ -128,10 +128,7 @@ insufficient, the unsold position remains on the target. The market's
 what is available. For a non-insurance fill that leaves a party with negative
 collateral, only the counterparty's available positive collateral is clawed
 back, zero-sum; any uncovered balance stays negative. Insurance never pays
-trading losses. Funding-rate markets use a separate off-book liquidation at
-the fresh external index (nonzero mark as fallback); any residual hole is
-haircutted from positive-PnL ADL counterparties, and any uncovered amount
-remains on the target. The insurance seed is 10 000 USD; the fund is excluded
+trading losses. The insurance seed is 10 000 USD; the fund is excluded
 from liquidation and bad-debt top-ups.
 
 Mark prices only move on fills with notional ≥ 100 USD **and within ±10% of

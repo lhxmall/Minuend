@@ -97,9 +97,8 @@ reduce_only      : equity·10000 ≤ mm·12000
 （含不会驻留的 IOC）。开仓单还要求 `equity ≥ $1` 且估算价非零、名义额非零
 （无 mark 的市价单被拒，防零保证金开仓）。市场参数统一经
 `risk_params_ok` 校验（非零、≤10000、im>mm、mm≥500、im≤5000、
-taker≤200、keeper≤500、im ≥ 10×FUNDING_CAP_BPS），CreateMarket 与
-治理提案（创建时预检 + finalize 落盘前复检，非法提案为 no-op 但仍消耗）
-共用同一谓词。提款后检查不得落入 reduce-only。
+taker≤200、keeper≤500、im ≥ 10×FUNDING_CAP_BPS），由治理提案（创建时预检 +
+finalize 落盘前复检，非法提案为 no-op 但仍消耗）使用。提款后检查不得落入 reduce-only。
 
 **逐仓模式**（`Place { isolated, margin }`，mode 在 order 上、无新 Op）：
 
@@ -138,9 +137,6 @@ taker≤200、keeper≤500、im ≥ 10×FUNDING_CAP_BPS），CreateMarket 与
 - 普通双非保险方成交若使一方 collateral 为负，只从另一方可用正 collateral
   clawback：金额不超过其可支付余额、转账保持零和。余额不足时缺口仍留在负
   collateral，不会把 equity 钳零或转记保险基金。
-- `funding_rate` 市场走独立离簿清算：以新鲜外部指数平仓、缺失时回退非零 mark，
-  ADL 后的残余缺口按比例从本次 ADL 对手方的正收益扣减；无法覆盖的部分仍留在
-  目标账户。该路径不向保险基金索赔。
 - keeper 奖励按市场 `keeper_reward_bps` 和本次清算成交名义额计算，只从被清算方
   的正 collateral 扣款；不足则只付可用余额。创世市场默认 100 bps。保险基金创世
   注入 10 000 USD，接收 taker 手续费，但不支付交易坏账或 keeper 奖励，也不作
@@ -155,19 +151,11 @@ taker≤200、keeper≤500、im ≥ 10×FUNDING_CAP_BPS），CreateMarket 与
   (spot − index)/index（钳 ±50bps）在多空之间转移。付款方借记被钳在其
   可用抵押内，收款方入账以实际扣减总额封顶——严格守恒、不产生负余额；
   保险基金作为普通账户参与（可持有清算对冲仓位）。
-  `funding_rate` 市场不走溢价结算：报价只写 `last_index`，mark 由
-  fill 写入，资金费按 peg 结算（`settle_funding_peg`：首个观测只 arm
-  `last_funding_height`，此后每 14_400 高度窗口总是重 arm，且仅在存在
-  新鲜外部打印时按 `funding_rate_cash(qty, clamp(mark 费率 − 指数费率,
-  ±市场 funding_cap_bps), usd_per_unit)` 付款——无打印则该窗口不付；
-  时钟进 meta 叶承诺）。
 
 ### 2.5 市场准入与存款白名单
 
-- 市场无许可上架：`markets: BTreeMap<MarketId, MarketParams>` 创世仅含
-  BTC_USD，其余任何人可经 CreateMarket 烧毁 `CREATE_MARKET_FEE_PERP` 上架费
-  创建（IM/MM/费率成为每市场参数）——上架有真实成本，任意 `MarketId(u32)`
-  无法撑爆 books / Merkle 叶子集合。
+- 市场只有创世的 BTC_USD（`markets: BTreeMap<MarketId, MarketParams>`；
+  CreateMarket、spot_only 与资金费率市场已在统一账户改造中删除）。
 - `deposits_allowed: HashSet<aa_unit>`：deposit op 引用的 AA 存款事件必须出现在
   本批次窗口的白名单里，否则 `UnbackedDeposit` 拒绝——存款不能凭空铸造。
 生产路径中该集合来自真实 Obyte AA 存款事件；replay 时由
@@ -204,9 +192,9 @@ account_leaf = sha256("acct" ‖ id32 ‖ collateral_i128le16 ‖ realized_i128l
                       ‖ perp_u128le16)
                # iso = 逐仓保证金桶（BTreeMap 序，§2.3），已出 collateral
                # perp = PERP 治理余额（§7），与抵押并列进入承诺
-book_leaf    = sha256(params_59B ‖ 簿承诺)
-               # params_59B = symbol16‖tick_le8‖im_le8‖mm_le8‖taker_le8
-               #   ‖keeper_le8‖delisted1B‖spot_only1B‖funding_rate1B
+book_leaf    = sha256(params_57B ‖ 簿承诺)
+               # params_57B = symbol16‖tick_le8‖im_le8‖mm_le8‖taker_le8
+               #   ‖keeper_le8‖delisted1B
                #   ——市场参数本身成为被承诺状态
 meta_leaf    = sha256("meta" ‖ 全部规范化共识元数据)
                # 包含 height/seq/last_unit、市场与预言机状态、资金费时钟、

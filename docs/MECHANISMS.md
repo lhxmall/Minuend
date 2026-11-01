@@ -100,7 +100,6 @@ Unit {
 | Liquidate | 7 | caller, target, market_le4 |
 | GovDeposit | 8 | account, amount_le16, aa_unit_32 |
 | GovWithdraw | 9 | account, amount_le16, nonce_le8 |
-| CreateMarket | 10 | creator, symbol16, tick_size_le8, im_bps_le8, mm_bps_le8, taker_fee_bps_le8, keeper_reward_bps_le8, spot_only_u8（0/1）, funding_rate_u8（0/1）, usd_per_unit_le8, funding_cap_bps_le8, min_price_le8, max_price_le8 |
 | CreateProposal | 11 | creator, market_le4, key_u8（ParamKey）, value_le8 |
 | Vote | 12 | voter, proposal_id_le8, approve_u8（0/1） |
 | FinalizeProposal | 13 | caller, proposal_id_le8 |
@@ -118,7 +117,7 @@ canonical 尾部追加 pubkey。签名验证用 ed25519 **verify_strict**：
 - Place/Cancel/Deposit/Withdraw：account == sha256(pubkey)
 - Liquidate：caller == sha256(pubkey) —— keeper 身份密码学绑定，
   自我清算在验证层即被拒（caller == target → BadAccount）
-- ReportPrice/GovDeposit/GovWithdraw/CreateMarket/CreateProposal/Vote/
+- ReportPrice/GovDeposit/GovWithdraw/CreateProposal/Vote/
   FinalizeProposal：首字段（oracle/account/creator/voter/caller）
   == sha256(pubkey)
 
@@ -242,8 +241,7 @@ equity = collateral + upnl               # PnL 已结算进 collateral
 liquidatable : mm>0 ∧ equity×10000 ≤ mm×10500   # ≤1.05
 reduce_only  : has_unmarked ∨ (mm>0 ∧ equity×10000 ≤ mm×12000)  # ≤1.20
 ```
-IM/MM 为**每市场参数**（创世市场默认 500/1000 bps，新市场随 CreateMarket
-提交，§16.2；快照按仓位所在市场取 `im_bps`/`mm_bps`，市场不在表中时回退
+IM/MM 为**每市场参数**（创世市场默认 500/1000 bps；快照按仓位所在市场取 `im_bps`/`mm_bps`，市场不在表中时回退
 全局默认）。
 
 无 mark 仓位：不计入 upnl/mm/im 且强制 reduce_only。否则 mark=0 给多头
@@ -316,15 +314,10 @@ keeper 发起的 `Liquidate { caller, target, market }` 由 `caller` 签名；
 绝对值降序、`AccountId` 升序打破平局；对手持仓不足时，未平数量留在目标账户，
 不会由保险基金接盘。
 
-`funding_rate` 市场不走订单簿：按新鲜外部指数平仓，缺失时回退到非零 mark；
-两者都不可用则不执行清算。该路径随后对反向持仓做 ADL；若目标仍有负权益，
-本次 ADL 对手方产生的正收益按比例承担剩余缺口，扣款不超过本次正收益，仍
-未覆盖的部分留在目标账户。保险基金不补差额。
-
 ### 5.2 keeper 奖励
 
 奖励率是每市场参数（创世市场为 100 bps，§16.2）。普通市场以本次清算产生的
-各笔成交名义额计算；资金费率市场按 multiplier notional 计算。奖励仅从被清算方
+各笔成交名义额计算。奖励仅从被清算方
 的正 collateral 扣取，不足时只支付可用余额；目标无正 collateral 时 keeper
 拿 0，清算不因此取消。保险基金不为 keeper 奖励出资。
 
@@ -353,8 +346,7 @@ keeper 发起的 `Liquidate { caller, target, market }` 由 `caller` 签名；
 每笔成交后：fee = bps(notional, TAKER_FEE_BPS=5)  # 0.05%
 taker.collateral −= fee；insurance.collateral += fee。
 走 Account 结算路径自动进入证明叶子承诺的 collateral。
-taker fee bps 为**每市场参数**（创世市场默认 5，新市场随 CreateMarket 提交，
-§16.2）。
+taker fee bps 为**每市场参数**（创世市场默认 5，§16.2）。
 
 ### 6.2 资金费率（多空互付）
 有效报告数 ≥ 2 时**每高度至多结算一次**（§7；同高度后续报告跳过，
@@ -377,36 +369,7 @@ spot > index：正 payment → 多头付，空头收；反向镜像。
 TWAP；环空或最新样本超过 `FUNDING_EXTERNAL_MAX_STALENESS = 32` 个高度
 即视为过期，逐级回退 债券中位数 TWAP → 即时中位数——喂价死亡不会冻结
 资金费。环与白名单、资金源选择器均进 meta 叶承诺（§9.1）。
-`spot_only` 市场（§16.2）拒绝一切报价（`ReportPrice` 与
-`UpdateExternalPrice` 均以 `NotFound` 驳回），有效报告数恒为 0，
-资金费永不触发。
-
-`funding_rate` 市场（§16.2，建时定死）走**外部费率 peg**，与上面的
-溢价模式正交（普通 perp 不变）：
-
-- **编码**：簿价从不是裸费率。stored price =
-  `FUNDING_PRICE_OFFSET(10^12) + rate_bps × FUNDING_BPS_UNIT(10^4)`，
-  恒正、0 bps 可表示，`price == 0` 仍保留"无效/市价单"语义。
-- **预言机只写 index**：报告仍过 zero/bond 过滤、写 `oracle_reports`/
-  history/`last_index`，但**不写 mark**（无 ±10% 钳位）、不跑溢价块；
-  TWAP 环照记（slash 判罚依赖 `oracle_twap` 样本），随后走
-  `settle_funding_peg`。
-- **fill 写 mark**：按 `usd_per_unit` 计的名义额 ≥ 100 USD 且费率步进合法
-  才写 `marks`——首个 mark 以**新鲜外部指数**（`fresh_external_index`，
-  环内 `height + FUNDING_EXTERNAL_MAX_STALENESS > height` 的最新非零样本）
-  自举，费率差 ≤ 该市场 `funding_cap_bps`；已有 mark 时只允许 ≤
-  max(|旧费率|/10, 1) bps 的步进。写入后顺带重评 peg；步进不合法则 mark
-  与 peg 均不动。
-- **结算**（`settle_funding_peg`）：缺 mark → 不推进；首个观测只 arm
-  `last_funding_height`（不要求报告者或外部打印）；此后 `height ≥
-  last + FUNDING_PEG_INTERVAL_HEIGHTS(14_400)` **总是**先重 arm，付款只在
-  存在新鲜外部打印时发生——无新鲜打印则该窗口不付（时钟照走）。diff =
-  `clamp(mark 费率 − 指数费率, ±市场 funding_cap_bps)`，按
-  `funding_rate_cash(qty, diff, usd_per_unit)` 两阶段转移（借记钳在非负
-  抵押内，严格守恒）；`diff == 0` 仍推进时钟。`UpdateExternalPrice` 在
-  funding 市场**跳过** `AggregatedExternal` 选择器（仍需白名单、市场存在、
-  `price != 0`、费率 |bps| ≤ 10_000），落环后即评 peg。
-- meta 叶承诺 `last_funding_height` 时钟；时钟以高度计，不读墙钟。
+（`spot_only` 市场与 `funding_rate` 资金费率市场的 peg 结算已在统一账户改造中删除。）
 
 ### 6.3 dust 说明
 
@@ -592,23 +555,21 @@ account_leaf = sha256("acct" ‖ id32 ‖ collateral_i128le16
                #   collateral，漏承诺会低估账户资产
                # perp 取自 perp_balances（PERP 治理余额，§16），
                # 与 collateral 并列进入承诺
-book_leaf    = sha256(params_91B ‖ b"book" ‖ market_le4 ‖ [price_le8 ‖
+book_leaf    = sha256(params_57B ‖ b"book" ‖ market_le4 ‖ [price_le8 ‖
                (order_id32 ‖ remaining_le8 ‖ isolated_u8 ‖ margin_left_le8)*]*)
-               # params_91B = symbol16 ‖ tick_size_le8 ‖ im_bps_le8
+               # params_57B = symbol16 ‖ tick_size_le8 ‖ im_bps_le8
                #   ‖ mm_bps_le8 ‖ taker_fee_bps_le8 ‖ keeper_reward_bps_le8
-               #   ‖ delisted_u8 ‖ spot_only_u8 ‖ funding_rate_u8
-               #   ‖ usd_per_unit_le8 ‖ funding_cap_bps_le8
-               #   ‖ min_price_le8 ‖ max_price_le8（定宽 91 字节）
+               #   ‖ delisted_u8（定宽 57 字节）
                #   ——市场参数本身成为被承诺
                #   的共识状态；同时提交每一个价格档与每个活单，
                #   簿深度与参数都逃不过审计
 meta_leaf    = sha256(b"meta" ‖ height ‖ seq ‖ last_unit
-                      ‖ perp_burned ‖ next_market_id ‖ next_proposal_id
+                      ‖ perp_burned ‖ next_proposal_id
                       ‖ Σ_market(mark, funding_index)
                       ‖ oracle_bonds ‖ oracle_unbonding ‖ oracle_slash_nonce
                       ‖ oracle_twap ‖ funding_twap ‖ funding_index_twap
                       ‖ external_price_ring ‖ external_sources
-                      ‖ last_funding_height(资金费 peg 时钟)
+                      ‖ last_funding_height(资金费去重时钟)
                       ‖ funding_source
                       ‖ oracle_configs ‖ oracle_reports
                       ‖ oracle_report_history
@@ -628,6 +589,9 @@ meta_leaf    = sha256(b"meta" ‖ height ‖ seq ‖ last_unit
 其后又追加 `funding_rate_u8`（tag 10 尾部）：book 叶参数 58B→59B、
 `meta_leaf` 在 `external_sources` 后提交 `last_funding_height`、
 snapshot 格式版本 1→2（v1 快照不再加载）。
+统一账户改造（B3）删除 CreateMarket、`spot_only`、`funding_rate`、
+`usd_per_unit`、`funding_cap_bps`、`min_price`/`max_price` 与 `next_market_id`：
+book 叶参数回到 57B，meta 叶不再含 `next_market_id`。
 正数 canonical 字节逐字节不变。
 当前 snapshot 格式头为 v3，不做跨版本迁移。`load_latest` 按高度从新到旧尝试，
 跳过未知版本或不可解码文件；没有可读候选时返回 `None`。`load_or_genesis` 随后
@@ -799,7 +763,7 @@ witness 叶（`minuend_state::wit_leaves`，排序后 Obyte 原生 Merkle）：
 acct:{acct_hex}:{collateral}:{perp}:{W}
 pos:{acct_hex}:{market}:{qty}:{entry}:{isolated:0|1}:{bucket}
 ord:{order_hex}:{market}:{side}:{price}:{seq}:{remaining}:{acct_hex}:{isolated:0|1}:{margin_left}
-meta:{market}:{tick}:{im}:{mm}:{taker_fee_bps}:{keeper}:{delisted}:{mark}:{usd_per_unit}:{funding_cap_bps}
+meta:{market}:{tick}:{im}:{mm}:{taker_fee_bps}:{keeper}:{delisted}:{mark}
 ```
 
 这些数组在 frames 内按单元拆开（`t`/`o`/`f`/`c`/`l`），header 不再带它们；
@@ -914,64 +878,14 @@ asset id。发币时只需改一个常量并重新部署 AA。
 bounce `perp claim needs burn`，因此 GovWithdraw 只更新侧链镜像，不是 Obyte
 AA 的 PERP 付款。
 
-**CreateMarket**（tag 10）：任何人可上架，代价是烧毁
-`CREATE_MARKET_FEE_PERP = 10_000` PERP 上架费。市场参数随 op 提交
-（symbol、tick_size、im_bps、mm_bps、taker_fee_bps、keeper_reward_bps、
-`spot_only`、`funding_rate`），
-存入 `markets[market_id]`——IM/MM/taker fee/keeper 奖励从全局常量变为
-**每市场参数**（§4.2/§5.2/§6.1 相应改为读参数）。除 tick_size 为 0 →
-Risk 拒绝外，四个 bps 参数统一过 `risk_params_ok` 谓词（minuend-types，
-exec 与治理共用）：任一为 0 或 > 10 000、`im_bps <= mm_bps`、
+市场只有创世的 BTC_USD（CreateMarket 及 `spot_only` / `funding_rate` 市场已在统一账户改造中删除）。
+IM/MM/taker fee/keeper 奖励是**每市场参数**，治理提案改参数时统一过
+`risk_params_ok` 谓词（minuend-types）：任一为 0 或 > 10 000、`im_bps <= mm_bps`、
 `mm_bps < 500`、`im_bps > 5000`、`taker_fee_bps > 200`、
-`keeper_reward_bps > 500`、`im_bps < 10 × FUNDING_CAP_BPS` 均 Risk；
-`spot_only` 市场另走**全额抵押**分支：`im_bps` 必须恰为 10 000
-（`mm_bps` 仍 [1, 10 000) 且 `im > mm`，`funding_rate` 必须为 false）。
+`keeper_reward_bps > 500`、`im_bps < 10 × FUNDING_CAP_BPS` 均 Risk。
 CreateProposal 对非 Delist 键先按 finalize 同样方式预演参数更新，结果不
 过谓词即 Risk（提案表不写入）；FinalizePropose 落盘前同样复检——通过但
 非法的提案是 no-op（不写字段，提案仍被消耗）。
-簿不预建，沿用 `book_mut` 惰性创建。
-
-`spot_only` 建时定死：无 `ParamKey` 可翻转。`true` 的市场为纯合约/meme
-市场——拒收一切报价（双通道 `NotFound`，见 §6.2）、永无资金费；
-成交仍可定 mark（首笔合格 fill 写 `marks`）。可 delist 照旧（与 spot 正交）。
-
-**全额抵押不可协商**：`spot_only` 没有报价通道，`last_index` 永不写，
-mark 冻结在首笔合格成交价。杠杆仓位因此永远等不到引擎保证金意义上的
-清算——亏损方按冻结 mark 仍是正权益，`withdraw` 的 `debit` 门也读同一
-个 mark，于是把已被未实现亏损吃掉的保证金提走，赢家按真实价平仓时
-金库收不抵付。所以 `spot_only` 必须 `im_bps == 10_000`：入场即锁定
-= 名义额的最大亏损，mark 冻结不再影响偿付能力（`apply_fill_pair` 对
-存量杠杆 `spot_only` 市场一律拒绝成交，不再产生新敞口）。
-
-**价格区间锁**：带符号价格下多头的最大亏损可超过名义额（价格能跌破 0
-时 `qty × |entry|` 只是其一部分），因此 `spot_only` 建市**必须同时声明**
-`[min_price, max_price]`（`0` 表示该侧无界，而 spot_only 两侧都禁止为 0；
-下界确为 0 的市场须写成 `min_price = tick_size`）。区间是**准入门而非钳制**：
-越界限价单直接 `Risk` 拒绝（market 单成交价取自对手限价，天然落在带内）。
-该区间可证明 `max_loss ≤ qty × (max_price − min_price)`，正是全额抵押充分
-的条件。区间须落在 tick 网格上且 `min < max`；`min ≥ max` 或离网格 → Risk。
-`min_price`/`max_price` 建时定死，随 `params_91B` 进 book_leaf 承诺，
-`ParamKey` 不可翻转。
-
-`funding_rate` 同样建时定死、无 `ParamKey` 翻转：资金费率市场，簿价是
-外部交易所资金费率的编码价（`encode_funding_price`，offset 域内恒正，
-0 bps 可表示）。报价只写 `last_index`（不写 mark、不进 ±10% 钳位；
-TWAP 环照记供 slash 使用）；fill 写 mark 需 ≥ 100 USD 名义额且费率步进
-合法（首印与 index 差 ≤ `FUNDING_CAP_BPS`，此后每笔 ≤ max(|旧费率|/10,
-1) bps，见 §6.2）；资金费按 peg 结算——首个观测只 arm
-`last_funding_height`（不要求报告者或外部打印），此后每 14_400 高度窗口
-总是重 arm，且仅在存在新鲜外部打印（`fresh_external_index`）时按
-`funding_rate_cash` 付款（无打印则该窗口不付，时钟照走；diff 钳在该市场
-`funding_cap_bps`，见 §6.2）。与 `spot_only` 互斥：
-两者同时为 true → `Risk` 拒绝（烧费之前）。
-
-下单时，FundingRate 的编码费率超过 ±10,000 bps 会被拒绝（平仓也适用）；
-开仓所需保证金至少为 `max(bps(funding_notional, im_bps),
-funding_notional × funding_cap_bps / 10_000)`，避免只覆盖常规 IM 而未覆盖 peg
-上限风险。此外，按代码计算的市场 open interest 在 `funding_cap_bps` 下的最坏
-赔付须不超过保险账户当前正 collateral，否则新开仓以 `Risk` 拒绝。此项只是
-开仓准入上限，不是赔付承诺：离簿清算的残余缺口仍由本次 ADL 对手方正收益按比例
-承担，保险不扣款。
 
 delisted 市场（见 16.3 Delist 提案）拒绝新挂单；撤单与清算平仓仍允许
 (清算路径不经 place 校验)。MVP 不做强制拍卖：存量仓位只能平仓或被清算。
@@ -1015,9 +929,8 @@ yes > no  ∧  yes × PROPOSAL_QUORUM_DEN(100)
 
 ### 16.4 烧毁语义
 
-烧毁统一走 `burn_perp`：入口为 CreateMarket 的上架费
-`CREATE_MARKET_FEE_PERP = 10_000` 与 `SlashOracle`(tag 16) 罚没中的
-烧毁份额（§7.2）。
+烧毁统一走 `burn_perp`：入口为 `SlashOracle`(tag 16) 罚没中的
+烧毁份额（§7.2）（CreateMarket 上架费已随 CreateMarket 删除）。
 烧毁 = 从 `perp_balances` 扣除并累计 `perp_burned` 统计量，**同时等额扣减
 `perp_supply`**：supply 定义为可赎回流通量，通缩使后续提案的 quorum
 分母随之收缩。

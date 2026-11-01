@@ -1,6 +1,6 @@
 use ed25519_dalek::{Signature, VerifyingKey};
 use minuend_types::{
-    account_id_from_pubkey, sha256, AccountId, Bps, MarketId, OrderId, OrderType, Price, Qty, Side,
+    account_id_from_pubkey, sha256, AccountId, MarketId, OrderId, OrderType, Price, Qty, Side,
     TimeInForce, UnitId, Usd, MAX_PARENTS, UPDATE_EXTERNAL_PRICE_TAG,
 };
 use serde::{Deserialize, Serialize};
@@ -63,46 +63,6 @@ pub enum Op {
         account: AccountId,
         amount: u128,
         nonce: u64,
-    },
-    /// Permissionless market creation. Burns `CREATE_MARKET_FEE_PERP` from
-    /// the creator's PERP balance and registers per-market risk parameters.
-    CreateMarket {
-        creator: AccountId,
-        symbol: [u8; 16],
-        tick_size: Price,
-        im_bps: Bps,
-        mm_bps: Bps,
-        taker_fee_bps: Bps,
-        keeper_reward_bps: Bps,
-        /// Meme/contract-only market: rejects all price reports, never funds.
-        /// Fixed at creation. Old JSON without this field parses as `false`.
-        #[serde(default)]
-        spot_only: bool,
-        /// Funding-rate market: book price is an encoded external funding
-        /// rate; reports write the index only, fills write the mark.
-        /// Fixed at creation. Old JSON without this field parses as `false`.
-        #[serde(default)]
-        funding_rate: bool,
-        /// Dollars per 1.0 qty for funding-rate money math; 0 unless
-        /// `funding_rate`. Fixed at creation.
-        #[serde(default)]
-        usd_per_unit: u64,
-        /// Per-window peg cap bps for this funding-rate market; 0 unless
-        /// `funding_rate`. Fixed at creation.
-        #[serde(default)]
-        funding_cap_bps: u64,
-        /// Tradeable price floor for this market (signed price grid); 0 =
-        /// unbounded below. For a `spot_only` market — no oracle, so the mark
-        /// freezes — a listing price range bounds a long's worst-case loss
-        /// (which can exceed the notional when prices may go negative) to
-        /// `qty × (max_price − min_price)`. Fixed at creation; old JSON
-        /// parses as 0.
-        #[serde(default)]
-        min_price: Price,
-        /// Tradeable price ceiling for this market (signed price grid); 0 =
-        /// unbounded above. Fixed at creation; old JSON parses as 0.
-        #[serde(default)]
-        max_price: Price,
     },
     /// On-chain parameter proposal for `market`; `key` is a `ParamKey` u8.
     CreateProposal {
@@ -286,36 +246,6 @@ fn encode_op(b: &mut Vec<u8>, op: &Op) {
             b.extend_from_slice(&amount.to_le_bytes());
             b.extend_from_slice(&nonce.to_le_bytes());
         }
-        Op::CreateMarket {
-            creator,
-            symbol,
-            tick_size,
-            im_bps,
-            mm_bps,
-            taker_fee_bps,
-            keeper_reward_bps,
-            spot_only,
-            funding_rate,
-            usd_per_unit,
-            funding_cap_bps,
-            min_price,
-            max_price,
-        } => {
-            b.push(10);
-            b.extend_from_slice(&creator.0);
-            b.extend_from_slice(symbol);
-            b.extend_from_slice(&tick_size.to_le_bytes());
-            b.extend_from_slice(&im_bps.to_le_bytes());
-            b.extend_from_slice(&mm_bps.to_le_bytes());
-            b.extend_from_slice(&taker_fee_bps.to_le_bytes());
-            b.extend_from_slice(&keeper_reward_bps.to_le_bytes());
-            b.push(*spot_only as u8);
-            b.push(*funding_rate as u8);
-            b.extend_from_slice(&usd_per_unit.to_le_bytes());
-            b.extend_from_slice(&funding_cap_bps.to_le_bytes());
-            b.extend_from_slice(&min_price.to_le_bytes());
-            b.extend_from_slice(&max_price.to_le_bytes());
-        }
         Op::CreateProposal {
             creator,
             market,
@@ -458,7 +388,6 @@ fn account_matches(unit: &Unit) -> bool {
         Op::UpdateExternalPrice { source, .. } => *source == expected,
         Op::Liquidate { caller, .. } | Op::FinalizeProposal { caller, .. } => *caller == expected,
         Op::ReportPrice { oracle, .. } => *oracle == expected,
-        Op::CreateMarket { creator, .. } => *creator == expected,
         Op::CreateProposal { creator, .. } => *creator == expected,
         Op::Vote { voter, .. } => *voter == expected,
     }
