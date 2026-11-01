@@ -27,8 +27,10 @@
 	//   x:{unit_hex} (every other applied op)
 	//   R:{unit_hex} (any REJECTED op: it must leave the wit tree as it was,
 	//   and the per-op arms above never judge it)
-	// Empty-sentinel wit root (obyte_merkle::root(["empty"]), pinned by the
-	// Rust unit test): Lhz6grA1wmy7va5jLOoHBRTri3c/YWqur2aOLwvo8Q0=
+	// Genesis wit root (wit_root(ChainState::new()), the k==0 pre state of
+	// height 1; pinned by the Rust test dispute_aa_pins_the_genesis_wit_root,
+	// update both arms when the genesis witness leaves change):
+	// ANBEhzkXftEVeQDsuVciaiuIp6LS7P8p/HRFjdYkVNg=
 	bounce_fees: { base: 10000 },
 	messages: {
 		cases: [
@@ -103,12 +105,12 @@
 					$deposit = trigger.data.pred == 'deposit';
 					if (!starts_with($op, $deposit ? 'd:' : 'w:')) bounce('no fraud');
 					// Pre-wit anchor: k==0 -> previous height's committed root
-					// (height 1 -> empty sentinel); k>0 -> trace membership at
+					// (height 1 -> genesis wit root); k>0 -> trace membership at
 					// k-1 proves the pre state.
 					$pre_wit = trigger.data.pre_wit;
 					if ($k == 0){
 						if ($h == 1){
-							if ($pre_wit != 'Lhz6grA1wmy7va5jLOoHBRTri3c/YWqur2aOLwvo8Q0=') bounce('bad pre wit');
+							if ($pre_wit != 'ANBEhzkXftEVeQDsuVciaiuIp6LS7P8p/HRFjdYkVNg=') bounce('bad pre wit');
 						} else {
 							if ($pre_wit != var[$rollup]['wit_root_' || ($h - 1)]) bounce('bad pre wit');
 						}
@@ -255,7 +257,7 @@
 					$pre_wit = trigger.data.pre_wit;
 					if ($k == 0){
 						if ($h == 1){
-							if ($pre_wit != 'Lhz6grA1wmy7va5jLOoHBRTri3c/YWqur2aOLwvo8Q0=') bounce('bad pre wit');
+							if ($pre_wit != 'ANBEhzkXftEVeQDsuVciaiuIp6LS7P8p/HRFjdYkVNg=') bounce('bad pre wit');
 						} else {
 							if ($pre_wit != var[$rollup]['wit_root_' || ($h - 1)]) bounce('bad pre wit');
 						}

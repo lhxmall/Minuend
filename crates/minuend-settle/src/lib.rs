@@ -2659,6 +2659,26 @@ mod tests {
         assert!(rp.state.loans.is_empty());
     }
 
+    /// The dispute AA anchors a k == 0 predicate at height 1 on the
+    /// GENESIS witness root (there is no wit_root_0). It used to compare
+    /// against the empty-tree sentinel, but the genesis state is not
+    /// empty (insurance balance, asset registry, trigger stats), so no
+    /// fraud in the first unit of height 1 could ever be proven. Pin the
+    /// constant in both arms to the real genesis root.
+    #[test]
+    fn dispute_aa_pins_the_genesis_wit_root() {
+        let genesis = minuend_state::wit_root(&minuend_state::ChainState::new());
+        let aa = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../obyte-local/agents/minuend_dispute.aa"
+        ))
+        .unwrap();
+        let pinned = format!("if ($pre_wit != '{genesis}') bounce('bad pre wit');");
+        assert_eq!(aa.matches(&pinned).count(), 2, "genesis wit root {genesis}");
+        let empty = minuend_state::obyte_merkle::root(&[]);
+        assert!(!aa.contains(&format!("'{empty}'")), "stale empty sentinel");
+    }
+
     #[test]
     fn frames_roundtrip_batch_equality() {
         let (mut eng, pre, applied, prev_root, evidences) = seed_batch();
