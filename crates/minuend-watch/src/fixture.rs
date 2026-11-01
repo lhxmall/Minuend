@@ -1538,6 +1538,19 @@ pub fn frame_chain() -> Chain {
             },
             oracle_key(2),
         ),
+        // H14: a trigger al's ratio does not cross (below 1 bps).
+        (
+            Op::SetTrigger {
+                account: a_al,
+                id: 4,
+                below_bps: 1,
+                kind: 0,
+                a: 0,
+                b: 0,
+                c: 5,
+            },
+            al(),
+        ),
     ] {
         assert!(c.run(op.clone(), &who), "{op:?}");
     }
@@ -1991,6 +2004,69 @@ pub fn gov_scenarios() -> Vec<Scenario> {
     out
 }
 
+/// H14 scenarios on the [`frame_chain`] end of height (judged at
+/// [`FRAME_HEIGHT`]): al's repay and reduce triggers (below 5.0) fire,
+/// trigger 4 (below 1 bps) does not; all three honest claims bounce.
+/// Verdicts: the reduce trigger kept with its intent dropped (should have
+/// fired), trigger 4 removed (fired though the ratio was above it).
+pub fn trig_scenarios() -> Vec<Scenario> {
+    use crate::prove_health::{trig_claim, trig_proof, trigger_fires};
+    let c = frame_chain();
+    let b = c.batch();
+    let al_h = hex::encode(acct_of(&al()).0);
+    let n = b.ops.len();
+    let last = b.leaf_trace[n - 1].clone();
+    let tg = |id: u8| {
+        last.iter()
+            .find(|l| l.starts_with(&format!("tg:{al_h}:{id}:")))
+            .unwrap()
+            .clone()
+    };
+    let mut out = Vec::new();
+    assert!(trig_proof(&b).is_none(), "honest triggers");
+    for (name, id, fires) in [
+        ("H14 honest repay trigger fired", 1u8, true),
+        ("H14 honest reduce trigger fired", 2, true),
+        ("H14 honest trigger left in place", 4, false),
+    ] {
+        let (p, w, below, gone) = trig_claim(&b, &tg(id)).unwrap();
+        assert_eq!((trigger_fires(&w, below), gone), (fires, fires), "{name}");
+        out.push(Scenario::new(name, &b, p, false));
+    }
+    // Should have fired: tg 2 kept, its reduce intent never created.
+    let mut liar = b.clone();
+    let int = liar
+        .end_leaves
+        .iter()
+        .find(|l| l.starts_with(&format!("int:{al_h}:9")))
+        .unwrap()
+        .clone();
+    let ik = minuend_settle::frame::row_key(&int).unwrap();
+    tamper_end(&mut liar, &ik, None);
+    tamper_end(&mut liar, &format!("tg:{al_h}:2:"), Some(tg(2)));
+    let p = proven(&c, &liar);
+    assert_eq!(p.pred, "health");
+    assert_eq!(p.data["open"]["mode"], "trig");
+    out.push(Scenario::new(
+        "H14 trigger should have fired",
+        &liar,
+        p,
+        true,
+    ));
+    // Fired though not crossed: tg 4 removed.
+    let mut liar = b.clone();
+    tamper_end(&mut liar, &format!("tg:{al_h}:4:"), None);
+    let p = proven(&c, &liar);
+    assert_eq!(p.data["open"]["mode"], "trig");
+    out.push(Scenario::new(
+        "H14 trigger fired above its threshold",
+        &liar,
+        p,
+        true,
+    ));
+    out
+}
+
 /// Venue caps (4 venue accounts per account, 16 positions per venue
 /// account): k=0 deposit, k=1 bond; al fills 16 markets on venue 1 (one
 /// intent and report each, k=2..33) and one market on venues 2-4
@@ -2129,6 +2205,7 @@ pub fn risk_scenarios() -> Vec<Scenario> {
     // H11 claims are judged at FRAME_HEIGHT: before frame_scenarios,
     // whose op-step claims on other batches move the E2E past it.
     all.extend(eval_scenarios());
+    all.extend(trig_scenarios());
     all.extend(frame_scenarios());
     all.extend(gov_scenarios());
     all.extend(cap_scenarios());
@@ -2214,12 +2291,33 @@ fn aa_header(d: &Value) -> Option<()> {
 pub fn aa_health(d: &Value, h: u64) -> Option<bool> {
     use crate::prove_health::{add26, ast_fields, health_account, price, value};
     let o = &d["open"];
-    let end = match o["mode"].as_str()? {
-        "end" => true,
+    let mode = o["mode"].as_str()?;
+    let end = match mode {
+        "end" | "trig" => true,
         "op" => false,
         _ => return None,
     };
-    let (wit, acct) = if end {
+    let trig = mode == "trig";
+    // H14: the trigger row in the walked tree, its key in the end tree.
+    let mut trig_at = (0u64, false);
+    let (wit, acct) = if trig {
+        let (pre, pp) = member(&o["pre_wit"], &o["pre_proof"], o["trace_root"].as_str()?)?;
+        if pp.index as u64 + 1 != o["unit_count"].as_u64()? {
+            return None;
+        }
+        let acct = o["acct"].as_str()?.to_string();
+        let (tg, _) = member(&o["tg"], &o["tg_proof"], &pre)?;
+        let tp = format!("tg:{acct}:");
+        let rest = tg.strip_prefix(&tp)?;
+        let id = rest.split(':').next()?;
+        let below = rest.split(':').nth(1)?;
+        if !prove_risk::dig(below) || below.len() > 6 {
+            return None;
+        }
+        let t1 = aa_get(&o["tg1"], &format!("{tp}{id}:"), o["end_wit"].as_str()?)?;
+        trig_at = (below.parse().ok()?, t1.is_empty());
+        (pre, acct)
+    } else if end {
         let wit = o["end_wit"].as_str()?.to_string();
         (wit, o["acct"].as_str()?.to_string())
     } else {
@@ -2238,6 +2336,7 @@ pub fn aa_health(d: &Value, h: u64) -> Option<bool> {
     let mut n = lp.index as u64 + 1;
     let mut ph = 1;
     let (mut cv, mut lv, mut unp, mut net) = (0u128, 0u128, false, false);
+    let mut at_risk = false;
     let steps = d["steps"].as_array()?;
     for (i, st) in steps.iter().enumerate() {
         let s = &st["data"];
@@ -2270,6 +2369,7 @@ pub fn aa_health(d: &Value, h: u64) -> Option<bool> {
                 n += 1;
             }
             ("hloan", true) if ph == 2 => {
+                at_risk = true;
                 let asset = f[0];
                 let xp = format!("px:{asset}:");
                 let (px, priced) = price(&aa_get(&s["px"], &xp, &wit)?, &xp);
@@ -2297,6 +2397,7 @@ pub fn aa_health(d: &Value, h: u64) -> Option<bool> {
                 n += 1;
             }
             ("health", true) if ph == 3 => {
+                at_risk = true;
                 let (eq, mm) = (*f.get(2)?, prove_risk::aa_num(f.get(3)?)?);
                 let e = prove_risk::aa_num(eq.trim_start_matches('-'))?;
                 let vt = if eq.starts_with('-') {
@@ -2314,6 +2415,19 @@ pub fn aa_health(d: &Value, h: u64) -> Option<bool> {
                 if ph == 3 {
                     if i + 1 != steps.len() {
                         return None;
+                    }
+                    if trig {
+                        let w = crate::prove_health::Walk {
+                            left: 0,
+                            steps: Vec::new(),
+                            collateral: cv,
+                            liabilities: lv,
+                            unpriced: unp,
+                            nettable: net,
+                            at_risk,
+                        };
+                        let fire = crate::prove_health::trigger_fires(&w, trig_at.0);
+                        return Some(fire != trig_at.1);
                     }
                     return Some((unp || cv < lv) && (!end || net));
                 }
@@ -2598,8 +2712,9 @@ mod tests {
                 s.name
             );
             // E2E anchors pre wit through the trace, never a previous height.
-            if s.data["open"]["mode"] != "end"
-                && !matches!(s.pred.as_str(), "fend" | "eval" | "eint")
+            if s.data["open"]["mode"] == "op"
+                || (s.data["open"]["mode"].is_null()
+                    && !matches!(s.pred.as_str(), "fend" | "eval" | "eint"))
             {
                 let k = s.data["k"].as_u64().or(s.data["open"]["k"].as_u64());
                 assert!(k.unwrap() > 0, "{}", s.name);

@@ -3,17 +3,24 @@
 //! conditions ("when my health ratio drops below X, do Y").
 //!
 //! The pass runs in `Engine::commit_height` — the one deterministic point
-//! of a height that every replay reaches identically — AFTER the
-//! end-of-height prunes and bond releases, and its result is inside the
-//! committed post-hook wit_root.
+//! of a height that every replay reaches identically — in two parts: the
+//! user triggers FIRST (before the end-of-height prunes and bond
+//! releases, so they see exactly the last unit's post state), the netting
+//! LAST (after the bond releases). Both results are inside the committed
+//! post-hook wit_root.
 //!
 //! Determinism and per-height work:
 //! * the at-risk set is every account with a loan or a venue account, in
 //!   account-id order (BTreeMap keys, no hashing order anywhere);
-//! * user triggers: at most [`MAX_TRIGGER_CHECKS`] accounts per height,
-//!   starting right after `trigger_cursor` and wrapping, so a large set is
-//!   covered round-robin over several heights; their crossed triggers fire
-//!   (id order) and are removed (one-shot);
+//! * user triggers (H14): EVERY at-risk account, every height: its health
+//!   ratio is computed ONCE, on that state, and every trigger whose
+//!   threshold it is below fires (id order) and is removed (one-shot).
+//!   Nothing an account's triggers do moves another account's health, so
+//!   "this trigger should (not) have fired" is one walk of the account
+//!   over the last unit's post tree (`minuend_dispute_health.aa`, mode
+//!   `trig`). The work is bounded like the netting: borrowers need a
+//!   credit line, venue accounts an executor's report, and each account
+//!   holds at most [`MAX_TRIGGERS_PER_ACCOUNT`] triggers;
 //! * netting: EVERY account with a loan, every height, in id order: while
 //!   it is liquidatable, each loan is netted against the account's own
 //!   balance of the loan asset (`apply_liquidate(None, ..)`, no reward).
@@ -31,8 +38,6 @@
 use crate::{ChainState, Intent, StateError};
 use minuend_types::{AccountId, AssetId, Height, Price};
 
-/// Accounts whose user triggers are checked per height.
-pub const MAX_TRIGGER_CHECKS: usize = 256;
 /// User triggers per account.
 pub const MAX_TRIGGERS_PER_ACCOUNT: usize = 4;
 /// Highest threshold a trigger may use (ratio 5.0).
@@ -170,29 +175,32 @@ impl ChainState {
         v
     }
 
-    /// The end-of-height trigger pass (see the module docs).
+    /// Both parts of the pass back to back (tests; `commit_height` runs
+    /// the bond releases between them).
     pub fn run_triggers(&mut self, height: Height) {
+        self.run_user_triggers(height);
+        self.run_netting();
+    }
+
+    /// User triggers of every at-risk account (see the module docs).
+    pub fn run_user_triggers(&mut self, height: Height) {
         let all = self.at_risk_accounts();
-        // Round-robin window: accounts after the cursor first, then wrap.
-        let start = match self.trigger_cursor {
-            Some(c) => all.partition_point(|a| *a <= c),
-            None => 0,
-        };
-        let window: Vec<AccountId> = all[start..]
-            .iter()
-            .chain(all[..start].iter())
-            .take(MAX_TRIGGER_CHECKS)
-            .copied()
-            .collect();
         let mut stats = TriggerStats {
             at_risk: all.len() as u32,
-            checked: window.len() as u32,
+            checked: all.len() as u32,
             ..TriggerStats::default()
         };
-        for who in &window {
+        for who in &all {
             stats.fired += self.fire_user_triggers(*who, height);
         }
-        // Netting: every borrower, after the user triggers had their say.
+        // No window any more (H14): the cursor stays empty.
+        self.trigger_cursor = None;
+        self.trigger_stats = stats;
+    }
+
+    /// Netting: every borrower, after the user triggers had their say.
+    pub fn run_netting(&mut self) {
+        let mut stats = self.trigger_stats;
         let mut borrowers: Vec<AccountId> = self.loans.keys().map(|(a, _)| *a).collect();
         borrowers.dedup();
         for who in &borrowers {
@@ -214,16 +222,13 @@ impl ChainState {
                 }
             }
         }
-        self.trigger_cursor = window.last().copied();
-        if all.is_empty() {
-            self.trigger_cursor = None;
-        }
         self.trigger_stats = stats;
     }
 
-    /// Fire `who`'s crossed triggers (id order, one-shot). Returns how many
-    /// fired. A failing action (no balance, no position, intent cap) still
-    /// consumes its trigger.
+    /// Fire `who`'s crossed triggers (id order, one-shot), all judged on
+    /// the ratio before the first fires. Returns how many fired. A failing
+    /// action (no balance, no position, intent cap) still consumes its
+    /// trigger.
     fn fire_user_triggers(&mut self, who: AccountId, height: Height) -> u32 {
         let mine: Vec<(u8, Trigger)> = self
             .triggers
@@ -232,8 +237,12 @@ impl ChainState {
             .map(|((_, id), t)| (*id, *t))
             .collect();
         let mut fired = 0;
+        if mine.is_empty() {
+            return 0;
+        }
+        let ratio = self.health_ratio_bps(who);
         for (id, t) in mine {
-            if self.health_ratio_bps(who) >= t.below_bps {
+            if ratio >= t.below_bps {
                 continue;
             }
             self.triggers.remove(&(who, id));
@@ -442,10 +451,14 @@ mod tests {
         assert_eq!((i.qty, i.limit, i.executor), (8, 1, ex));
     }
 
+    /// H14: every at-risk account's triggers are checked every height
+    /// (no 256-account window), and an account's triggers are all judged
+    /// on its ratio before the first one fires.
     #[test]
-    fn checks_per_height_are_capped_and_round_robin() {
-        let mut st = ChainState::new();
-        let n = MAX_TRIGGER_CHECKS + 10;
+    fn every_at_risk_account_is_checked_each_height() {
+        let mut st = setup();
+        st.assets.get_mut(&A0).unwrap().haircut_bps = 2_000; // ratio 1.2
+        let n = 300;
         for i in 0..n {
             let mut id = [0u8; 32];
             id[..8].copy_from_slice(&(i as u64).to_be_bytes());
@@ -460,17 +473,23 @@ mod tests {
                 },
             );
         }
-        let all = st.at_risk_accounts();
+        // bob sorts after all 300 venue accounts.
+        let t = |below_bps, amount| Trigger {
+            below_bps,
+            action: TriggerAction::Repay { asset: A0, amount },
+        };
+        // Trigger 1 repays 60 (ratio after: 180/140 = 1.29); trigger 2
+        // (below 1.25) still fires: judged on 1.2, before trigger 1.
+        st.apply_set_trigger(bob(), 1, t(13_000, usd(60) as u128))
+            .unwrap();
+        st.apply_set_trigger(bob(), 2, t(12_500, usd(1) as u128))
+            .unwrap();
         st.run_triggers(1);
-        assert_eq!(st.trigger_stats.at_risk as usize, n);
-        assert_eq!(st.trigger_stats.checked as usize, MAX_TRIGGER_CHECKS);
-        assert_eq!(st.trigger_cursor, Some(all[MAX_TRIGGER_CHECKS - 1]));
-        // The next pass starts with the 10 left over, then wraps.
-        st.run_triggers(2);
-        assert_eq!(
-            st.trigger_cursor,
-            Some(all[MAX_TRIGGER_CHECKS - 1 + MAX_TRIGGER_CHECKS - n])
-        );
+        assert_eq!(st.trigger_stats.checked as usize, n + 1);
+        assert_eq!(st.trigger_stats.at_risk as usize, n + 1);
+        assert_eq!(st.trigger_stats.fired, 2);
+        assert_eq!(st.loans[&(bob(), A0)].debt, usd(139) as u128);
+        assert_eq!(st.trigger_cursor, None);
     }
 
     /// F5 needs no reported counts: past both old caps (256 checks, 64
@@ -479,7 +498,7 @@ mod tests {
     #[test]
     fn every_borrower_is_netted_each_pass() {
         let mut st = setup();
-        let n = MAX_TRIGGER_CHECKS + 40;
+        let n = 296;
         st.account_mut(lp()).credit(usd(10_000)).unwrap();
         st.apply_pool_deposit(lp(), A0, usd(10_000)).unwrap();
         st.assets.get_mut(&A0).unwrap().haircut_bps = 0;
@@ -495,7 +514,7 @@ mod tests {
         }
         st.assets.get_mut(&A0).unwrap().haircut_bps = 6_000; // 20 × 0.4 < 10
         st.run_triggers(1);
-        assert_eq!(st.trigger_stats.checked as usize, MAX_TRIGGER_CHECKS);
+        assert_eq!(st.trigger_stats.checked as usize, n + 1);
         assert!(st.trigger_stats.liquidations as usize > n);
         for a in who.iter().chain([bob()].iter()) {
             assert!(!st.loans.contains_key(&(*a, A0)), "{a:?} still owes");

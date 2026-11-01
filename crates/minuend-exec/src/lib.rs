@@ -284,6 +284,9 @@ impl Engine {
     /// that is due "at a height" rather than triggered by a unit.
     pub fn commit_height(&mut self, height: minuend_types::Height) {
         self.state.height = height;
+        // E4/H14: user triggers first, on exactly the last unit's post
+        // state (so "should have fired" is one walk over that tree).
+        self.state.run_user_triggers(height);
         // Ledger hygiene: withdrawal entries and AA-unit dedup marks only
         // need to block replay across the window.
         self.state.prune_withdrawals(height);
@@ -293,9 +296,9 @@ impl Engine {
         self.state.prune_oracle_unbonding(height);
         // E2: executor bonds whose unbonding finished go back to asset 0.
         self.state.release_executor_bonds(height);
-        // E4: health checks, user triggers and automatic liquidation —
-        // last, so it sees every other end-of-height change.
-        self.state.run_triggers(height);
+        // E4: automatic liquidation (netting) — last, so it sees every
+        // other end-of-height change.
+        self.state.run_netting();
     }
 
     /// Whether `id` applied (`Some(true)`) or was rejected (`Some(false)`),

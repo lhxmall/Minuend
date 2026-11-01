@@ -16,6 +16,13 @@
 	//       as every risk AA ($head); the account is the op's (t: sender);
 	//       the tree is the post wit at k; interest settles at h - 1.
 	//     mode 'end' (F5): acct; the tree is wit_root_h; interest at h.
+	//     mode 'trig' (H14): acct, pre_wit + pre_proof (trace n-1, where
+	//       the user triggers run), tg + tg_proof (the trigger row
+	//       tg:{acct}:{id}:{below}:... there) and tg1 (its key in
+	//       wit_root_h, absent = it fired); the tree is pre_wit; interest
+	//       at h. It fires iff the account has a loan: or ven: row and
+	//       (unpriced debt, or liabilities > 0 and collateral x 1e4 <
+	//       below x liabilities): fraud when that disagrees with tg1.
 	//       The end-of-height pass nets every borrower every height, so
 	//       no reported count (trg:) is read: an account the pass left
 	//       unhealthy with a loan it could net is fraud on its own.
@@ -169,6 +176,7 @@
 							var['cv_' || $c] = $cv;
 							var['lv_' || $c] = $lv;
 							if (trigger.data.unp) var['u_' || $c] = 1;
+							if ($ph == 2) var['k_' || $c] = 1;
 							if (trigger.data.net) var['x_' || $c] = 1;
 						}"
 					}
@@ -179,8 +187,9 @@
 				init: "{
 					$d = trigger.data;
 					$end = $d.mode == 'end';
-					if (!$end AND $d.mode != 'op') bounce('bad mode');
-					if ($end){
+					$tr = $d.mode == 'trig';
+					if (!$end AND !$tr AND $d.mode != 'op') bounce('bad mode');
+					if ($end OR $tr){
 						$r = $d.rollup;
 						if (typeof($r) != 'string' OR length($r) != 32 OR !is_valid_address($r))
 							bounce('bad rollup');
@@ -189,13 +198,29 @@
 							bounce('challenge not possible');
 					} else
 						$head($d);
-					$wit = $end ? var[$d.rollup]['wit_root_' || $d.height] : $d.post_wit;
+					// H14 'trig': the walk is over the last unit's post tree
+					// (trace n-1, where the user triggers run); tg is the
+					// trigger row there, tg1 its key in wit_root_h (absent =
+					// it fired).
+					if ($tr AND (!$in($d.pre_wit, $d.pre_proof, var[$d.rollup]['trace_root_' || $d.height])
+						OR $d.pre_proof.index != var[$d.rollup]['unit_count_' || $d.height] - 1))
+						bounce('bad pre proof');
+					$wit = $end ? var[$d.rollup]['wit_root_' || $d.height] : ($tr ? $d.pre_wit : $d.post_wit);
 					$op = $d.op;
-					$acct = $end ? $d.acct
+					$acct = ($end OR $tr) ? $d.acct
 						: ((starts_with($op, 'w:') OR starts_with($op, 'b:') OR starts_with($op, 't:')) ? substring($op, 2, 64)
 						: ((starts_with($op, 'pd:') OR starts_with($op, 'eb:')) ? substring($op, 3, 64) : ''));
 					if (typeof($acct) != 'string' OR length($acct) != 64) bounce('no fraud');
 					if (!$in($d.left, $d.left_proof, $wit) OR $d.left >= ('bal:' || $acct || ':')) bounce('bad left');
+					// tg:{acct}:{id}:{below}:{kind}:{a}:{b}:{c}
+					$tg = $d.tg;
+					if ($tr AND (typeof($tg) != 'string' OR !$in($tg, $d.tg_proof, $wit) OR !starts_with($tg, 'tg:' || $acct || ':')))
+						bounce('bad trigger');
+					$tu = $tr ? substring($tg, 68) : '';
+					$t1 = $tr ? $get($d.tg1, 'tg:' || $acct || ':' || $f0($tu) || ':', var[$d.rollup]['wit_root_' || $d.height]) : '';
+					if (typeof($t1) == 'boolean') bounce('bad leaf proof');
+					$below = $tr ? $f0($cut($tu)) : '0';
+					if (!$num($below) OR length($below) > 6) bounce('out of range');
 				}",
 				messages: [
 					{
@@ -204,7 +229,10 @@
 							$c = trigger.address;
 							var['r_' || $c] = $d.rollup;
 							var['h_' || $c] = $d.height;
-							var['m_' || $c] = $end ? 2 : 1;
+							var['m_' || $c] = $end ? 2 : ($tr ? 3 : 1);
+							var['b_' || $c] = $below;
+							var['z_' || $c] = ($tr AND $t1 == '') ? 1 : 0;
+							var['k_' || $c] = 0;
 							var['t_' || $c] = var[$d.rollup][($end ? 'wit_root_' : 'trace_root_') || $d.height];
 							var['a_' || $c] = $acct;
 							var['w_' || $c] = $wit;
@@ -256,7 +284,27 @@
 						bounce('bad left');
 					if ($last){
 						$cv = var['cv_' || $c];
-						if (!((var['u_' || $c] OR $lt($cv, $lv)) AND (var['m_' || $c] != 2 OR var['x_' || $c]))) bounce('no fraud');
+						// trig (H14): the trigger fires iff the account is at
+						// risk (a loan or venue row) and its ratio is below
+						// the threshold: unpriced debt, or cv x 1e4 < below x
+						// lv with lv > 0. Fraud: fired and kept, or not and gone.
+						// cv x 1e4 and lv x below in 10-digit chunks (each
+						// chunk product stays below 1e15).
+						$X = substring('000000000000000000000000000000' || $cv || '0000', length($cv) + 4);
+						$Y = substring('000000000000000000000000000000' || $lv, length($lv));
+						$bl = 0 + var['b_' || $c];
+						$p0 = (0 + substring($Y, 20, 10)) * $bl;
+						$p1 = (0 + substring($Y, 10, 10)) * $bl + floor($p0 / 10000000000);
+						$p2 = (0 + substring($Y, 0, 10)) * $bl + floor($p1 / 10000000000);
+						$x2 = 0 + substring($X, 0, 10);
+						$x1 = 0 + substring($X, 10, 10);
+						$q2 = $p2 % 10000000000;
+						$q1 = $p1 % 10000000000;
+						$fire = var['k_' || $c] AND (var['u_' || $c] OR ($lv != '0' AND ($p2 >= 10000000000 OR $x2 < $q2
+							OR ($x2 == $q2 AND ($x1 < $q1 OR ($x1 == $q1 AND 0 + substring($X, 20, 10) < $p0 % 10000000000))))));
+						if (!(var['m_' || $c] == 3 ? (($fire AND var['z_' || $c] == 0) OR (!$fire AND var['z_' || $c] == 1))
+							: ((var['u_' || $c] OR $lt($cv, $lv)) AND (var['m_' || $c] != 2 OR var['x_' || $c]))))
+							bounce('no fraud');
 						if (typeof($d.risk) != 'string' OR length($d.risk) != 32 OR !is_valid_address($d.risk))
 							bounce('bad risk');
 						if (trigger.output[[asset=base]] < 30000) bounce('need fee');
@@ -296,6 +344,7 @@
 								var['n_' || $c] = $inb ? $d.proof.index + 1 : $d.left_proof.index + 1;
 								var['f_' || $c] = $inb ? 3 : $ph + 1;
 								var['lv_' || $c] = $lv;
+								if ($inb) var['k_' || $c] = 1;
 							}
 						}"
 					}

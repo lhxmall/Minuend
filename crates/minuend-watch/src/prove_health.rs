@@ -56,6 +56,9 @@ pub struct Walk {
     pub liabilities: u128,
     pub unpriced: bool,
     pub nettable: bool,
+    /// A `loan:` or `ven:` row was walked (the account is in the at-risk
+    /// set whose user triggers are checked).
+    pub at_risk: bool,
 }
 
 impl Walk {
@@ -138,12 +141,14 @@ pub fn health_walk(leaves: &[String], acct: &str, eval_h: u64) -> Option<Walk> {
         liabilities: 0,
         unpriced: false,
         nettable: false,
+        at_risk: false,
     };
     let mut n = first;
     for (ph, pfx) in pfxs.iter().enumerate() {
         while let Some(l) = leaves.get(n).filter(|l| l.starts_with(pfx.as_str())) {
             let f: Vec<&str> = l[pfx.len()..].split(':').collect();
             let mut d = json!({"leaf": l, "proof": proof_json(leaves, n)});
+            w.at_risk |= ph > 0;
             match ph {
                 0 | 1 => {
                     let asset = *f.first()?;
@@ -309,6 +314,69 @@ pub fn end_proof(batch: &Batch) -> Option<BuiltProof> {
     accts.into_iter().find_map(|a| {
         let (p, w) = end_claim(end, batch.checkpoint.height, a)?;
         (end_is_fraud(end, &w) == Some(true)).then_some(p)
+    })
+}
+
+/// H14: whether a user trigger with threshold `below` (bps) fires for
+/// the walked account (`ChainState::health_ratio_bps(who) < below` for
+/// an at-risk account): unpriced debt (ratio 0), or liabilities > 0 and
+/// `collateral × 1e4 < below × liabilities`.
+pub fn trigger_fires(w: &Walk, below: u64) -> bool {
+    w.at_risk
+        && (w.unpriced
+            || (w.liabilities > 0 && w.collateral * 10_000 < u128::from(below) * w.liabilities))
+}
+
+/// H14 claim on trigger row `tg` (in the last unit's post tree, where the
+/// user triggers run): the walk of its account over that tree, and the
+/// trigger's key in the end-of-height tree (absent = it fired).
+pub fn trig_claim(batch: &Batch, tg: &str) -> Option<(BuiltProof, Walk, u64, bool)> {
+    let n = batch.trace.len();
+    let pre = batch.leaf_trace.get(n.checked_sub(1)?)?;
+    let end = &batch.end_leaves;
+    let rest = tg.strip_prefix("tg:")?;
+    let acct = rest.get(..64)?;
+    let mut f = rest.get(65..)?.split(':');
+    let (id, below) = (f.next()?, f.next()?.parse::<u64>().ok()?);
+    let i = pre.iter().position(|l| l == tg)?;
+    let w = health_walk(pre, acct, batch.checkpoint.height)?;
+    let tk = format!("tg:{acct}:{id}:");
+    let (t1, t1o) = row_leaf(end, &tk)?;
+    let mut open = Map::new();
+    open.insert("mode".into(), "trig".into());
+    open.insert("acct".into(), acct.into());
+    open.insert("pre_wit".into(), batch.trace[n - 1].clone().into());
+    open.insert("pre_proof".into(), proof_json(&batch.trace, n - 1));
+    open.insert("tg".into(), tg.into());
+    open.insert("tg_proof".into(), proof_json(pre, i));
+    open.insert("tg1".into(), t1o);
+    // Not read by the AA (it reads them from the rollup): the mirror's.
+    open.insert(
+        "trace_root".into(),
+        batch.checkpoint.trace_root.clone().into(),
+    );
+    open.insert("end_wit".into(), batch.checkpoint.wit_root.clone().into());
+    open.insert("unit_count".into(), n.into());
+    Some((claim(open, pre, &w), w, below, t1.is_empty()))
+}
+
+/// H14: the first user trigger whose fate disagrees with its account's
+/// ratio — it should have fired and is still there, or it is gone (fired)
+/// though the ratio was not below its threshold.
+pub fn trig_proof(batch: &Batch) -> Option<BuiltProof> {
+    let n = batch.trace.len();
+    let pre = batch.leaf_trace.get(n.checked_sub(1)?)?;
+    let end = &batch.end_leaves;
+    if pre.is_empty()
+        || &obyte_merkle::root(pre) != batch.trace.get(n - 1)?
+        || end.is_empty()
+        || obyte_merkle::root(end) != batch.checkpoint.wit_root
+    {
+        return None;
+    }
+    pre.iter().filter(|l| l.starts_with("tg:")).find_map(|tg| {
+        let (p, w, below, gone) = trig_claim(batch, tg)?;
+        (trigger_fires(&w, below) != gone).then_some(p)
     })
 }
 

@@ -2,7 +2,7 @@
 	// MINUEND health row AA (minuend-v2) — values one loan row of a
 	// health walk kept by minuend_dispute_health.aa (F4/F5): a loan:{acct}:{asset}:{debt}:{since} row: owed = debt + floor(debt ×
 	// rate × (H − since) / 1e12) (pool:{asset}: rate, 0 without a pool; H = h − 1
-	// for an op claim, h for an end-of-height claim) is a liability at
+	// for an op claim, h for an end-of-height or trigger claim) is a liability at
 	// floor(owed × px / 10^(2+dec)); an unpriced owed loan is unpriced debt;
 	// net: owed > 0 and the account holds a positive balance of the asset.
 	//
@@ -200,7 +200,7 @@
 						bounce('bad leaf proof');
 					$pg = split($po, ':');
 					$rate = $po == '' ? '0' : $pg[5];
-					$dh = (var[$hl]['m_' || $c] == 2 ? var[$hl]['h_' || $c] : var[$hl]['h_' || $c] - 1) - $cut($cut($t));
+					$dh = (var[$hl]['m_' || $c] == 1 ? var[$hl]['h_' || $c] - 1 : var[$hl]['h_' || $c]) - $cut($cut($t));
 					$mag = $f0($cut($t));
 					if (!$num($mag) OR length($rate) > 7 OR $dh < 0 OR $dh > 9999999 OR length($mag) + length($rate) + length($dh || '') > 38)
 						bounce('out of range');

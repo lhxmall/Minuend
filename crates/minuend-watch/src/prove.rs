@@ -105,7 +105,12 @@ pub fn build_proof(
         return Some(p);
     }
     // H11: a row the hooks may change holds a value they could not write.
-    crate::prove_frame::eval_proof(batch)
+    if let Some(p) = crate::prove_frame::eval_proof(batch) {
+        return Some(p);
+    }
+    // H14: a user trigger fired that should not have, or did not that
+    // should have.
+    crate::prove_health::trig_proof(batch)
 }
 
 /// P-reject: the posted trace shows a different witness root after a unit

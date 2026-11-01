@@ -135,9 +135,12 @@ healthy.
   quantity and respect the limit.
 - **Triggers**: each end of height nets every unhealthy borrower's loans
   against its own balances (all borrowers, every height, so F5 needs no
-  reported counts) and fires user triggers for up to 256 at-risk accounts
-  (rotating). Users can register up to 4 triggers (repay or
-  reduce a venue position when the health ratio drops below a threshold).
+  reported counts) and, first, fires the user triggers of every at-risk
+  account (a loan or a venue account), each account's triggers judged on
+  its ratio in the last unit's post state, so "should (not) have fired"
+  is one health walk (`health` mode `trig`). Users can register up to 4
+  triggers (repay or reduce a venue position when the health ratio drops
+  below a threshold).
 - **Liquidate**: anyone may liquidate an unhealthy account; netting first
   (1% reward), else the liquidator repays and takes collateral at oracle
   price plus 5%.
@@ -237,8 +240,9 @@ docs/PROTOCOL.md / MECHANISMS.md / ROLLUP-UPGRADE.md
    another asset's price) is fraud (`frame`, `fend`); end-of-height
    amounts are judged per account/asset (`eval`) and per pool / reduce
    intent (`eint`), but a pool's cash and lent TOTALS (a sum over every
-   borrower of the asset), how much a repay trigger moved versus netting,
-   and whether a user trigger should have fired are not judged one-shot.
+   borrower of the asset) and how much a repay trigger moved versus netting
+   are not judged one-shot (whether a user trigger should have fired is:
+   `health` mode `trig`).
    Governance proposals are witness rows (`gp:{id}:{asset}:{key}:{value}`,
    `npi:`): a finalize may only change its proposal's `ast:` row, to the
    weight the proposal sets; whether the vote passed (tallies are not
