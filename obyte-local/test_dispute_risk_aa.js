@@ -8,7 +8,8 @@
 // watcher's prover builds. Rust has already checked each claim against its
 // mirror of the AA; this test checks the AA agrees on-chain.
 //
-// Child AAs (supply F2; borrow, repay, lpin, lpout F3) prove their predicates and
+// Child AAs (supply F2; borrow, repay, lpin, lpout F3; health F4/F5 with
+// its row AAs hbal/hloan, a multi-trigger walk) prove their predicates and
 // send the verdict through the risk AA, the only one the rollup trusts.
 //
 // Flow: bind the risk AA (set_dispute2), fund the submit pool, then per
@@ -70,10 +71,24 @@ const CHILDREN = {
   repay: "RISK_REPAY_AA_HERE",
   lpin: "RISK_LPIN_AA_HERE",
   lpout: "RISK_LPOUT_AA_HERE",
+  health: "RISK_HEALTH_AA_HERE",
+};
+// The health AA (F4/F5 walk) hardcodes its two row AAs, which hash first.
+const ROW_SRC = {
+  hbal: writeResolved("minuend_dispute_hbal.aa", {}, ".e2e_risk_hbal.aa"),
+  hloan: writeResolved("minuend_dispute_hloan.aa", {}, ".e2e_risk_hloan.aa"),
+};
+const ROW_ADDR = {
+  hbal: chashOf(fs.readFileSync(ROW_SRC.hbal, "utf8")),
+  hloan: chashOf(fs.readFileSync(ROW_SRC.hloan, "utf8")),
 };
 const CHILD_SRC = {};
 for (const pred of Object.keys(CHILDREN))
-  CHILD_SRC[pred] = writeResolved(`minuend_dispute_${pred}.aa`, {}, `.e2e_risk_${pred}.aa`);
+  CHILD_SRC[pred] = writeResolved(
+    `minuend_dispute_${pred}.aa`,
+    pred === "health" ? { HEALTH_BAL_AA_HERE: ROW_ADDR.hbal, HEALTH_LOAN_AA_HERE: ROW_ADDR.hloan } : {},
+    `.e2e_risk_${pred}.aa`,
+  );
 const childSubs = {};
 for (const [pred, ph] of Object.entries(CHILDREN)) childSubs[ph] = chashOf(fs.readFileSync(CHILD_SRC[pred], "utf8"));
 const RISK_SRC = writeResolved("minuend_dispute_risk.aa", childSubs, ".e2e_risk.aa");
@@ -137,6 +152,7 @@ async function main() {
     .with.agent({ rollup: ROLLUP_SRC })
     .with.agent({ risk: RISK_SRC });
   for (const pred of Object.keys(CHILDREN)) net = net.with.agent({ [pred]: CHILD_SRC[pred] });
+  for (const k of Object.keys(ROW_SRC)) net = net.with.agent({ [k]: ROW_SRC[k] });
   network = await net
     .with.wallet({ operator: 2e14 })
     .with.wallet({ challenger: 1e10 })
@@ -156,7 +172,33 @@ async function main() {
     if (!childAa[pred]) return [risk, data, CHALLENGE_FEE];
     return [childAa[pred], Object.assign({ risk }, data), CHILD_FEE];
   }
+  for (const k of Object.keys(ROW_SRC))
+    if (network.agent[k] !== ROW_ADDR[k]) throw new Error(`row AA ${k} address mismatch`);
   const challengerAddr = await challenger.getAddress();
+  // F4/F5 walk: open, then one trigger per leaf (row AAs value bal:/loan:
+  // rows and report to the health AA). Every step but the last must land;
+  // the last one's response is returned (verdict or 'no fraud' bounce).
+  async function walk(s, at) {
+    const hl = childAa.health;
+    let r = await send(challenger, hl, Object.assign({ pred: "health", step: "open", height: at, rollup }, s.data.open), 10000);
+    if (r.error || r.resp.bounced) return { error: "open: " + (r.error || r.log) };
+    const steps = s.data.steps;
+    for (let i = 0; i < steps.length; i++) {
+      const st = steps[i];
+      const last = i === steps.length - 1;
+      const n0 = Number((await vars(hl))["n_" + challengerAddr]);
+      if (st.aa === "health") {
+        r = await send(challenger, hl, Object.assign({ pred: "health", step: "row", risk }, st.data), last ? CHILD_FEE : 10000);
+      } else {
+        r = await send(challenger, network.agent[st.aa], Object.assign({ health: hl }, st.data), 20000);
+      }
+      if (last) return r;
+      if (r.error || r.resp.bounced) return { error: `step ${i} (${st.aa}): ` + (r.error || r.log) };
+      const n1 = Number((await vars(hl))["n_" + challengerAddr]);
+      if (n1 <= n0) return { error: `step ${i} (${st.aa}) did not advance the walk (n ${n0} -> ${n1})` };
+    }
+    return { error: "empty walk" };
+  }
   const operatorAddr = await operator.getAddress();
 
   // ---- 1. bind ----------------------------------------------------------
@@ -229,6 +271,29 @@ async function main() {
       at = h;
       live = { h, key };
       h++;
+    }
+    if (s.pred === "health") {
+      const before = Number((await vars(rollup))["slash_reward_" + challengerAddr] || 0);
+      const res = await walk(s, at);
+      st = await vars(rollup);
+      if (!s.verdict) {
+        const text = res.error || res.log || "";
+        if (res.error && !String(res.error).includes("no fraud")) fail(`${s.name}: ${String(text).slice(0, 1500)}`);
+        else if (!res.error && !(res.resp.bounced && text.includes("no fraud"))) fail(`${s.name}: expected 'no fraud', got ${text.slice(0, 1500)}`);
+        else if (Number(st["frozen_" + at] || 0) !== 0) fail(`${s.name}: honest h${at} frozen`);
+        else console.log(`3. h${at} ${s.name}: honest walk bounced 'no fraud' (${s.data.steps.length + 1} triggers)`);
+        continue;
+      }
+      if (res.error || res.resp.bounced || Number(st["frozen_" + at]) !== 2) {
+        fail(`${s.name}: expected a verdict on h${at}, got ${(res.error || res.log).slice(0, 1500)}`);
+        continue;
+      }
+      if (Number(st["slash_reward_" + challengerAddr] || 0) - before !== SLASH_HALF) fail(`${s.name}: slash credit`);
+      if ((await vars(risk))["fraud_" + at] !== challengerAddr) fail(`${s.name}: fraud_${at} not recorded by the risk AA`);
+      console.log(`3. h${at} ${s.name}: walk verdict (${s.data.steps.length + 1} triggers), h${at} frozen`);
+      h = at;
+      live = null;
+      continue;
     }
     const [aa, data, fee] = target(s.pred, Object.assign({ pred: s.pred, height: at, rollup }, s.data));
     if (!s.verdict) {

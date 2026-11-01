@@ -32,14 +32,20 @@ pub const RISK_AA_FILES: &[&str] = &[
     "minuend_dispute_repay.aa",
     "minuend_dispute_lpin.aa",
     "minuend_dispute_lpout.aa",
+    "minuend_dispute_health.aa",
+    "minuend_dispute_hbal.aa",
+    "minuend_dispute_hloan.aa",
 ];
 
-/// The lending AAs, which also share the chunk-math getters.
+/// The AAs that also share the chunk-math getters (lending and the
+/// health row AAs).
 pub const LENDING_AA_FILES: &[&str] = &[
     "minuend_dispute_borrow.aa",
     "minuend_dispute_repay.aa",
     "minuend_dispute_lpin.aa",
     "minuend_dispute_lpout.aa",
+    "minuend_dispute_hbal.aa",
+    "minuend_dispute_hloan.aa",
 ];
 
 /// Most decimal digits an AA input may have: two 13-digit chunks keep

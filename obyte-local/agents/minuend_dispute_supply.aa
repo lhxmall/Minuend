@@ -41,7 +41,7 @@
 			$pre_wit = $d.pre_wit;
 			if ($k == 0){
 				if ($h == 1){
-					if ($pre_wit != '9O3Q8XIbeCtG/w9STgGEjZ/VtU2f2Ed2ZIcRjr59pKA=') bounce('bad pre wit');
+					if ($pre_wit != 'Po7aI+x/a1DSeFdfbfqqhk2gBLAMUsPTajl5UCxj7bU=') bounce('bad pre wit');
 				} else {
 					if ($pre_wit != var[$rollup]['wit_root_' || ($h - 1)]) bounce('bad pre wit');
 				}

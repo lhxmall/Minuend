@@ -151,7 +151,8 @@ pub struct Scenario {
 
 impl Scenario {
     fn new(name: &str, b: &Batch, p: BuiltProof, verdict: bool) -> Self {
-        let height = matches!(p.pred.as_str(), "borrow" | "repay").then_some(b.checkpoint.height);
+        let height =
+            matches!(p.pred.as_str(), "borrow" | "repay" | "health").then_some(b.checkpoint.height);
         Self {
             name: name.into(),
             height,
@@ -612,11 +613,147 @@ pub fn lend_scenarios() -> Vec<Scenario> {
     out
 }
 
+/// Rewrite the whole tail (`{balance}:{W}` …) of row `pfx` in the posted
+/// leaves at `k` and re-commit the trace.
+pub fn tamper_row(b: &mut Batch, k: usize, pfx: &str, tail: &str) {
+    for l in b.leaf_trace[k].iter_mut() {
+        if l.starts_with(pfx) {
+            *l = format!("{pfx}{tail}");
+        }
+    }
+    b.leaf_trace[k].sort();
+    b.trace[k] = obyte_merkle::root(&b.leaf_trace[k]);
+    b.checkpoint.trace_root = obyte_merkle::root(&b.trace);
+}
+
+/// Setup at height 1, 30 empty heights, then one batch at height 32:
+/// asset 0 at $1 (weight 100%), carol funds a pool (rate 1e-6 per
+/// height), al holds 1000 and borrowed 800 at height 1. k=0 carol
+/// deposits 7, k=1 al withdraws 150 (healthy), k=2 al withdraws 900
+/// (rejected: unhealthy), k=3 al transfers 100 to carol (healthy).
+pub fn health_chain() -> Chain {
+    let mut c = Chain::new();
+    c.eng
+        .state
+        .prices
+        .insert(COLLATERAL_ASSET, minuend_types::PRICE_SCALE as i64);
+    let (a_al, a_carol) = (acct_of(&al()), acct_of(&carol()));
+    let a0 = COLLATERAL_ASSET;
+    c.deposit(&al(), a0, 1_000_000_000);
+    c.deposit(&carol(), a0, 5_000_000_000);
+    for (op, who) in [
+        (
+            Op::CreatePool {
+                creator: a_carol,
+                asset: a0,
+                rate: 1_000_000,
+            },
+            carol(),
+        ),
+        (
+            Op::PoolDeposit {
+                account: a_carol,
+                asset: a0,
+                amount: 3_000_000_000,
+            },
+            carol(),
+        ),
+        (
+            Op::SetCreditLimit {
+                manager: a_carol,
+                asset: a0,
+                borrower: a_al,
+                limit: 1_000_000_000,
+            },
+            carol(),
+        ),
+        (
+            Op::Borrow {
+                account: a_al,
+                asset: a0,
+                amount: 800_000_000,
+            },
+            al(),
+        ),
+    ] {
+        assert!(c.run(op, &who));
+    }
+    c.seal(30);
+    c.deposit(&carol(), a0, 7);
+    let w = |amount, nonce| Op::AssetWithdraw {
+        account: a_al,
+        asset: a0,
+        amount,
+        nonce,
+    };
+    assert!(c.run(w(150_000_000, 1), &al()));
+    assert!(!c.run(w(900_000_000, 2), &al()));
+    assert!(c.run(
+        Op::Transfer {
+            from: a_al,
+            to: a_carol,
+            asset: a0,
+            amount: 100_000_000
+        },
+        &al()
+    ));
+    c
+}
+
+/// F4 scenarios at height 32: a withdrawal the engine refused for
+/// health, relabelled applied with its books right (balance and W), is a
+/// verdict; the honest withdrawal and transfer walks bounce 'no fraud'.
+pub fn health_scenarios() -> Vec<Scenario> {
+    let mut out = Vec::new();
+    let c = health_chain();
+    let b = c.batch();
+    assert_eq!(b.checkpoint.height, 32);
+    assert!(
+        build_proof(&b, &mut c.replay(), &[], 0).is_none(),
+        "honest health batch"
+    );
+    let mut liar = b.clone();
+    relabel_applied(&mut liar, 2);
+    let pfx = bal_pfx(&al(), 0);
+    // After k=1: 1000 + 800 - 150 = 1650 held, W 150.
+    tamper_row(&mut liar, 2, &pfx, "750000000:1050000000");
+    let p = proven(&c, &liar);
+    assert_eq!(
+        p.pred, "health",
+        "the withdraw books add up: only health proves"
+    );
+    out.push(Scenario::new(
+        "F4 withdrawal past the health line applied",
+        &liar,
+        p,
+        true,
+    ));
+    let honest = |k: usize| {
+        crate::prove_health::health_claim(&b, k, &b.ops[k], &b.leaf_trace[k - 1])
+            .expect("claim")
+            .0
+    };
+    out.push(Scenario::new(
+        "F4 honest withdrawal walk",
+        &b,
+        honest(1),
+        false,
+    ));
+    out.push(Scenario::new(
+        "F4 honest transfer walk",
+        &b,
+        honest(3),
+        false,
+    ));
+    out
+}
+
 /// Every risk scenario in E2E order (heights of height-bound claims grow).
 pub fn risk_scenarios() -> Vec<Scenario> {
     let mut all = transfer_scenarios();
     all.extend(supply_scenarios());
     all.extend(lend_scenarios());
+    all.extend(health_scenarios());
     all
 }
 
@@ -675,6 +812,135 @@ fn aa_header(d: &Value) -> Option<()> {
     Some(())
 }
 
+/// Mirror of the health walk (minuend_dispute_health.aa with its row
+/// AAs) over a claim `{open, steps}` judged at height `h`: every step
+/// must land (`None` otherwise); the last one is the verdict
+/// (`Some(true)`) or 'no fraud' (`Some(false)`). An end-of-height claim
+/// carries the committed root it proves against as `open.end_wit`.
+pub fn aa_health(d: &Value, h: u64) -> Option<bool> {
+    use crate::prove_health::{add26, ast_fields, health_account, price, value};
+    let o = &d["open"];
+    let end = match o["mode"].as_str()? {
+        "end" => true,
+        "op" => false,
+        _ => return None,
+    };
+    let (wit, acct) = if end {
+        let wit = o["end_wit"].as_str()?.to_string();
+        let t = aa_get(&o["trg"], "trg:", &wit)?;
+        let g: Vec<&str> = t.split(':').collect();
+        if t.is_empty() || g.get(2)? != g.get(3)? || g.get(4)?.parse::<u64>().ok()? >= 64 {
+            return Some(false);
+        }
+        (wit, o["acct"].as_str()?.to_string())
+    } else {
+        aa_header(o)?;
+        let acct = match health_account(o["op"].as_str()?) {
+            Some(a) => a.to_string(),
+            None => return Some(false),
+        };
+        (o["post_wit"].as_str()?.to_string(), acct)
+    };
+    let eval_h = if end { h } else { h - 1 };
+    let (left, lp) = member(&o["left"], &o["left_proof"], &wit)?;
+    if left >= format!("bal:{acct}:") {
+        return None;
+    }
+    let mut n = lp.index as u64 + 1;
+    let mut ph = 1;
+    let (mut cv, mut lv, mut unp, mut net) = (0u128, 0u128, false, false);
+    let steps = d["steps"].as_array()?;
+    for (i, st) in steps.iter().enumerate() {
+        let s = &st["data"];
+        let (leaf, p) = member(&s["leaf"], &s["proof"], &wit)?;
+        if p.index as u64 != n {
+            return None;
+        }
+        let pfx = format!("{}{acct}:", ["bal:", "loan:", "ven:"][ph - 1]);
+        let inb = leaf.starts_with(&pfx);
+        let f: Vec<&str> = if inb {
+            leaf[pfx.len()..].split(':').collect()
+        } else {
+            Vec::new()
+        };
+        match (st["aa"].as_str()?, inb) {
+            ("hbal", true) if ph == 1 => {
+                let xp = format!("px:{}:", f[0]);
+                let (px, priced) = price(&aa_get(&s["px"], &xp, &wit)?, &xp);
+                let al = aa_get(&s["ast"], &format!("ast:{}:", f[0]), &wit)?;
+                let (dec, w) = ast_fields(&al)?;
+                let neg = f.get(1)?.starts_with('-');
+                let amt = prove_risk::aa_num(f[1].trim_start_matches('-'))?;
+                let v = value(amt, &px, priced, dec)?;
+                if neg {
+                    lv = add26(lv, v)?;
+                    unp |= !priced;
+                } else if !al.is_empty() {
+                    cv = add26(cv, v * w / 10_000)?;
+                }
+                n += 1;
+            }
+            ("hloan", true) if ph == 2 => {
+                let asset = f[0];
+                let xp = format!("px:{asset}:");
+                let (px, priced) = price(&aa_get(&s["px"], &xp, &wit)?, &xp);
+                let (dec, _) = ast_fields(&aa_get(&s["ast"], &format!("ast:{asset}:"), &wit)?)?;
+                let po = aa_get(&s["pool"], &format!("pool:{asset}:"), &wit)?;
+                let bp = format!("bal:{acct}:{asset}:");
+                let bv = fld(&aa_get(&s["bal"], &bp, &wit)?, &bp);
+                let rate = if po.is_empty() {
+                    "0"
+                } else {
+                    po.split(':').nth(5)?
+                };
+                let debt = prove_risk::aa_num(f.get(1)?)?;
+                let dh = i128::from(eval_h) - f.get(2)?.parse::<i128>().ok()?;
+                if rate.len() > 7 || !(0..=9_999_999).contains(&dh) {
+                    return None;
+                }
+                let owed =
+                    debt + debt * rate.parse::<u128>().ok()? * dh as u128 / 1_000_000_000_000;
+                lv = add26(lv, value(owed, &px, priced, dec)?)?;
+                if owed > 0 {
+                    unp |= !priced;
+                    net |= bv != "0" && !bv.starts_with('-');
+                }
+                n += 1;
+            }
+            ("health", true) if ph == 3 => {
+                let (eq, mm) = (*f.get(2)?, prove_risk::aa_num(f.get(3)?)?);
+                let e = prove_risk::aa_num(eq.trim_start_matches('-'))?;
+                let vt = if eq.starts_with('-') {
+                    mm + e
+                } else {
+                    mm.saturating_sub(e)
+                };
+                lv = add26(lv, vt)?;
+                n += 1;
+            }
+            ("health", false) => {
+                if leaf.as_str() < pfx.as_str() {
+                    return None;
+                }
+                if ph == 3 {
+                    if i + 1 != steps.len() {
+                        return None;
+                    }
+                    return Some((unp || cv < lv) && (!end || net));
+                }
+                let (l, lp) = member(&s["left"], &s["left_proof"], &wit)?;
+                if l >= format!("{}{acct}:", ["loan:", "ven:"][ph - 1]) {
+                    return None;
+                }
+                n = lp.index as u64 + 1;
+                ph += 1;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 /// What the risk dispute AA does with `data` for `pred`: `Some(true)` a
 /// verdict, `Some(false)` 'no fraud', `None` any other bounce.
 pub fn aa_verdict(pred: &str, d: &Value) -> Option<bool> {
@@ -683,6 +949,9 @@ pub fn aa_verdict(pred: &str, d: &Value) -> Option<bool> {
 
 /// [`aa_verdict`] for a claim judged at rollup height `h`.
 pub fn aa_verdict_at(pred: &str, d: &Value, h: u64) -> Option<bool> {
+    if pred == "health" {
+        return aa_health(d, h);
+    }
     aa_header(d)?;
     match pred {
         "transfer" => {
@@ -773,7 +1042,8 @@ mod tests {
                 s.name
             );
             // E2E anchors pre wit through the trace, never a previous height.
-            assert!(s.data["k"].as_u64().unwrap() > 0, "{}", s.name);
+            let k = s.data["k"].as_u64().or(s.data["open"]["k"].as_u64());
+            assert!(k.unwrap() > 0, "{}", s.name);
             assert!(
                 s.submit["unit_count"].as_u64().unwrap() >= 2,
                 "{}: empty proof arrays",

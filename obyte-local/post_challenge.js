@@ -50,9 +50,18 @@ async function main() {
     lpin: "dispute_lpin_aa_address",
     lpout: "dispute_lpout_aa_address",
   };
-  const isRisk = RISK_PREDS.includes(pred);
+  // F4/F5 'health' is a walk ({open, steps}, crates/minuend-watch/src/
+  // prove_health.rs): open and the ven:/closing rows go to the health AA,
+  // bal:/loan: rows to its row AAs; the last row carries the verdict.
+  const HEALTH_KEYS = {
+    health: "dispute_health_aa_address",
+    hbal: "dispute_hbal_aa_address",
+    hloan: "dispute_hloan_aa_address",
+  };
+  const isHealth = pred === "health";
+  const isRisk = RISK_PREDS.includes(pred) || isHealth;
   const riskAa = deploy.dispute_risk_aa_address || process.env.MINUEND_DISPUTE_RISK_AA;
-  const childKey = RISK_CHILD_KEYS[pred];
+  const childKey = isHealth ? HEALTH_KEYS.health : RISK_CHILD_KEYS[pred];
   const dispute = childKey
     ? deploy[childKey]
     : isRisk
@@ -111,14 +120,32 @@ async function main() {
 
   // The rollup address rides every challenge (#13: the rollup hardcodes
   // the dispute addresses, the disputes reference the rollup per-trigger).
-  const data = Object.assign({ height, pred, rollup }, childKey ? { risk: riskAa } : {}, proof);
-  const r = await challenger.triggerAaWithData({
-    toAddress: dispute,
-    amount: childKey ? 30000 : 20000,
-    data,
-  });
-  if (r.error) throw new Error("challenge failed: " + r.error);
-  await network.witnessUntilStable(r.unit);
+  let r;
+  if (isHealth) {
+    const send = async (to, d, amount) => {
+      const t = await challenger.triggerAaWithData({ toAddress: to, amount, data: d });
+      if (t.error) throw new Error("health step failed: " + t.error);
+      await network.witnessUntilStable(t.unit);
+      return t;
+    };
+    r = await send(dispute, Object.assign({ pred, step: "open", height, rollup }, proof.open), 10000);
+    for (let i = 0; i < proof.steps.length; i++) {
+      const s = proof.steps[i];
+      const last = i === proof.steps.length - 1;
+      if (s.aa === "health")
+        r = await send(dispute, Object.assign({ pred, step: "row", risk: riskAa }, s.data), last ? 30000 : 10000);
+      else r = await send(deploy[HEALTH_KEYS[s.aa]], Object.assign({ health: dispute }, s.data), 20000);
+    }
+  } else {
+    const data = Object.assign({ height, pred, rollup }, childKey ? { risk: riskAa } : {}, proof);
+    r = await challenger.triggerAaWithData({
+      toAddress: dispute,
+      amount: childKey ? 30000 : 20000,
+      data,
+    });
+    if (r.error) throw new Error("challenge failed: " + r.error);
+    await network.witnessUntilStable(r.unit);
+  }
   await new Promise((res) => setTimeout(res, 3000));
   const v = await challenger.readAAStateVars(rollup);
   const vars_ = v.vars || v;

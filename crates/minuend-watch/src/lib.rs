@@ -15,6 +15,7 @@
 
 pub mod fixture;
 pub mod prove;
+pub mod prove_health;
 pub mod prove_risk;
 use minuend_exec::Engine;
 use minuend_settle::{Batch, SettleError};

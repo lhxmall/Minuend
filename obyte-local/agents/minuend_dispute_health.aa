@@ -1,0 +1,286 @@
+{
+	// MINUEND health dispute AA (minuend-v2) — child of
+	// minuend_dispute_risk.aa: F4 (an applied op left its account
+	// unhealthy: health or haircut math skipped) and F5 (the end-of-height
+	// pass left an account unhealthy with a loan it could net).
+	//
+	// Health is not a leaf but a sum over the account's rows (16 balance
+	// rows, 4 loans, 4 venue accounts, each with its price / asset / pool
+	// rows): far past one trigger's 2000 ops. The challenger WALKS the
+	// account instead, one leaf per trigger, and this AA keeps the claim
+	// and its running sums:
+	//
+	//   open {pred:'health', step:'open', mode, rollup, height, left,
+	//        left_proof, ...}
+	//     mode 'op' (F4): the applied op at k (w: b: t: pd: eb:) — header
+	//       as every risk AA ($head); the account is the op's (t: sender);
+	//       the tree is the post wit at k; interest settles at h - 1.
+	//     mode 'end' (F5): acct, trg (trg:{cursor}:{at_risk}:{checked}:
+	//       {liquidations}:{fired} with checked == at_risk and fewer than
+	//       64 liquidations); the tree is wit_root_h; interest at h.
+	//     left: the leaf just below the account's bal: block.
+	//   The blocks bal:{acct}:, loan:{acct}:, ven:{acct}: are walked in
+	//   that order from index n (stored) one leaf at a time:
+	//   - a bal: row goes to HEALTH_BAL_AA_HERE (minuend_dispute_hbal.aa),
+	//     a loan: row to HEALTH_LOAN_AA_HERE (minuend_dispute_hloan.aa),
+	//     {health: <this AA>, leaf, proof, ...}: they read the claim here,
+	//     value the row and send {term:1, challenger, n, ct, lt, unp, net}
+	//     back (ct collateral, lt liability, unp unpriced debt, net a loan
+	//     of an asset the account holds);
+	//   - {pred:'health', step:'row', leaf, proof, ...} here: a ven: row
+	//     (shortfall max(0, mm - equity)), or the first leaf past the
+	//     current block, which closes it (with left: the leaf just below
+	//     the next block). Closing the ven: block judges: unhealthy
+	//     (unpriced debt or collateral < liabilities; F5 also needs a
+	//     nettable loan) sends {verdict, rollup, height, challenger} +
+	//     20000 to the risk AA in trigger.data.risk (that row pays 30000),
+	//     anything else bounces 'no fraud'.
+	// The wit tree ends with the sentinel leaf 'zz:end', so every block
+	// has a leaf after it. One claim per challenger (a new open replaces
+	// it); every step re-checks that the height is live and its root
+	// unchanged. Mirror: crates/minuend-watch/src/prove_health.rs.
+	bounce_fees: { base: 10000 },
+	getters: "{
+		// ---- shared risk getters (identical in every minuend_dispute_* risk AA) ----
+		$in = ($l, $p, $root) => typeof($l) == 'string' AND typeof($p) == 'object'
+			AND is_valid_merkle_proof($l, $p) AND $p.root == $root;
+		// Shared challenge header: rollup, live height, committed roots,
+		// the op at k, the pre wit anchor and the post wit at k.
+		$head = ($d) => {
+			$rollup = $d.rollup;
+			if (typeof($rollup) != 'string' OR length($rollup) != 32 OR !is_valid_address($rollup))
+				bounce('bad rollup');
+			$h = $d.height;
+			$n = var[$rollup]['unit_count_' || $h];
+			if (!$h OR !$n) bounce('no height');
+			if (var[$rollup]['frozen_' || $h] OR timestamp >= (var[$rollup]['submitted_at_' || $h] otherwise 0) + 3600)
+				bounce('challenge not possible');
+			if ($d.trace_root != var[$rollup]['trace_root_' || $h] OR $d.ops_root != var[$rollup]['ops_root_' || $h])
+				bounce('stale roots');
+			$k = $d.k;
+			if (!is_integer($k) OR $k < 0 OR $k >= $n) bounce('bad k');
+			if (!$in($d.op, $d.ops_proof, $d.ops_root) OR $d.ops_proof.index != $k) bounce('bad ops proof');
+			$pre_wit = $d.pre_wit;
+			if ($k == 0){
+				if ($h == 1){
+					if ($pre_wit != 'Po7aI+x/a1DSeFdfbfqqhk2gBLAMUsPTajl5UCxj7bU=') bounce('bad pre wit');
+				} else {
+					if ($pre_wit != var[$rollup]['wit_root_' || ($h - 1)]) bounce('bad pre wit');
+				}
+			} else {
+				if (!$in($pre_wit, $d.pre_proof, $d.trace_root) OR $d.pre_proof.index != $k - 1) bounce('bad pre proof');
+			}
+			if (!$in($d.post_wit, $d.post_proof, $d.trace_root) OR $d.post_proof.index != $k) bounce('bad post proof');
+		};
+		// Row $pfx in tree $root: the proven member leaf, '' for a proven
+		// absence (adjacent pair around the prefix), false otherwise.
+		$get = ($o, $pfx, $root) => {
+			if (typeof($o) != 'object') return false;
+			if ($o.leaf)
+				return ($in($o.leaf, $o.proof, $root) AND starts_with($o.leaf, $pfx)) ? $o.leaf : false;
+			return ($in($o.left, $o.left_proof, $root) AND $in($o.right, $o.right_proof, $root)
+				AND $o.right_proof.index == $o.left_proof.index + 1
+				AND $o.left < $pfx AND $pfx < $o.right AND !starts_with($o.right, $pfx)) ? '' : false;
+		};
+		// First field after the prefix ('0' for an absent row).
+		$fld = ($l, $pfx) => {
+			if ($l == '') return '0';
+			$t = substring($l, length($pfx));
+			$i = index_of($t, ':');
+			return $i < 0 ? $t : substring($t, 0, $i);
+		};
+		// Exact decimal-string math (non-negative integers, <= 26 digits).
+		// $dig: canonical decimal of any length ($lt compares those);
+		// $num: one $add/$sub may take (<= 26 digits).
+		$dig = ($s) => typeof($s) == 'string' AND length($s) >= 1
+			AND ($s == '0' OR !starts_with($s, '0'))
+			AND index_of($s, '.') < 0 AND index_of($s, 'e') < 0 AND index_of($s, 'E') < 0
+			AND index_of($s, '-') < 0 AND index_of($s, '+') < 0;
+		$num = ($s) => $dig($s) AND length($s) <= 26;
+		$hi = ($a) => length($a) > 13 ? 0 + substring($a, 0, length($a) - 13) : 0;
+		$lo = ($a) => 0 + substring($a, length($a) > 13 ? length($a) - 13 : 0);
+		$fmt = ($x, $y) => {
+			$p = '0000000000000' || $y;
+			return $x > 0 ? $x || substring($p, length($p) - 13) : $y || '';
+		};
+		$add = ($a, $b) => {
+			$l = $lo($a) + $lo($b);
+			$c = $l >= 10000000000000 ? 1 : 0;
+			return $fmt($hi($a) + $hi($b) + $c, $l - $c * 10000000000000);
+		};
+		// $a >= $b required ($lt first).
+		$sub = ($a, $b) => {
+			$l = $lo($a) - $lo($b);
+			$c = $l < 0 ? 1 : 0;
+			return $fmt($hi($a) - $hi($b) - $c, $l + $c * 10000000000000);
+		};
+		$lt = ($a, $b) => length($a) < length($b) OR (length($a) == length($b) AND $a < $b);
+		// ---- end shared risk getters ----
+	}",
+	messages: {
+		cases: [
+			{
+				if: "{trigger.data.pred == 'health' AND trigger.data.step == 'open'}",
+				init: "{
+					$d = trigger.data;
+					$end = $d.mode == 'end';
+					if (!$end AND $d.mode != 'op') bounce('bad mode');
+					if ($end){
+						$r = $d.rollup;
+						if (typeof($r) != 'string' OR length($r) != 32 OR !is_valid_address($r))
+							bounce('bad rollup');
+						if (!$d.height OR !var[$r]['unit_count_' || $d.height]) bounce('no height');
+						if (var[$r]['frozen_' || $d.height] OR timestamp >= (var[$r]['submitted_at_' || $d.height] otherwise 0) + 3600)
+							bounce('challenge not possible');
+					} else
+						$head($d);
+					$wit = $end ? var[$d.rollup]['wit_root_' || $d.height] : $d.post_wit;
+					$op = $d.op;
+					$acct = $end ? $d.acct
+						: ((starts_with($op, 'w:') OR starts_with($op, 'b:') OR starts_with($op, 't:')) ? substring($op, 2, 64)
+						: ((starts_with($op, 'pd:') OR starts_with($op, 'eb:')) ? substring($op, 3, 64) : ''));
+					if (typeof($acct) != 'string' OR length($acct) != 64) bounce('no fraud');
+					if ($end){
+						$t = $get($d.trg, 'trg:', $wit);
+						if (!$t) bounce('bad leaf proof');
+						$g = split($t, ':');
+						if ($g[2] != $g[3] OR 0 + $g[4] >= 64) bounce('no fraud');
+					}
+					if (!$in($d.left, $d.left_proof, $wit) OR $d.left >= ('bal:' || $acct || ':')) bounce('bad left');
+				}",
+				messages: [
+					{
+						app: "state",
+						state: "{
+							$c = trigger.address;
+							var['r_' || $c] = $d.rollup;
+							var['h_' || $c] = $d.height;
+							var['m_' || $c] = $end ? 2 : 1;
+							var['t_' || $c] = var[$d.rollup][($end ? 'wit_root_' : 'trace_root_') || $d.height];
+							var['a_' || $c] = $acct;
+							var['w_' || $c] = $wit;
+							var['n_' || $c] = $d.left_proof.index + 1;
+							var['f_' || $c] = 1;
+							var['cv_' || $c] = '0';
+							var['lv_' || $c] = '0';
+							var['u_' || $c] = 0;
+							var['x_' || $c] = 0;
+						}"
+					}
+				]
+			},
+			{
+				// A valued bal: / loan: row from the row AAs.
+				if: "{trigger.data.term}",
+				init: "{
+					$c = trigger.data.challenger;
+					$ph = var['f_' || $c];
+					if (!(trigger.address == 'HEALTH_BAL_AA_HERE' AND $ph == 1) AND !(trigger.address == 'HEALTH_LOAN_AA_HERE' AND $ph == 2))
+						bounce('not a row AA');
+					$rollup = var['r_' || $c];
+					$h = var['h_' || $c];
+					if (!$rollup OR trigger.data.n != var['n_' || $c]) bounce('stale row');
+					if (var[$rollup]['frozen_' || $h] OR timestamp >= (var[$rollup]['submitted_at_' || $h] otherwise 0) + 3600)
+						bounce('challenge not possible');
+					if (var[$rollup][(var['m_' || $c] == 2 ? 'wit_root_' : 'trace_root_') || $h] != var['t_' || $c]) bounce('stale roots');
+					if (length(trigger.data.ct) > 26 OR length(trigger.data.lt) > 26) bounce('out of range');
+					$cv = $add(var['cv_' || $c], trigger.data.ct);
+					$lv = $add(var['lv_' || $c], trigger.data.lt);
+					if (length($cv) > 26 OR length($lv) > 26) bounce('out of range');
+				}",
+				messages: [
+					{
+						app: "state",
+						state: "{
+							var['n_' || $c] = trigger.data.n + 1;
+							var['cv_' || $c] = $cv;
+							var['lv_' || $c] = $lv;
+							if (trigger.data.unp) var['u_' || $c] = 1;
+							if (trigger.data.net) var['x_' || $c] = 1;
+						}"
+					}
+				]
+			},
+			{
+				// A ven: row, or the leaf that closes the current block.
+				if: "{trigger.data.pred == 'health' AND trigger.data.step == 'row'}",
+				init: "{
+					$d = trigger.data;
+					$c = trigger.address;
+					$rollup = var['r_' || $c];
+					if (!$rollup) bounce('no claim');
+					$h = var['h_' || $c];
+					if (var[$rollup]['frozen_' || $h] OR timestamp >= (var[$rollup]['submitted_at_' || $h] otherwise 0) + 3600)
+						bounce('challenge not possible');
+					if (var[$rollup][(var['m_' || $c] == 2 ? 'wit_root_' : 'trace_root_') || $h] != var['t_' || $c]) bounce('stale roots');
+					$acct = var['a_' || $c];
+					$wit = var['w_' || $c];
+					$ph = var['f_' || $c];
+					$L = $d.leaf;
+					if (!$in($L, $d.proof, $wit) OR $d.proof.index != var['n_' || $c]) bounce('bad row');
+					$P = ($ph == 1 ? 'bal:' : ($ph == 2 ? 'loan:' : 'ven:')) || $acct || ':';
+					$inb = starts_with($L, $P);
+					if ($inb AND $ph < 3) bounce('row AA');
+					if (!$inb AND $L < $P) bounce('bad row');
+					// ven:{acct}:{venue}:{exec}:{equity}:{mm}:{height}
+					$f = split($inb ? substring($L, length($P)) : 'x:x:0:0', ':');
+					$eneg = starts_with($f[2], '-');
+					$emag = $eneg ? substring($f[2], 1) : $f[2];
+					if (!$num($emag) OR !$num($f[3])) bounce('out of range');
+					$vt = $eneg ? $add($f[3], $emag) : ($lt($emag, $f[3]) ? $sub($f[3], $emag) : '0');
+					if (length($vt) > 26) bounce('out of range');
+					$lv = $add(var['lv_' || $c], $vt);
+					if (length($lv) > 26) bounce('out of range');
+					$last = !$inb AND $ph == 3;
+					if (!$inb AND !$last AND (!$in($d.left, $d.left_proof, $wit) OR $d.left >= (($ph == 1 ? 'loan:' : 'ven:') || $acct || ':')))
+						bounce('bad left');
+					if ($last){
+						$cv = var['cv_' || $c];
+						if (!((var['u_' || $c] OR $lt($cv, $lv)) AND (var['m_' || $c] != 2 OR var['x_' || $c]))) bounce('no fraud');
+						if (typeof($d.risk) != 'string' OR length($d.risk) != 32 OR !is_valid_address($d.risk))
+							bounce('bad risk');
+						if (trigger.output[[asset=base]] < 30000) bounce('need fee');
+					}
+				}",
+				messages: [
+					{
+						if: "{$last}",
+						app: "payment",
+						payload: {
+							asset: "base",
+							outputs: [
+								{
+									address: "{trigger.data.risk}",
+									amount: 20000
+								}
+							]
+						}
+					},
+					{
+						if: "{$last}",
+						app: "data",
+						payload: {
+							verdict: "fraud",
+							rollup: "{$rollup}",
+							height: "{$h}",
+							challenger: "{trigger.address}"
+						}
+					},
+					{
+						app: "state",
+						state: "{
+							if ($last){
+								var['fraud_' || $h] = $c;
+								var['r_' || $c] = false;
+							} else {
+								var['n_' || $c] = $inb ? $d.proof.index + 1 : $d.left_proof.index + 1;
+								var['f_' || $c] = $inb ? 3 : $ph + 1;
+								var['lv_' || $c] = $lv;
+							}
+						}"
+					}
+				]
+			}
+		]
+	}
+}

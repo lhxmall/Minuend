@@ -32,7 +32,8 @@
 	// substituted at deploy, children first). A child proves fraud and
 	// sends {verdict, rollup, height, challenger} + 20000 here; this AA
 	// forwards the verdict. Children: minuend_dispute_supply.aa (F2),
-	// minuend_dispute_borrow / _repay / _lpin / _lpout.aa (F3).
+	// minuend_dispute_borrow / _repay / _lpin / _lpout.aa (F3),
+	// minuend_dispute_health.aa (F4/F5; it has row AAs of its own).
 	//
 	// The getters between the 'shared risk getters' markers are identical
 	// in every risk AA (Rust test risk_aas_share_their_getters).
@@ -63,7 +64,7 @@
 			$pre_wit = $d.pre_wit;
 			if ($k == 0){
 				if ($h == 1){
-					if ($pre_wit != '9O3Q8XIbeCtG/w9STgGEjZ/VtU2f2Ed2ZIcRjr59pKA=') bounce('bad pre wit');
+					if ($pre_wit != 'Po7aI+x/a1DSeFdfbfqqhk2gBLAMUsPTajl5UCxj7bU=') bounce('bad pre wit');
 				} else {
 					if ($pre_wit != var[$rollup]['wit_root_' || ($h - 1)]) bounce('bad pre wit');
 				}
@@ -162,7 +163,7 @@
 				init: "{
 					$a = trigger.address;
 					if ($a != 'RISK_SUPPLY_AA_HERE' AND $a != 'RISK_BORROW_AA_HERE' AND $a != 'RISK_REPAY_AA_HERE'
-						AND $a != 'RISK_LPIN_AA_HERE' AND $a != 'RISK_LPOUT_AA_HERE')
+						AND $a != 'RISK_LPIN_AA_HERE' AND $a != 'RISK_LPOUT_AA_HERE' AND $a != 'RISK_HEALTH_AA_HERE')
 						bounce('not a risk child');
 					if (trigger.data.verdict != 'fraud' OR typeof(trigger.data.rollup) != 'string' OR length(trigger.data.rollup) != 32)
 						bounce('bad verdict');

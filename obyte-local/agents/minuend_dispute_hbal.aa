@@ -1,0 +1,226 @@
+{
+	// MINUEND health row AA (minuend-v2) — values one balance row of a
+	// health walk kept by minuend_dispute_health.aa (F4/F5): a bal:{acct}:{asset}:{balance}:{W} row: a positive balance
+	// counts floor(floor(bal × px / 10^(2+dec)) × weight / 1e4) collateral
+	// (px:{asset}:{price} > 0 and an ast:{asset}:{decimals}:{weight} row,
+	// else nothing); a negative one floor(|bal| × px / 10^(2+dec)) liability
+	// (decimals 0 without an ast: row), or unpriced debt without a price.
+	//
+	// {health: <health AA>, leaf, proof, px, ast} payment 20000:
+	// the claim (tree, account, next index n, phase) is read from the
+	// health AA's vars under the sender's address; the leaf must be row n
+	// of the account's bal: block. Sends {term:1, challenger, n, ct,
+	// lt, unp, net} + 10000 to that address, which hardcodes THIS AA (a
+	// fake health address only ever receives its own vars back).
+	// Inputs past the exact range (amount and price over 30 digits
+	// together) bounce 'out of range'. Mirror: prove_health.rs.
+	bounce_fees: { base: 10000 },
+	getters: "{
+		// ---- shared risk getters (identical in every minuend_dispute_* risk AA) ----
+		$in = ($l, $p, $root) => typeof($l) == 'string' AND typeof($p) == 'object'
+			AND is_valid_merkle_proof($l, $p) AND $p.root == $root;
+		// Shared challenge header: rollup, live height, committed roots,
+		// the op at k, the pre wit anchor and the post wit at k.
+		$head = ($d) => {
+			$rollup = $d.rollup;
+			if (typeof($rollup) != 'string' OR length($rollup) != 32 OR !is_valid_address($rollup))
+				bounce('bad rollup');
+			$h = $d.height;
+			$n = var[$rollup]['unit_count_' || $h];
+			if (!$h OR !$n) bounce('no height');
+			if (var[$rollup]['frozen_' || $h] OR timestamp >= (var[$rollup]['submitted_at_' || $h] otherwise 0) + 3600)
+				bounce('challenge not possible');
+			if ($d.trace_root != var[$rollup]['trace_root_' || $h] OR $d.ops_root != var[$rollup]['ops_root_' || $h])
+				bounce('stale roots');
+			$k = $d.k;
+			if (!is_integer($k) OR $k < 0 OR $k >= $n) bounce('bad k');
+			if (!$in($d.op, $d.ops_proof, $d.ops_root) OR $d.ops_proof.index != $k) bounce('bad ops proof');
+			$pre_wit = $d.pre_wit;
+			if ($k == 0){
+				if ($h == 1){
+					if ($pre_wit != 'Po7aI+x/a1DSeFdfbfqqhk2gBLAMUsPTajl5UCxj7bU=') bounce('bad pre wit');
+				} else {
+					if ($pre_wit != var[$rollup]['wit_root_' || ($h - 1)]) bounce('bad pre wit');
+				}
+			} else {
+				if (!$in($pre_wit, $d.pre_proof, $d.trace_root) OR $d.pre_proof.index != $k - 1) bounce('bad pre proof');
+			}
+			if (!$in($d.post_wit, $d.post_proof, $d.trace_root) OR $d.post_proof.index != $k) bounce('bad post proof');
+		};
+		// Row $pfx in tree $root: the proven member leaf, '' for a proven
+		// absence (adjacent pair around the prefix), false otherwise.
+		$get = ($o, $pfx, $root) => {
+			if (typeof($o) != 'object') return false;
+			if ($o.leaf)
+				return ($in($o.leaf, $o.proof, $root) AND starts_with($o.leaf, $pfx)) ? $o.leaf : false;
+			return ($in($o.left, $o.left_proof, $root) AND $in($o.right, $o.right_proof, $root)
+				AND $o.right_proof.index == $o.left_proof.index + 1
+				AND $o.left < $pfx AND $pfx < $o.right AND !starts_with($o.right, $pfx)) ? '' : false;
+		};
+		// First field after the prefix ('0' for an absent row).
+		$fld = ($l, $pfx) => {
+			if ($l == '') return '0';
+			$t = substring($l, length($pfx));
+			$i = index_of($t, ':');
+			return $i < 0 ? $t : substring($t, 0, $i);
+		};
+		// Exact decimal-string math (non-negative integers, <= 26 digits).
+		// $dig: canonical decimal of any length ($lt compares those);
+		// $num: one $add/$sub may take (<= 26 digits).
+		$dig = ($s) => typeof($s) == 'string' AND length($s) >= 1
+			AND ($s == '0' OR !starts_with($s, '0'))
+			AND index_of($s, '.') < 0 AND index_of($s, 'e') < 0 AND index_of($s, 'E') < 0
+			AND index_of($s, '-') < 0 AND index_of($s, '+') < 0;
+		$num = ($s) => $dig($s) AND length($s) <= 26;
+		$hi = ($a) => length($a) > 13 ? 0 + substring($a, 0, length($a) - 13) : 0;
+		$lo = ($a) => 0 + substring($a, length($a) > 13 ? length($a) - 13 : 0);
+		$fmt = ($x, $y) => {
+			$p = '0000000000000' || $y;
+			return $x > 0 ? $x || substring($p, length($p) - 13) : $y || '';
+		};
+		$add = ($a, $b) => {
+			$l = $lo($a) + $lo($b);
+			$c = $l >= 10000000000000 ? 1 : 0;
+			return $fmt($hi($a) + $hi($b) + $c, $l - $c * 10000000000000);
+		};
+		// $a >= $b required ($lt first).
+		$sub = ($a, $b) => {
+			$l = $lo($a) - $lo($b);
+			$c = $l < 0 ? 1 : 0;
+			return $fmt($hi($a) - $hi($b) - $c, $l + $c * 10000000000000);
+		};
+		$lt = ($a, $b) => length($a) < length($b) OR (length($a) == length($b) AND $a < $b);
+		// ---- end shared risk getters ----
+		// ---- shared chunk getters (borrow, repay, lpin, lpout AAs) ----
+		// Big decimals as 8 little-endian 7-digit chunks (up to 56
+		// digits): every chunk product stays below 1e14, inside Oscript's
+		// 15 significant digits.
+		// $arr: a decimal below 1e28 (4 chunks; chunks 4..7 are 0).
+		$arr = ($s) => {
+			$z = '0000000000000000000000000000' || $s;
+			$n = length($z);
+			return [0 + substring($z, $n - 7, 7), 0 + substring($z, $n - 14, 7), 0 + substring($z, $n - 21, 7), 0 + substring($z, $n - 28, 7), 0, 0, 0, 0];
+		};
+		// $str: chunks back to a canonical decimal string.
+		$str = ($a) => {
+			$t = $a[7] > 0 ? 7 : ($a[6] > 0 ? 6 : ($a[5] > 0 ? 5 : ($a[4] > 0 ? 4 : ($a[3] > 0 ? 3 : ($a[2] > 0 ? 2 : ($a[1] > 0 ? 1 : 0))))));
+			$f = substring(($a[6] + 10000000) || '', 1) || substring(($a[5] + 10000000) || '', 1) || substring(($a[4] + 10000000) || '', 1)
+				|| substring(($a[3] + 10000000) || '', 1) || substring(($a[2] + 10000000) || '', 1) || substring(($a[1] + 10000000) || '', 1)
+				|| substring(($a[0] + 10000000) || '', 1);
+			return $a[$t] || substring($f, 49 - 7 * $t);
+		};
+		// $lta: chunks $a < chunks $b.
+		$lta = ($a, $b) => $a[7] != $b[7] ? $a[7] < $b[7] : ($a[6] != $b[6] ? $a[6] < $b[6] : ($a[5] != $b[5] ? $a[5] < $b[5]
+			: ($a[4] != $b[4] ? $a[4] < $b[4] : ($a[3] != $b[3] ? $a[3] < $b[3] : ($a[2] != $b[2] ? $a[2] < $b[2]
+			: ($a[1] != $b[1] ? $a[1] < $b[1] : $a[0] < $b[0]))))));
+		// chunks x $f (0 <= $f < 1e7); the result must fit 56 digits.
+		$mulsm = ($a, $f) => {
+			$q0 = $a[0] * $f;
+			$q1 = $a[1] * $f + floor($q0 / 10000000);
+			$q2 = $a[2] * $f + floor($q1 / 10000000);
+			$q3 = $a[3] * $f + floor($q2 / 10000000);
+			$q4 = $a[4] * $f + floor($q3 / 10000000);
+			$q5 = $a[5] * $f + floor($q4 / 10000000);
+			$q6 = $a[6] * $f + floor($q5 / 10000000);
+			$q7 = $a[7] * $f + floor($q6 / 10000000);
+			return [$q0 % 10000000, $q1 % 10000000, $q2 % 10000000, $q3 % 10000000, $q4 % 10000000, $q5 % 10000000, $q6 % 10000000, $q7 % 10000000];
+		};
+		// chunks x chunks, both below 1e28 (chunks 4..7 zero).
+		$mul = ($a, $b) => {
+			$s0 = $a[0] * $b[0];
+			$s1 = $a[0] * $b[1] + $a[1] * $b[0] + floor($s0 / 10000000);
+			$s2 = $a[0] * $b[2] + $a[1] * $b[1] + $a[2] * $b[0] + floor($s1 / 10000000);
+			$s3 = $a[0] * $b[3] + $a[1] * $b[2] + $a[2] * $b[1] + $a[3] * $b[0] + floor($s2 / 10000000);
+			$s4 = $a[1] * $b[3] + $a[2] * $b[2] + $a[3] * $b[1] + floor($s3 / 10000000);
+			$s5 = $a[2] * $b[3] + $a[3] * $b[2] + floor($s4 / 10000000);
+			$s6 = $a[3] * $b[3] + floor($s5 / 10000000);
+			return [$s0 % 10000000, $s1 % 10000000, $s2 % 10000000, $s3 % 10000000, $s4 % 10000000, $s5 % 10000000, $s6 % 10000000, floor($s6 / 10000000)];
+		};
+		$adda = ($a, $b) => {
+			$t0 = $a[0] + $b[0];
+			$t1 = $a[1] + $b[1] + floor($t0 / 10000000);
+			$t2 = $a[2] + $b[2] + floor($t1 / 10000000);
+			$t3 = $a[3] + $b[3] + floor($t2 / 10000000);
+			$t4 = $a[4] + $b[4] + floor($t3 / 10000000);
+			$t5 = $a[5] + $b[5] + floor($t4 / 10000000);
+			$t6 = $a[6] + $b[6] + floor($t5 / 10000000);
+			$t7 = $a[7] + $b[7] + floor($t6 / 10000000);
+			return [$t0 % 10000000, $t1 % 10000000, $t2 % 10000000, $t3 % 10000000, $t4 % 10000000, $t5 % 10000000, $t6 % 10000000, $t7 % 10000000];
+		};
+		// ---- end shared chunk getters ----
+		// floor(amount × px / 10^(2 + dec)): the USD value (USD_SCALE)
+		// of amount units at px (PRICE_SCALE), amount and px below 1e28.
+		$val = ($a, $p, $dec) => {
+			$v = $str($mul($arr($a), $arr($p)));
+			$t = 2 + $dec;
+			return length($v) > $t ? substring($v, 0, length($v) - $t) : '0';
+		};
+	}",
+	messages: {
+		cases: [
+			{
+				if: "{trigger.data.health}",
+				init: "{
+					$d = trigger.data;
+					$c = trigger.address;
+					$hl = $d.health;
+					if (typeof($hl) != 'string' OR length($hl) != 32 OR !is_valid_address($hl)) bounce('bad health');
+					$wit = var[$hl]['w_' || $c];
+					$n = var[$hl]['n_' || $c];
+					$acct = var[$hl]['a_' || $c];
+					if (!$wit OR var[$hl]['f_' || $c] != 1) bounce('no claim');
+					$L = $d.leaf;
+					$P = 'bal:' || $acct || ':';
+					if (!$in($L, $d.proof, $wit) OR $d.proof.index != $n OR !starts_with($L, $P)) bounce('bad row');
+					$f = split(substring($L, length($P)), ':');
+					$asset = $f[0];
+					$xp = 'px:' || $asset || ':';
+					$pxl = $get($d.px, $xp, $wit);
+					$al = $get($d.ast, 'ast:' || $asset || ':', $wit);
+					if (typeof($pxl) == 'boolean' OR typeof($al) == 'boolean')
+						bounce('bad leaf proof');
+					$neg = starts_with($f[1], '-');
+					$amt = $neg ? substring($f[1], 1) : $f[1];
+					if (!$num($amt)) bounce('out of range');
+					$px = $fld($pxl, $xp);
+					$priced = $pxl != '' AND $px != '0' AND !starts_with($px, '-');
+					$ag = split($al == '' ? 'ast:x:0:0' : $al, ':');
+					if ($priced AND $amt != '0' AND (!$num($px) OR length($amt) + length($px) > 30)) bounce('out of range');
+					$v = ($priced AND $amt != '0') ? $val($amt, $px, 0 + $ag[2]) : '0';
+					$cw = (!$neg AND $al != '') ? $str($mulsm($arr($v), 0 + $ag[3])) : '0';
+					$ct = length($cw) > 4 ? substring($cw, 0, length($cw) - 4) : '0';
+					$lt1 = $neg ? $v : '0';
+					$unp = $neg AND !$priced;
+					$net = false;
+					if (trigger.output[[asset=base]] < 20000) bounce('need fee');
+				}",
+				messages: [
+					{
+						app: "payment",
+						payload: {
+							asset: "base",
+							outputs: [
+								{
+									address: "{$hl}",
+									amount: 10000
+								}
+							]
+						}
+					},
+					{
+						app: "data",
+						payload: {
+							term: 1,
+							challenger: "{$c}",
+							n: "{$n}",
+							ct: "{$ct}",
+							lt: "{$lt1}",
+							unp: "{$unp ? 1 : 0}",
+							net: "{$net ? 1 : 0}"
+						}
+					}
+				]
+			}
+		]
+	}
+}

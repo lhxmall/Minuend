@@ -2738,6 +2738,9 @@ mod tests {
             "minuend_dispute_repay.aa",
             "minuend_dispute_lpin.aa",
             "minuend_dispute_lpout.aa",
+            "minuend_dispute_health.aa",
+            "minuend_dispute_hbal.aa",
+            "minuend_dispute_hloan.aa",
         ] {
             // (crates/minuend-watch RISK_AA_FILES)
             let risk = std::fs::read_to_string(format!(

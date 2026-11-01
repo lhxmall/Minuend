@@ -16,7 +16,9 @@ use minuend_state::obyte_merkle;
 pub struct BuiltProof {
     /// Dispute predicate name (`deposit`, `withdraw`, `reject`, `omit` go
     /// to minuend_dispute.aa; the risk predicates in
-    /// [`crate::prove_risk::RISK_PREDS`] go to minuend_dispute_risk.aa).
+    /// [`crate::prove_risk::RISK_PREDS`] go to minuend_dispute_risk.aa;
+    /// `health` is a walk: `data = {open, steps}`, see
+    /// [`crate::prove_health`]).
     pub pred: String,
     /// Exact `trigger.data` supplement (merged with `height`/`pred` by the
     /// poster): `k`, `op`, proofs, leaves, roots the AA stale-checks.
@@ -80,6 +82,11 @@ pub fn build_proof(
                 return Some(p);
             }
         } else if let Some(p) = crate::prove_risk::risk_proof(batch, k, &op, &pre_leaves) {
+            return Some(p);
+        }
+        // F4: the op's own books add up, but it left its account
+        // unhealthy (walked over the posted post tree).
+        if let Some(p) = crate::prove_health::health_proof(batch, k, &op, &pre_leaves) {
             return Some(p);
         }
     }

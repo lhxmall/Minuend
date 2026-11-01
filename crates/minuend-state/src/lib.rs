@@ -1302,12 +1302,18 @@ pub fn wit_leaves(state: &ChainState) -> Vec<String> {
     leaves.extend(state.venue_wit_leaves());
     leaves.extend(state.trigger_wit_leaves());
     leaves.extend(state.issue_wit_leaves());
+    // Sentinel past every real leaf: a predicate that walks a block of
+    // rows (the F4/F5 health walk) always finds a leaf after the block.
+    leaves.push(WIT_END_LEAF.to_string());
     leaves.sort();
     if leaves.is_empty() {
         leaves.push(minuend_types::WIT_EMPTY_ELEMENT.to_string());
     }
     leaves
 }
+/// Last leaf of every witness tree (sorts after every row prefix).
+pub const WIT_END_LEAF: &str = "zz:end";
+
 /// Witness root after the current state (Obyte-merkle domain).
 pub fn wit_root(state: &ChainState) -> String {
     obyte_merkle::root(&wit_leaves(state))
