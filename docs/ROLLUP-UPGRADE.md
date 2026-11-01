@@ -1,7 +1,7 @@
 # MINUEND 结算层：现在（统一账户）与以后升级
 
 > 状态：**§2「现在」已实现**（rollup + 两个 dispute 槽 + vault；第二槽是统一账户的
-> 风险 AA 和它的子 AA，共 14 个 AA；`CHAIN_ID=minuend-v2`）。原生订单簿和成交谓词
+> 风险 AA 和它的子 AA，共 15 个 AA；`CHAIN_ID=minuend-v2`）。原生订单簿和成交谓词
 > （P-escrow、P-fill-math、P-ghost、P-skip）已在统一账户改造中删除，下文涉及它们
 > 的段落只作历史背景。
 > 精确规则见 [MECHANISMS.md](MECHANISMS.md) §10–11。主网部署脚本

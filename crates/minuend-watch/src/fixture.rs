@@ -1038,6 +1038,9 @@ pub fn big_health_scenarios() -> Vec<Scenario> {
 fn exec_key() -> [u8; 32] {
     [7u8; 32]
 }
+fn exec2_key() -> [u8; 32] {
+    [8u8; 32]
+}
 
 /// Intent size of [`venue_chain`]: 19 digits (u64; fills move an i64
 /// position), past Oscript's 15 significant digits.
@@ -1091,8 +1094,53 @@ pub fn venue_chain() -> Chain {
     assert!(!c.run(report(2, 1, 1, px), &ex));
     assert!(!c.run(report(1, 9, 1, px), &ex));
     assert!(c.run(report(1, 1, 0, 0), &ex));
+    // k 9-13: a second executor takes over al's venue-1 account once the
+    // first is unbonding, selling 1000 of the long (a takeover while the
+    // first is active is rejected).
+    let ex2 = exec2_key();
+    let a_ex2 = acct_of(&ex2);
+    c.deposit(&ex2, COLLATERAL_ASSET, bond);
+    assert!(c.run(
+        Op::BondExecutor {
+            account: a_ex2,
+            amount: bond
+        },
+        &ex2
+    ));
+    assert!(c.run(
+        Op::SubmitIntent {
+            account: a_al,
+            id: 2,
+            executor: a_ex2,
+            venue: 1,
+            market: 5,
+            buy: false,
+            qty: 5_000,
+            limit: 1,
+        },
+        &al()
+    ));
+    let takeover = Op::VenueReport {
+        executor: a_ex2,
+        account: a_al,
+        venue: 1,
+        intent: 2,
+        fill_qty: 1_000,
+        fill_px: px,
+        equity: 7,
+        mm: 0,
+    };
+    assert!(
+        !c.run(takeover.clone(), &ex2),
+        "first executor still active"
+    );
+    assert!(c.run(Op::UnbondExecutor { account: a_ex }, &ex));
+    assert!(c.run(takeover, &ex2));
     c
 }
+
+/// Index of the honest takeover report in [`venue_chain`].
+pub const VENUE_TAKEOVER_K: usize = 14;
 
 /// F6 scenarios: the honest fill and the honest refresh bounce; each
 /// rejected report relabelled applied (fill one past the room at 19
@@ -1180,6 +1228,62 @@ pub fn venue_scenarios() -> Vec<Scenario> {
         ));
     }
     {
+        // F6 takeover/position (minuend_dispute_vpos.aa): the fill's
+        // position row books one unit less than the fill.
+        let mut liar = b.clone();
+        let (_, pos) =
+            prove_risk::vpost_more_pfxs(&b.ops[3], &row_leaf_full(&b, 2, &int), "").unwrap();
+        let tail = row(&liar, 3, &pos);
+        let short = (tail.parse::<u128>().unwrap() - 1).to_string();
+        tamper_row(&mut liar, 3, &pos, &short);
+        let p = proven(&c, &liar);
+        assert_eq!((p.pred.as_str(), p.data["k"].as_u64()), ("vpos", Some(3)));
+        out.push(Scenario::new(
+            "F6 position row one unit short of the fill",
+            &liar,
+            p,
+            true,
+        ));
+    }
+    {
+        // Takeover: honest once the first executor is unbonding (sell
+        // 1000 from the long); the posted pre state showing the first
+        // executor still active makes the same takeover fraud.
+        let k = VENUE_TAKEOVER_K;
+        assert!(b.ops[k].starts_with("vr:"), "{}", b.ops[k]);
+        let vpos = |b: &Batch, k: usize| {
+            prove_risk::vpos_claim(b, k, &b.ops[k], &b.leaf_trace[k - 1]).expect("vpos claim")
+        };
+        out.push(Scenario::new(
+            "F6 honest takeover from an unbonding executor",
+            &b,
+            vpos(&b, k),
+            false,
+        ));
+        out.push(Scenario::new(
+            "F6 post honest takeover from an unbonding executor",
+            &b,
+            vpost(&b, k),
+            false,
+        ));
+        let mut liar = b.clone();
+        let bond = row(&liar, k - 1, &vex_of(&exec_key()));
+        tamper_row(
+            &mut liar,
+            k - 1,
+            &vex_of(&exec_key()),
+            &format!("{}:0", f0_of(&bond)),
+        );
+        let p = vpos(&liar, k);
+        assert_eq!(aa_verdict(&p.pred, &p.data), Some(true));
+        out.push(Scenario::new(
+            "F6 takeover from an active executor",
+            &liar,
+            p,
+            true,
+        ));
+    }
+    {
         // The posted pre state of k=3 shows the executor unbonding.
         let mut liar = b.clone();
         let bond = row(&liar, 2, &vex);
@@ -1193,6 +1297,19 @@ pub fn venue_scenarios() -> Vec<Scenario> {
         ));
     }
     out
+}
+
+fn vex_of(key: &[u8; 32]) -> String {
+    format!("vex:{}:", hex::encode(acct_of(key).0))
+}
+
+/// The full `pfx` row at trace step `k`.
+fn row_leaf_full(b: &Batch, k: usize, pfx: &str) -> String {
+    b.leaf_trace[k]
+        .iter()
+        .find(|l| l.starts_with(pfx))
+        .expect("row")
+        .clone()
 }
 
 fn f0_of(s: &str) -> &str {
@@ -1419,13 +1536,34 @@ pub fn aa_verdict_at(pred: &str, d: &Value, h: u64) -> Option<bool> {
                 return Some(false);
             };
             let (pre_wit, post_wit) = (d["pre_wit"].as_str()?, d["post_wit"].as_str()?);
-            vpost_is_fraud(
-                op,
-                &aa_get(&d["int0"], &int, pre_wit)?,
-                &aa_get(&d["vex0"], &vex, pre_wit)?,
-                &aa_get(&d["int1"], &int, post_wit)?,
-                &aa_get(&d["ven1"], &ven, post_wit)?,
-            )
+            let w = prove_risk::VpostRows {
+                int0: aa_get(&d["int0"], &int, pre_wit)?,
+                vex0: aa_get(&d["vex0"], &vex, pre_wit)?,
+                int1: aa_get(&d["int1"], &int, post_wit)?,
+                ven1: aa_get(&d["ven1"], &ven, post_wit)?,
+                ..Default::default()
+            };
+            vpost_is_fraud(op, &w)
+        }
+        "vpos" => {
+            let op = d["op"].as_str()?;
+            let Some((int, _, ven)) = vpost_pfxs(op) else {
+                return Some(false);
+            };
+            let (pre_wit, post_wit) = (d["pre_wit"].as_str()?, d["post_wit"].as_str()?);
+            let mut w = prove_risk::VpostRows {
+                int0: aa_get(&d["int0"], &int, pre_wit)?,
+                ..Default::default()
+            };
+            if w.int0.is_empty() {
+                return Some(false);
+            }
+            w.ven0 = aa_get(&d["ven0"], &ven, pre_wit)?;
+            let (vexo, pos) = prove_risk::vpost_more_pfxs(op, &w.int0, &w.ven0)?;
+            w.vexo = aa_get(&d["vexo"], &vexo, pre_wit)?;
+            w.pos0 = aa_get(&d["pos0"], &pos, pre_wit)?;
+            w.pos1 = aa_get(&d["pos1"], &pos, post_wit)?;
+            prove_risk::vpos_is_fraud(op, &w)
         }
         "transfer" => {
             let p: Vec<&str> = d["op"].as_str()?.split(':').collect();

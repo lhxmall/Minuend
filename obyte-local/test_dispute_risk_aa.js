@@ -74,6 +74,7 @@ const CHILDREN = {
   health: "RISK_HEALTH_AA_HERE",
   venue: "RISK_VENUE_AA_HERE",
   vpost: "RISK_VPOST_AA_HERE",
+  vpos: "RISK_VPOS_AA_HERE",
 };
 // The health AA (F4/F5 walk) hardcodes its two row AAs, which hash first.
 const ROW_SRC = {

@@ -42,7 +42,7 @@ async function main() {
   // live in minuend_dispute_risk.aa, bound to the rollup's second slot.
   // Predicates of a child risk AA go to that child, which passes the
   // verdict through the risk AA (named in the claim as `risk`).
-  const RISK_PREDS = ["transfer", "supply", "borrow", "repay", "lpin", "lpout", "venue", "vpost"];
+  const RISK_PREDS = ["transfer", "supply", "borrow", "repay", "lpin", "lpout", "venue", "vpost", "vpos"];
   const RISK_CHILD_KEYS = {
     supply: "dispute_supply_aa_address",
     borrow: "dispute_borrow_aa_address",
@@ -51,6 +51,7 @@ async function main() {
     lpout: "dispute_lpout_aa_address",
     venue: "dispute_venue_aa_address",
     vpost: "dispute_vpost_aa_address",
+    vpos: "dispute_vpos_aa_address",
   };
   // F4/F5 'health' is a walk ({open, steps}, crates/minuend-watch/src/
   // prove_health.rs): open and the ven:/closing rows go to the health AA,

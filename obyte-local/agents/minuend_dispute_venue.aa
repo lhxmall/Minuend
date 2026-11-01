@@ -6,7 +6,8 @@
 	// 'venue' judges an applied executor report
 	// vr:{exec}:{acct}:{venue}:{intent}:{fill_qty}:{fill_px}:{equity}:{mm}
 	// against the pre-state intent row; the post state of the same step is
-	// judged by minuend_dispute_vpost.aa ('vpost').
+	// judged by minuend_dispute_vpost.aa ('vpost') and
+	// minuend_dispute_vpos.aa ('vpos': takeover rule and position row).
 	//
 	// A proven predicate sends {verdict:'fraud', rollup, height,
 	// challenger} with 20000 bytes to the risk AA named in the trigger

@@ -3,7 +3,7 @@
 // MINUEND AA deployment — Obyte MAINNET (GBYTE collateral).
 //
 // Posts EVERY settlement AA in dependency order (aa_plan.js): the health
-// row AAs, the health AA, the seven risk children, the risk AA (second
+// row AAs, the health AA, the eight risk children, the risk AA (second
 // dispute slot), the first dispute AA, the rollup and the vault; binds
 // both dispute AAs to the rollup, smoke-triggers the vault, and writes
 // obyte-local/deployment.json.
@@ -130,7 +130,7 @@ async function main() {
     dispute_risk_aa_address: posted.risk.address,
     vault_aa_address: posted.vault.address,
     ...Object.fromEntries(
-      ["supply", "borrow", "repay", "lpin", "lpout", "venue", "vpost", "health", "hbal", "hloan"].map((n) => [`dispute_${n}_aa_address`, posted[n].address])
+      ["supply", "borrow", "repay", "lpin", "lpout", "venue", "vpost", "vpos", "health", "hbal", "hloan"].map((n) => [`dispute_${n}_aa_address`, posted[n].address])
     ),
     perp_asset_id: PERP_ASSET_ID,
     chain_id: CHAIN_ID,

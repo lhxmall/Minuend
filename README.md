@@ -31,7 +31,7 @@ cd obyte-local && node aa_plan.js --check        # resolve every AA address (nee
 cd obyte-local && node test_settlement_aa.js     # rollup + dispute lifecycle (Linux)
 cd obyte-local && node test_vault_withdraw_aa.js # vault: multi-asset, native mirrors
 cd obyte-local && node test_dispute_risk_aa.js   # risk predicates F1–F6
-cd obyte-local && node deploy_mainnet.js         # deploy all 14 AAs (needs MINUEND_DEPLOY_MNEMONIC, PERP_ASSET_ID)
+cd obyte-local && node deploy_mainnet.js         # deploy all 15 AAs (needs MINUEND_DEPLOY_MNEMONIC, PERP_ASSET_ID)
 ```
 
 ## Architecture
@@ -57,8 +57,8 @@ cd obyte-local && node deploy_mainnet.js         # deploy all 14 AAs (needs MINU
                     │ rollup   submit / finalize / verdict / pool      │
                     │ dispute  deposit, withdraw, reject predicates    │
                     │ risk     F1–F6 (+ supply, borrow, repay, lpin,   │
-                    │          lpout, venue, vpost, health, hbal,      │
-                    │          hloan children)                         │
+                    │          lpout, venue, vpost, vpos, health,      │
+                    │          hbal, hloan children)                   │
                     │ vault    custody: deposit / proof-gated withdraw │
                     │          / Obyte mirrors of native assets        │
                     └──────────────────────────────────────────────────┘
@@ -170,7 +170,8 @@ Twelve AAs, all resolved and posted by `obyte-local/aa_plan.js`:
    (`supply`), F3 lending bookkeeping (`borrow`, `repay`, `lpin`, `lpout`),
    F4 health/haircut and F5 missed liquidation (`health`, a multi-trigger
    walk over the account's rows via `hbal`/`hloan`), F6 venue report vs the
-   signed intent (`venue`) and the report's post state (`vpost`). All large numbers are compared as strings in 13-digit or
+   signed intent (`venue`), the report's post state (`vpost`) and the
+   takeover rule and position row (`vpos`). All large numbers are compared as strings in 13-digit or
    7-digit chunks (Oscript numbers carry 15 significant digits).
 4. **vault** — custody only, no owner key: deposits of table assets
    (`{deposit:1, asset}`), proof-gated withdrawals (`amount + wd_ ≤ W`),
@@ -187,7 +188,7 @@ obyte-local/
   agents/minuend_rollup.aa      assertion chain, pool, finalize, verdicts
   agents/minuend_dispute.aa     deposit / withdraw / reject predicates
   agents/minuend_dispute_risk.aa  F1, F6 + router for the risk children
-  agents/minuend_dispute_*.aa   supply, borrow, repay, lpin, lpout, venue, vpost, health, hbal, hloan
+  agents/minuend_dispute_*.aa   supply, borrow, repay, lpin, lpout, venue, vpost, vpos, health, hbal, hloan
   agents/minuend_vault.aa       custody + native mirrors
   aa_plan.js                    which AA hardcodes which address
   deploy_mainnet.js / deploy_testnet.js  deploy all AAs and bind both dispute slots
@@ -212,10 +213,11 @@ docs/PROTOCOL.md / MECHANISMS.md / ROLLUP-UPGRADE.md
    price was used, not that it was right; a colluding bond majority can
    bias the median between slashes.
 3. **Executor state in F6.** F6 judges a report against its intent
-   (`venue`) and checks the step's post state (`vpost`: executor still
-   bonded, intent `filled` advanced, venue row equity/mm); it does not yet
-   judge the executor-takeover rule on a venue account or the `vpos:`
-   position rows (see the known-issues list in the project tracker).
+   (`venue`), the step's post state (`vpost`: executor still bonded,
+   intent `filled` advanced, venue row equity/mm) and the takeover rule and
+   position row (`vpos`); it does not judge the per-account caps (4 venue
+   accounts, 16 positions) (see the known-issues list in the project
+   tracker).
 4. **AA budgets are tight.** Several risk AAs sit close to the 2000-op
    limit; every change re-runs `tools/check_aa_complexity.js`.
 5. **Order is UnitId-lexicographic**, hence grindable; orphan eviction can

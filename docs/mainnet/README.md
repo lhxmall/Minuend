@@ -2,7 +2,7 @@
 
 > **Also pre-unified-account.** Since 2026-11 Minuend is a unified-account
 > chain: the order book, fills, isolated margin, funding (doc 06) and the
-> fill predicates are gone, and the settlement layer has 14 AAs (rollup,
+> fill predicates are gone, and the settlement layer has 15 AAs (rollup,
 > two dispute slots — the second is the risk AA with its children — and a
 > multi-asset vault). See the top-level README and docs/PROTOCOL.md for the
 > current design.
