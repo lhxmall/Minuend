@@ -21,6 +21,7 @@
 
 use crate::{ChainState, StateError};
 use minuend_types::{AccountId, AssetId, Height, Usd};
+use std::collections::BTreeMap;
 
 /// Fixed-point scale of `Pool::rate` (interest per height).
 pub const RATE_SCALE: u128 = 1_000_000_000_000;
@@ -56,6 +57,16 @@ pub struct Loan {
     pub debt: u128,
     /// Height of the last touch.
     pub since: Height,
+}
+
+/// One loan's end-of-height change (H15): debt before (`d0`), debt
+/// after (`d1`, 0 when repaid in full) and the units it paid into the
+/// pool's cash (`paid` = owed at h − d1, interest settled to h).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PoolFlow {
+    pub d0: u128,
+    pub d1: u128,
+    pub paid: u128,
 }
 
 /// Interest accrued on `debt` at `rate` over `dh` heights (floor,
@@ -346,6 +357,69 @@ impl ChainState {
         self.pools.insert(asset, pool);
         self.write_loan(who, asset, loan);
         Ok(())
+    }
+
+    /// End of height (H15): record what the hooks did to every loan
+    /// (`before` = the loans after the last unit, interest settled at
+    /// `self.height`). Replaces the previous height's record.
+    pub fn record_pool_flows(&mut self, before: &BTreeMap<(AccountId, AssetId), Loan>) {
+        let mut flows = BTreeMap::new();
+        let keys: std::collections::BTreeSet<(AccountId, AssetId)> =
+            before.keys().chain(self.loans.keys()).copied().collect();
+        for (who, asset) in keys {
+            let (b, a) = (before.get(&(who, asset)), self.loans.get(&(who, asset)));
+            if b == a {
+                continue;
+            }
+            let d0 = b.map_or(0, |l| l.debt);
+            let d1 = a.map_or(0, |l| l.debt);
+            let rate = self.pools.get(&asset).map_or(0, |p| p.rate);
+            let owed = b.map_or(0, |l| {
+                l.debt
+                    .saturating_add(accrued(l.debt, rate, self.height.saturating_sub(l.since)))
+            });
+            flows.insert(
+                (asset, who),
+                PoolFlow {
+                    d0,
+                    d1,
+                    paid: owed.saturating_sub(d1),
+                },
+            );
+        }
+        self.pool_flows = flows;
+    }
+
+    /// `pf:{asset}:{acct_hex}:{d0}:{d1}:{paid}:{S0}:{S1}:{SP}` per loan
+    /// the last end-of-height step changed (H15), where S0/S1/SP are the
+    /// running sums of d0/d1/paid over the asset's rows in account order
+    /// (the leaf order). The last row of an asset carries the totals: the
+    /// pool's cash grew by SP and its lent by S1 − S0.
+    pub fn pool_flow_leaves(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut cur: Option<AssetId> = None;
+        let (mut s0, mut s1, mut sp) = (0u128, 0u128, 0u128);
+        for ((asset, who), f) in &self.pool_flows {
+            if cur != Some(*asset) {
+                cur = Some(*asset);
+                (s0, s1, sp) = (0, 0, 0);
+            }
+            s0 = s0.saturating_add(f.d0);
+            s1 = s1.saturating_add(f.d1);
+            sp = sp.saturating_add(f.paid);
+            out.push(format!(
+                "pf:{}:{}:{}:{}:{}:{}:{}:{}",
+                asset.0,
+                hex::encode(who.0),
+                f.d0,
+                f.d1,
+                f.paid,
+                s0,
+                s1,
+                sp
+            ));
+        }
+        out
     }
 
     /// Witness strings for the lending books (also hashed into the

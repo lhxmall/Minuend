@@ -12,6 +12,7 @@ pub mod deposit_verify;
 pub mod endval;
 pub mod frame;
 pub mod obyte_hash;
+pub mod poolflow;
 pub use minuend_state::obyte_merkle;
 /// Test-only vault payee: matches the `payment_joint` fixture payee
 /// ("B"*32) so evidence fixtures verify without env manipulation
@@ -501,6 +502,8 @@ impl Batch {
             debug_assert!(v.is_none(), "frame: end of height {height} changed {v:?}");
             let v = endval::end_value_violation(&pre_end, &post_leaves, height);
             debug_assert!(v.is_none(), "endval: end of height {height} wrote {v:?}");
+            let v = poolflow::violation(&pre_end, &post_leaves, height);
+            debug_assert!(v.is_none(), "poolflow: end of height {height} booked {v:?}");
         }
         let wit_root = obyte_merkle::root(&post_leaves);
         let wit_count = post_leaves.len() as u32;

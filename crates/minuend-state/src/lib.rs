@@ -136,6 +136,12 @@ pub struct ChainState {
     // -----------------------------------------------------------------------
     /// Issued supply per native asset (E5), see `issue.rs`.
     pub native_supply: BTreeMap<AssetId, u128>,
+    /// What the last end-of-height step did to each loan (H15), per
+    /// (asset, borrower): committed as `pf:` witness rows so the pool's
+    /// cash and lent change is a chained sum a predicate can check one
+    /// row at a time (see `lending.rs`, `pool_flow_leaves`).
+    #[serde(default)]
+    pub pool_flows: BTreeMap<(AssetId, AccountId), crate::lending::PoolFlow>,
 }
 
 /// An open governance proposal. `deadline_seq` and the quorum denominator
@@ -271,6 +277,7 @@ impl ChainState {
             trigger_cursor: None,
             trigger_stats: TriggerStats::default(),
             native_supply: BTreeMap::new(),
+            pool_flows: BTreeMap::new(),
         }
     }
     /// General window prune (new path, activation-gated). Legacy wrappers below.
@@ -1326,6 +1333,7 @@ pub fn wit_leaves(state: &ChainState) -> Vec<String> {
         ));
     }
     leaves.extend(state.lending_wit_leaves());
+    leaves.extend(state.pool_flow_leaves());
     leaves.extend(state.venue_wit_leaves());
     leaves.extend(state.trigger_wit_leaves());
     leaves.extend(state.issue_wit_leaves());

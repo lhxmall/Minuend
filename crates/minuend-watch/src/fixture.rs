@@ -154,7 +154,15 @@ impl Scenario {
     fn new(name: &str, b: &Batch, p: BuiltProof, verdict: bool) -> Self {
         let height = matches!(
             p.pred.as_str(),
-            "borrow" | "repay" | "health" | "fend" | "eval" | "eint"
+            "borrow"
+                | "repay"
+                | "health"
+                | "fend"
+                | "eval"
+                | "eint"
+                | "pflow"
+                | "pfchain"
+                | "pfsum"
         )
         .then_some(b.checkpoint.height);
         Self {
@@ -827,6 +835,171 @@ pub fn end_chain() -> Chain {
     c.deposit(&carol(), a0, 7);
     c.deposit(&carol(), a0, 8);
     c
+}
+
+/// [`end_chain`] with a second borrower: bob also holds 1000 and borrows
+/// 800 at height 1; 41 empty heights, so the batch is at height 43 (after
+/// the F5 scenarios at 42, before the big lending ones at 44), and the
+/// end-of-height pass nets BOTH loans: two adjacent pf:0: rows.
+pub fn pf2_chain() -> Chain {
+    let mut c = Chain::new();
+    c.eng
+        .state
+        .prices
+        .insert(COLLATERAL_ASSET, minuend_types::PRICE_SCALE as i64);
+    let (a_al, a_bob, a_carol) = (acct_of(&al()), acct_of(&bob()), acct_of(&carol()));
+    let a0 = COLLATERAL_ASSET;
+    c.deposit(&al(), a0, 1_000_000_000);
+    c.deposit(&bob(), a0, 1_000_000_000);
+    c.deposit(&carol(), a0, 5_000_000_000);
+    let mut ops = vec![
+        (
+            Op::CreatePool {
+                creator: a_carol,
+                asset: a0,
+                rate: 1_000_000,
+            },
+            carol(),
+        ),
+        (
+            Op::PoolDeposit {
+                account: a_carol,
+                asset: a0,
+                amount: 3_000_000_000,
+            },
+            carol(),
+        ),
+    ];
+    for (who, key) in [(a_al, al()), (a_bob, bob())] {
+        ops.push((
+            Op::SetCreditLimit {
+                manager: a_carol,
+                asset: a0,
+                borrower: who,
+                limit: 1_000_000_000,
+            },
+            carol(),
+        ));
+        ops.push((
+            Op::Borrow {
+                account: who,
+                asset: a0,
+                amount: 800_000_000,
+            },
+            key,
+        ));
+    }
+    for (op, who) in ops {
+        assert!(c.run(op, &who));
+    }
+    c.seal(41);
+    for e in [&mut c.eng, &mut c.base] {
+        e.state.assets.get_mut(&a0).unwrap().haircut_bps = 6_000;
+    }
+    c.deposit(&carol(), a0, 7);
+    c.deposit(&carol(), a0, 8);
+    c
+}
+
+/// H15 on [`pf2_chain`] (height 43, two netted loans): both rows (the
+/// second one chained to the first) and the last row bounce; the second
+/// row's sums restarted (and the pool booked with only the second
+/// payment) is a verdict on that row.
+pub fn pflow2_scenarios() -> Vec<Scenario> {
+    use crate::prove_frame::pflow_claim;
+    use minuend_settle::poolflow::{violation, PfClaim};
+    let c = pf2_chain();
+    let b = c.batch();
+    let h = b.checkpoint.height;
+    assert_eq!(h, 43);
+    assert!(
+        build_proof(&b, &mut c.replay(), &[], 0).is_none(),
+        "honest pf2 batch"
+    );
+    let n = b.ops.len();
+    let last = b.leaf_trace[n - 1].clone();
+    let end = b.end_leaves.clone();
+    let rows = pf_rows(&end, "0");
+    assert_eq!(rows.len(), 2, "both loans netted");
+    let at: Vec<usize> = end
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l.starts_with("pf:0:"))
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(at[1], at[0] + 1, "adjacent rows");
+    let mut out = vec![
+        Scenario::new(
+            "H15 honest first of two pool-flow rows",
+            &b,
+            pflow_claim(&b, &PfClaim::Row(at[0])).unwrap(),
+            false,
+        ),
+        Scenario::new(
+            "H15 honest second pool-flow row",
+            &b,
+            pflow_claim(&b, &PfClaim::Row(at[1])).unwrap(),
+            false,
+        ),
+        Scenario::new(
+            "H15 honest first row's sums",
+            &b,
+            pflow_claim(&b, &PfClaim::Chain(at[0])).unwrap(),
+            false,
+        ),
+        Scenario::new(
+            "H15 honest second row's sums (chained)",
+            &b,
+            pflow_claim(&b, &PfClaim::Chain(at[1])).unwrap(),
+            false,
+        ),
+        Scenario::new(
+            "H15 honest last of two rows against the pool",
+            &b,
+            pflow_claim(&b, &PfClaim::Last(at[1])).unwrap(),
+            false,
+        ),
+    ];
+    let pk = "pool:0:";
+    let p = minuend_settle::frame::row_of(&end, pk).to_string();
+    let f: Vec<&str> = p[pk.len()..].split(':').collect();
+    let (cash1, lent1): (u128, u128) = (f[0].parse().unwrap(), f[1].parse().unwrap());
+    let mut liar = b.clone();
+    let (r0, r1) = (rows[0].1, rows[1].1);
+    liar.end_leaves
+        .retain(|l| !l.starts_with("pf:0:") && !l.starts_with(pk));
+    liar.end_leaves.push(format!(
+        "{pk}{}:{}:{}",
+        cash1 - r0[2],
+        lent1 + r0[0] - r0[1],
+        f[2..].join(":")
+    ));
+    liar.end_leaves.push(format!(
+        "pf:0:{}:{}:{}:{}:{}:{}:{}",
+        rows[0].0, r0[0], r0[1], r0[2], r0[0], r0[1], r0[2]
+    ));
+    liar.end_leaves.push(format!(
+        "pf:0:{}:{}:{}:{}:{}:{}:{}",
+        rows[1].0, r1[0], r1[1], r1[2], r1[0], r1[1], r1[2]
+    ));
+    liar.end_leaves.sort();
+    liar.checkpoint.wit_root = obyte_merkle::root(&liar.end_leaves);
+    liar.checkpoint.wit_count = liar.end_leaves.len() as u32;
+    assert!(minuend_settle::frame::end_violation(&last, &liar.end_leaves, h).is_none());
+    assert!(minuend_settle::endval::end_value_violation(&last, &liar.end_leaves, h).is_none());
+    assert_eq!(
+        violation(&last, &liar.end_leaves, h),
+        Some(PfClaim::Chain(at[1]))
+    );
+    let pr = build_proof(&liar, &mut c.replay(), &[], 0).expect("pf2 liar");
+    assert_eq!(pr.pred, "pfchain");
+    out.push(Scenario::new(
+        "H15 second row's sums restarted (first payment dropped from the pool)",
+        &liar,
+        pflow_claim(&liar, &PfClaim::Chain(at[1])).unwrap(),
+        true,
+    ));
+    out
 }
 
 /// F5 scenarios at height 42: an end-of-height tree that claims a full
@@ -1579,6 +1752,177 @@ pub fn tamper_leaf(b: &mut Batch, k: usize, key: &str, leaf: String) {
     b.checkpoint.trace_root = obyte_merkle::root(&b.trace);
 }
 
+/// Rows of asset `x` as (account, [d0, d1, paid]) from a leaf list.
+fn pf_rows(leaves: &[String], x: &str) -> Vec<(String, [u128; 3])> {
+    use minuend_settle::poolflow::{pf_fields, pf_key};
+    leaves
+        .iter()
+        .filter_map(|l| {
+            let (lx, a) = pf_key(l)?;
+            let f = pf_fields(l, &format!("pf:{lx}:{a}:"))?;
+            (lx == x).then(|| (a, [f[0], f[1], f[2]]))
+        })
+        .collect()
+}
+
+/// Replace the end tree's pf rows of `x` with `rows` (sums recomputed)
+/// and its pool row's cash / lent with the given values.
+fn set_pf(b: &mut Batch, x: &str, rows: &[(String, [u128; 3])], cash: u128, lent: u128) {
+    let pk = format!("pool:{x}:");
+    let pool = b
+        .end_leaves
+        .iter()
+        .find(|l| l.starts_with(&pk))
+        .expect("pool")
+        .clone();
+    let f: Vec<&str> = pool[pk.len()..].split(':').collect();
+    let pool = format!("{pk}{cash}:{lent}:{}", f[2..].join(":"));
+    let fx = format!("pf:{x}:");
+    b.end_leaves
+        .retain(|l| !l.starts_with(&fx) && !l.starts_with(&pk));
+    b.end_leaves.push(pool);
+    let mut s = [0u128; 3];
+    for (a, r) in rows {
+        for i in 0..3 {
+            s[i] += r[i];
+        }
+        b.end_leaves.push(format!(
+            "pf:{x}:{a}:{}:{}:{}:{}:{}:{}",
+            r[0], r[1], r[2], s[0], s[1], s[2]
+        ));
+    }
+    b.end_leaves.sort();
+    b.checkpoint.wit_root = obyte_merkle::root(&b.end_leaves);
+    b.checkpoint.wit_count = b.end_leaves.len() as u32;
+}
+
+/// H15 scenarios on [`frame_chain`] (judged at [`FRAME_HEIGHT`]): the
+/// netting and the repay trigger change loans of asset 0, so the end tree
+/// carries pf:0: rows. Honest: every row (pflow), the last row against
+/// the pool, and a changed loan's row present (pfsum miss) bounce.
+/// Verdicts the frame and value rules cannot see: pool cash or lent
+/// inflated by 1 (last), a row paying 1 more than its loan with every
+/// sum and the pool following (row), a changed loan's row dropped with
+/// the pool booked without it (miss), the rows dropped with the pool
+/// still moved (none).
+pub fn pflow_scenarios() -> Vec<Scenario> {
+    use crate::prove_frame::pflow_claim;
+    use minuend_settle::endval::end_value_violation;
+    use minuend_settle::poolflow::{violation, PfClaim};
+    let c = frame_chain();
+    let b = c.batch();
+    let h = b.checkpoint.height;
+    let n = b.ops.len();
+    let last = b.leaf_trace[n - 1].clone();
+    let end = b.end_leaves.clone();
+    let rows = pf_rows(&end, "0");
+    assert!(!rows.is_empty(), "the end step repays asset-0 loans");
+    assert_eq!(violation(&last, &end, h), None);
+    let pk = "pool:0:";
+    let pool_nums = |l: &[String]| -> (u128, u128) {
+        let p = minuend_settle::frame::row_of(l, pk);
+        let f: Vec<&str> = p[pk.len()..].split(':').collect();
+        (f[0].parse().unwrap(), f[1].parse().unwrap())
+    };
+    let (cash0, lent0) = pool_nums(&last);
+    let (cash1, lent1) = pool_nums(&end);
+    let mut out = Vec::new();
+    let idx = |l: &[String], a: &str| {
+        l.iter()
+            .position(|x| x.starts_with(&format!("pf:0:{a}:")))
+            .unwrap()
+    };
+    for (a, _) in &rows {
+        out.push(Scenario::new(
+            &format!("H15 honest pool-flow row {}", &a[..6]),
+            &b,
+            pflow_claim(&b, &PfClaim::Row(idx(&end, a))).unwrap(),
+            false,
+        ));
+    }
+    let (al_a, _) = rows.last().unwrap().clone();
+    out.push(Scenario::new(
+        "H15 honest last row against the pool",
+        &b,
+        pflow_claim(&b, &PfClaim::Last(idx(&end, &al_a))).unwrap(),
+        false,
+    ));
+    out.push(Scenario::new(
+        "H15 honest changed loan has its row",
+        &b,
+        pflow_claim(&b, &PfClaim::Miss(rows[0].0.clone(), "0".into())).unwrap(),
+        false,
+    ));
+    let mut lie = |name: &str, want: &dyn Fn(&[String]) -> PfClaim, edit: &dyn Fn(&mut Batch)| {
+        let mut liar = b.clone();
+        edit(&mut liar);
+        assert!(
+            minuend_settle::frame::end_violation(&last, &liar.end_leaves, h).is_none(),
+            "{name}: the frame rule must not see it"
+        );
+        assert!(
+            end_value_violation(&last, &liar.end_leaves, h).is_none(),
+            "{name}: the value rules must not see it"
+        );
+        let w = want(&liar.end_leaves);
+        assert_eq!(
+            violation(&last, &liar.end_leaves, h),
+            Some(w.clone()),
+            "{name}"
+        );
+        let p = build_proof(&liar, &mut c.replay(), &[], 0).expect(name);
+        assert!(p.pred == "pflow" || p.pred == "pfsum", "{name}: {}", p.pred);
+        out.push(Scenario::new(
+            name,
+            &liar,
+            pflow_claim(&liar, &w).unwrap(),
+            true,
+        ));
+    };
+    let last_of = |l: &[String]| {
+        let i = l.iter().rposition(|x| x.starts_with("pf:0:")).unwrap();
+        PfClaim::Last(i)
+    };
+    lie(
+        "H15 pool cash inflated at the end of the height",
+        &last_of,
+        &|x: &mut Batch| set_pf(x, "0", &rows, cash1 + 1, lent1),
+    );
+    lie(
+        "H15 pool lent inflated at the end of the height",
+        &last_of,
+        &|x: &mut Batch| set_pf(x, "0", &rows, cash1, lent1 + 1),
+    );
+    let first = rows[0].0.clone();
+    lie(
+        "H15 pool-flow row pays more than its loan",
+        &|l: &[String]| PfClaim::Row(idx(l, &first)),
+        &|x: &mut Batch| {
+            let mut r = rows.clone();
+            r[0].1[2] += 1;
+            set_pf(x, "0", &r, cash1 + 1, lent1)
+        },
+    );
+    let dropped = rows[0].clone();
+    lie(
+        "H15 changed loan booked without its pool-flow row",
+        &|_: &[String]| PfClaim::Miss(dropped.0.clone(), "0".into()),
+        &|x: &mut Batch| {
+            let r = rows[1..].to_vec();
+            let d = dropped.1;
+            set_pf(x, "0", &r, cash1 - d[2], lent1 + d[0] - d[1])
+        },
+    );
+    if cash1 != cash0 || lent1 != lent0 {
+        lie(
+            "H15 pool moved with no pool-flow rows",
+            &|_: &[String]| PfClaim::None("0".into()),
+            &|x: &mut Batch| set_pf(x, "0", &[], cash1, lent1),
+        );
+    }
+    out
+}
+
 /// H7 scenarios. End of height (judged at [`FRAME_HEIGHT`]): bob credited
 /// with no loan or bond to explain it, and oracle A paid back a bond that
 /// only unlocks at height 266, are verdicts; the second executor's bond
@@ -2203,13 +2547,20 @@ pub fn risk_scenarios() -> Vec<Scenario> {
     all.extend(supply_scenarios());
     all.extend(venue_scenarios());
     all.extend(at_one_height(
-        [eval_scenarios(), trig_scenarios(), frame_scenarios()].concat(),
+        [
+            eval_scenarios(),
+            trig_scenarios(),
+            pflow_scenarios(),
+            frame_scenarios(),
+        ]
+        .concat(),
     ));
     all.extend(gov_scenarios());
     all.extend(cap_scenarios());
     all.extend(lend_scenarios());
     all.extend(health_scenarios());
     all.extend(end_scenarios());
+    all.extend(at_one_height(pflow2_scenarios()));
     all.extend(big_lend_scenarios());
     all.extend(big_health_scenarios());
     all
@@ -2551,6 +2902,68 @@ fn aa_eval(pred: &str, d: &Value, h: u64) -> Option<bool> {
     minuend_settle::endval::eval_is_fraud(key, &pre, &post, h)
 }
 
+/// Mirror of minuend_dispute_pflow.aa / _pfsum.aa (H15).
+fn aa_pflow(pred: &str, d: &Value, h: u64) -> Option<bool> {
+    use minuend_settle::poolflow as pf;
+    let (w0, _) = member(&d["pre_wit"], &d["pre_proof"], d["trace_root"].as_str()?)?;
+    let w1 = d["end_wit"].as_str()?.to_string();
+    let get = |name: &str, pfx: &str, root: &str| aa_get(&d[name], pfx, root);
+    let list = |l: String| if l.is_empty() { vec![] } else { vec![l] };
+    if pred == "pfchain" {
+        let (row, rp) = member(&d["row"]["leaf"], &d["row"]["proof"], &w1)?;
+        let prev = if rp.index > 0 {
+            let (p, pp) = member(&d["prev"]["leaf"], &d["prev"]["proof"], &w1)?;
+            (pp.index + 1 == rp.index).then_some(p)?
+        } else {
+            String::new()
+        };
+        return pf::chain_is_fraud(&row, &prev);
+    }
+    if pred == "pflow" {
+        let (row, _) = member(&d["row"]["leaf"], &d["row"]["proof"], &w1)?;
+        let (x, a) = pf::pf_key(&row)?;
+        let lk = format!("loan:{a}:{x}:");
+        let mut pre = list(get("loan0", &lk, &w0)?);
+        pre.extend(list(get("pool", &format!("pool:{x}:"), &w0)?));
+        pre.sort();
+        let post = list(get("loan1", &lk, &w1)?);
+        return Some(pf::row_is_fraud(&row, &pre, h)? || !pf::post_loan_matches(&row, &post, h));
+    }
+    let key = d["key"].as_str()?;
+    match d["mode"].as_str()? {
+        "miss" => {
+            let p: Vec<&str> = key.split(':').collect();
+            let (a, x) = (*p.get(1)?, *p.get(2)?);
+            let pre = list(get("loan0", key, &w0)?);
+            let mut post = list(get("loan1", key, &w1)?);
+            post.extend(list(get("pf", &format!("pf:{x}:{a}:"), &w1)?));
+            post.sort();
+            Some(pf::miss_is_fraud(a, x, &pre, &post))
+        }
+        mode => {
+            let x = key.strip_prefix("pool:")?.strip_suffix(':')?;
+            let pre = list(get("pool0", key, &w0)?);
+            let post = list(get("pool1", key, &w1)?);
+            if mode == "none" {
+                if !get("pf", &format!("pf:{x}:"), &w1)?.is_empty() {
+                    return None;
+                }
+                return pf::pool_is_fraud(x, "", &pre, &post);
+            }
+            let (row, rp) = member(&d["row"]["leaf"], &d["row"]["proof"], &w1)?;
+            let (nx, np) = member(&d["next"]["leaf"], &d["next"]["proof"], &w1)?;
+            let ok = mode == "last"
+                && pf::pf_key(&row)?.0 == x
+                && np.index == rp.index + 1
+                && !nx.starts_with(&format!("pf:{x}:"));
+            if !ok {
+                return None;
+            }
+            pf::pool_is_fraud(x, &row, &pre, &post)
+        }
+    }
+}
+
 pub fn aa_verdict(pred: &str, d: &Value) -> Option<bool> {
     aa_verdict_at(pred, d, 1)
 }
@@ -2565,6 +2978,9 @@ pub fn aa_verdict_at(pred: &str, d: &Value, h: u64) -> Option<bool> {
     }
     if pred == "eval" || pred == "eint" {
         return aa_eval(pred, d, h);
+    }
+    if pred == "pflow" || pred == "pfchain" || pred == "pfsum" {
+        return aa_pflow(pred, d, h);
     }
     aa_header(d)?;
     match pred {
@@ -2753,7 +3169,10 @@ mod tests {
             // E2E anchors pre wit through the trace, never a previous height.
             if s.data["open"]["mode"] == "op"
                 || (s.data["open"]["mode"].is_null()
-                    && !matches!(s.pred.as_str(), "fend" | "eval" | "eint"))
+                    && !matches!(
+                        s.pred.as_str(),
+                        "fend" | "eval" | "eint" | "pflow" | "pfchain" | "pfsum"
+                    ))
             {
                 let k = s.data["k"].as_u64().or(s.data["open"]["k"].as_u64());
                 assert!(k.unwrap() > 0, "{}", s.name);

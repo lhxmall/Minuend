@@ -79,6 +79,9 @@ const CHILDREN = {
   fend: "RISK_FEND_AA_HERE",
   eval: "RISK_EVAL_AA_HERE",
   eint: "RISK_EINT_AA_HERE",
+  pflow: "RISK_PFLOW_AA_HERE",
+  pfchain: "RISK_PFCHAIN_AA_HERE",
+  pfsum: "RISK_PFSUM_AA_HERE",
 };
 // The health AA (F4/F5 walk) hardcodes its two row AAs, which hash first.
 const ROW_SRC = {

@@ -403,10 +403,10 @@ Oscript 的 `sha256()` 对 UTF-8 文本做哈希，字节域树在 AA 里复算�
 
 ## 10. 结算 AA 状态机（CHAIN_ID=minuend-v2）
 
-19 个 AA：`minuend_rollup.aa`（主张链）、`minuend_dispute.aa`（第一 dispute
+22 个 AA：`minuend_rollup.aa`（主张链）、`minuend_dispute.aa`（第一 dispute
 槽：存取款、reject）、`minuend_dispute_risk.aa`（第二 dispute 槽：F1，
 并转发子 AA 的判决）和它的子 AA（supply、borrow、repay、lpin、lpout、
-venue、vpost、vpos（F6）、frame、fend（frame 规则）、eval、eint（高度结束的数）、health；health 又有行 AA hbal、hloan）、`minuend_vault.aa`（托管）。地址和
+venue、vpost、vpos（F6）、frame、fend（frame 规则）、eval、eint（高度结束的数）、pflow、pfchain、pfsum（高度结束的池子总数）、health；health 又有行 AA hbal、hloan）、`minuend_vault.aa`（托管）。地址和
 部署顺序由 `obyte-local/aa_plan.js` 统一算出，`deploy_mainnet.js` /
 `deploy_testnet.js` 全部部署并给两个 dispute 槽各发一次 `{bind:1, rollup}`。
 vault 没有 owner key，claim 在 rollup。
@@ -469,7 +469,8 @@ sbond_<addr>, reward_<addr>, slash_reward_<addr>（sbond 仅遗留 claim 路径�
 | frame 规则（op 步） | frame | 前后两棵树里某个行键（`bal:{acct}:{asset}:`、`nai:` 等，族名 + 键字段，各带 `:`）的行不同，且不在这个描述串允许的键里（每种描述串列出自己能改的键：`t:` 只能改两边的 `bal:`，`L:` 两个账户的两种资产、`loan:`、`pool:`……；`ia:` 读前状态 `nai:`，`vr:` 读前状态意图的市场；`cp:` 只能新建 `gp:{npi}:`（内容必须是描述串里的资产、参数、值）并把 `npi:` 加 1；`fp:` 只能删掉 `gp:{id}:` 并改这条提案指定资产的 `ast:`（精度不变，权重不变或改成提案设定的值：参数 0 → 10000 − v，参数 1 值 0 → 0，参数 1 值 1 且原权重 0 → 0..10000 任意）；其余一律不能改）。空行变成 `bal:{acct}:0:0:0`（新账户对象的空抵押行）不算 |
 | frame 规则（高度结束） | fend | 最后一个单元的后状态 → `wit_root_h` 之间某行变了，且不是：`trg:`、`pool:`；原来就有的 `loan:`；被删掉的 `tg:`；解押到期（unlock ≤ h）被删掉的 `vex:`/`ob:`；新建的减仓意图 `int:{acct}:{2^63 + h×256 + 触发器号}:`；有对应 `loan:` 的 `bal:`，或执行器（0 号）/预言机（1 号）保证金到期退回的 `bal:` |
 | 高度结束的数（账户/资产） | eval | `bal:{a}:{x}:` 和 `loan:{a}:{x}:`：W 变了；或者（bond = 到期退回的执行器（x=0，`vex:`）/预言机（x=1，`ob:`）保证金，否则 0）之前没借款：之后有借款或余额 ≠ 前 + bond；借款行没变：余额 ≠ 前 + bond；借款行变了：owed = debt + floor(debt×rate×(h−since)/1e12)，后借款必须没有或是 `{debt'}:{h}` 且 0 < debt' < owed，并且 前 + bond = 后 + (owed − debt')。后状态的数不是规范十进制（≤26 位）也算欺诈 |
-| 高度结束的数（池子、减仓意图） | eint | `pool:{x}:` 新建或删除、份额/利率/管理人变了、lent 不规范、现金比前少（现金和 lent 对全部借款人的总数不判）；新建的 `int:{a}:{id}:` 不等于触发器 t = id − 2^63 − h×256 生成的减仓意图（前状态 `tg:{a}:{t}:` kind 1 且之后被删，执行器取前状态 `ven:`，数量 min(qty, |仓位|)，仓位为负就买、限价 2^63−1，否则卖、限价 1，filled 0） |
+| 高度结束的池子总数（H15） | pflow / pfchain / pfsum | 高度结束这一步给每笔被它改动的借款写一行 `pf:{x}:{a}:{d0}:{d1}:{paid}:{S0}:{S1}:{SP}`（S = 这个资产的行按叶子顺序的累加和）。pflow：六个数不规范；前状态没有 `loan:{a}:{x}:` 或 d0 ≠ 它的 debt；后借款行不是「没有（d1=0）」或 `{d1}:{h}`；d1 > owed 或 paid ≠ owed − d1（owed 按前状态池子利率计息到 h）。pfchain：前一片叶子是同资产的 pf 行时，它的账户必须严格更小且 S = S(前) + (d0, d1, paid)，否则 S = (d0, d1, paid)。pfsum：last——下一片叶子不是同资产 pf 行的那一行，后池子现金 ≠ 前现金 + SP 或 后 lent + S0 ≠ 前 lent + S1；none——没有这个资产的 pf 行而 `pool:{x}:` 变了；miss——`loan:{a}:{x}:` 变了却没有 `pf:{x}:{a}:` 行 |
+| 高度结束的数（池子、减仓意图） | eint | `pool:{x}:` 新建或删除、份额/利率/管理人变了、lent 不规范、现金比前少（总数见 H15）；新建的 `int:{a}:{id}:` 不等于触发器 t = id − 2^63 − h×256 生成的减仓意图（前状态 `tg:{a}:{t}:` kind 1 且之后被删，执行器取前状态 `ven:`，数量 min(qty, |仓位|)，仓位为负就买、限价 2^63−1，否则卖、限价 1，filled 0） |
 | F6 换执行器 / 仓位 | vpos | 前状态 `ven:` 是别的执行器时它必须已不活跃（`vex:` 不存在或在解押）；后状态 `vpos:{acct}:{venue}:{market}:` = 前 ± fill（买加卖减，0 时没有行，i64 以内）；上限：前状态没有这个场所账户而账户已有 4 个（两片 `ven:{acct}:` 叶子下标差 3），或新开仓位而这个场所账户已有 16 个（两片 `vpos:{acct}:{venue}:` 叶子下标差 15），都是欺诈 |
 
 公共门：高度活着、在窗口内、成员证明的 `.root` 等于 rollup 存的对应根。
@@ -635,8 +636,8 @@ ingest → Applied{status: Optimistic}     # 立即执行、立即成交
 - `temp_data` 正文 24 小时后被剥除——揭发必须自带那一笔与证明。
 - 没有第三方审计；每个 AA 要在 2000 ops 里留 150 余量（复杂度脚本强制）。
 - 高度结束的数按账户/资产（eval）、池子/减仓意图（eint）判，用户触发器该不该
-  触发按健康度遍历（trig）判；池子现金和 lent 的**总数**（对全部借款人求和）、
-  还款触发器和净额清算各挪了多少，只有全量重放能发现。治理 finalize 只能改它
+  触发按健康度遍历（trig）判；池子现金和 lent 的总数由 `pf:` 行的累加和一行一行
+  判（pflow/pfchain/pfsum）；同一笔借款里还款触发器和净额清算各挪了多少不分开判。治理 finalize 只能改它
   的提案指定资产的 `ast:` 行，但投票是否通过（票数不是叶子）不判。
 
 ---

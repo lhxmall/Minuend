@@ -245,3 +245,99 @@ pub fn eval_proof(batch: &Batch) -> Option<BuiltProof> {
     let key = minuend_settle::endval::end_value_violation(pre, post, batch.checkpoint.height)?;
     eval_claim(batch, &key)
 }
+
+/// H15 pool-book claim (`pflow` / `pfchain` on one pf row, `pfsum`
+/// last / none / miss) on the end-of-height step, whether or not it is fraud.
+pub fn pflow_claim(batch: &Batch, c: &minuend_settle::poolflow::PfClaim) -> Option<BuiltProof> {
+    use minuend_settle::poolflow::{pf_key, PfClaim};
+    let n = batch.trace.len();
+    let pre = batch.leaf_trace.get(n.checked_sub(1)?)?;
+    let post = &batch.end_leaves;
+    let mut d = serde_json::Map::new();
+    d.insert(
+        "trace_root".into(),
+        batch.checkpoint.trace_root.clone().into(),
+    );
+    d.insert("end_wit".into(), batch.checkpoint.wit_root.clone().into());
+    d.insert("pre_wit".into(), batch.trace[n - 1].clone().into());
+    d.insert("pre_proof".into(), proof_json(&batch.trace, n - 1));
+    let at = |i: usize| -> Option<Value> {
+        Some(serde_json::json!({"leaf": post.get(i)?, "proof": proof_json(post, i)}))
+    };
+    let put = |d: &mut serde_json::Map<String, Value>,
+               name: &str,
+               leaves: &[String],
+               pfx: &str|
+     -> Option<()> {
+        d.insert(name.into(), row_leaf(leaves, pfx)?.1);
+        Some(())
+    };
+    let pred = match c {
+        PfClaim::Chain(i) => {
+            pf_key(post.get(*i)?)?;
+            d.insert("row".into(), at(*i)?);
+            if *i > 0 {
+                d.insert("prev".into(), at(*i - 1)?);
+            }
+            "pfchain"
+        }
+        PfClaim::Row(i) => {
+            let (x, a) = pf_key(post.get(*i)?)?;
+            d.insert("row".into(), at(*i)?);
+            let lk = format!("loan:{a}:{x}:");
+            put(&mut d, "loan0", pre, &lk)?;
+            put(&mut d, "loan1", post, &lk)?;
+            put(&mut d, "pool", pre, &format!("pool:{x}:"))?;
+            "pflow"
+        }
+        PfClaim::Last(i) => {
+            let (x, _) = pf_key(post.get(*i)?)?;
+            let pk = format!("pool:{x}:");
+            d.insert("mode".into(), "last".into());
+            d.insert("key".into(), pk.clone().into());
+            d.insert("row".into(), at(*i)?);
+            d.insert("next".into(), at(*i + 1)?);
+            put(&mut d, "pool0", pre, &pk)?;
+            put(&mut d, "pool1", post, &pk)?;
+            "pfsum"
+        }
+        PfClaim::None(x) => {
+            let pk = format!("pool:{x}:");
+            d.insert("mode".into(), "none".into());
+            d.insert("key".into(), pk.clone().into());
+            put(&mut d, "pf", post, &format!("pf:{x}:"))?;
+            put(&mut d, "pool0", pre, &pk)?;
+            put(&mut d, "pool1", post, &pk)?;
+            "pfsum"
+        }
+        PfClaim::Miss(a, x) => {
+            let lk = format!("loan:{a}:{x}:");
+            d.insert("mode".into(), "miss".into());
+            d.insert("key".into(), lk.clone().into());
+            put(&mut d, "loan0", pre, &lk)?;
+            put(&mut d, "loan1", post, &lk)?;
+            put(&mut d, "pf", post, &format!("pf:{x}:{a}:"))?;
+            "pfsum"
+        }
+    };
+    Some(BuiltProof {
+        pred: pred.into(),
+        data: Value::Object(d),
+    })
+}
+
+/// First pool-book violation of the end-of-height step (H15).
+pub fn pflow_proof(batch: &Batch) -> Option<BuiltProof> {
+    let n = batch.trace.len();
+    let pre = batch.leaf_trace.get(n.checked_sub(1)?)?;
+    let post = &batch.end_leaves;
+    if pre.is_empty()
+        || &obyte_merkle::root(pre) != batch.trace.get(n - 1)?
+        || post.is_empty()
+        || obyte_merkle::root(post) != batch.checkpoint.wit_root
+    {
+        return None;
+    }
+    let c = minuend_settle::poolflow::violation(pre, post, batch.checkpoint.height)?;
+    pflow_claim(batch, &c)
+}

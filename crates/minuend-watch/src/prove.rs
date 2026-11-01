@@ -110,7 +110,11 @@ pub fn build_proof(
     }
     // H14: a user trigger fired that should not have, or did not that
     // should have.
-    crate::prove_health::trig_proof(batch)
+    if let Some(p) = crate::prove_health::trig_proof(batch) {
+        return Some(p);
+    }
+    // H15: a pool moved by other than what its loans paid at the end.
+    crate::prove_frame::pflow_proof(batch)
 }
 
 /// P-reject: the posted trace shows a different witness root after a unit

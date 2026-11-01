@@ -24,7 +24,7 @@ use serde_json::{json, Map, Value};
 /// Predicates the risk dispute AA judges (the poster routes these there).
 pub const RISK_PREDS: &[&str] = &[
     "transfer", "supply", "borrow", "repay", "lpin", "lpout", "venue", "vpost", "vpos", "frame",
-    "fend", "eval", "eint",
+    "fend", "eval", "eint", "pflow", "pfchain", "pfsum",
 ];
 
 /// Every risk dispute AA (the risk AA and its children).
@@ -45,6 +45,9 @@ pub const RISK_AA_FILES: &[&str] = &[
     "minuend_dispute_fend.aa",
     "minuend_dispute_eval.aa",
     "minuend_dispute_eint.aa",
+    "minuend_dispute_pflow.aa",
+    "minuend_dispute_pfchain.aa",
+    "minuend_dispute_pfsum.aa",
 ];
 
 /// The AAs that also share the chunk-math getters (lending and the

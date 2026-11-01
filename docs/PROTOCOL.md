@@ -141,6 +141,9 @@ aa_forest = shard0_root ‖ … ‖ shard15_root     # 恰好 1024 hex
 - 高度结束的数（`crates/minuend-settle/src/endval.rs`，AA：eval、eint）：允许改的
   行里，每个账户/资产的余额和借款、池子条款和现金、减仓意图的内容都按规则核对；
   debug 构建下同样自检。
+- 高度结束的池子总数（`crates/minuend-settle/src/poolflow.rs`，AA：pflow、pfchain、
+  pfsum）：每笔被高度结束改动的借款一行 `pf:`，带按叶子顺序的累加和，最后一行的
+  和必须等于池子现金和 lent 的变化；debug 构建下同样自检。
 - `trace_root`、`units_root`、`units_set_root`、`counts_root` 把描述串、
   单元和见证叶子数逐个钉到位置上。
 
@@ -150,7 +153,7 @@ aa_forest = shard0_root ‖ … ‖ shard15_root     # 恰好 1024 hex
 ## 5. 结算层：Obyte 上的 AA（CHAIN_ID=minuend-v2）
 
 部署顺序和地址由 `obyte-local/aa_plan.js` 统一算出（每个地址只依赖源码）：
-hbal、hloan → health → supply、borrow、repay、lpin、lpout、venue、vpost、vpos、frame、fend、eval、eint → risk → dispute
+hbal、hloan → health → supply、borrow、repay、lpin、lpout、venue、vpost、vpos、frame、fend、eval、eint、pflow、pfchain、pfsum → risk → dispute
 → rollup（写死 dispute 和 risk）→ vault（写死 rollup 和 PERP）。部署后
 dispute 和 risk 各发一次 `{bind:1, rollup}`。
 

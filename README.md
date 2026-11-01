@@ -31,7 +31,7 @@ cd obyte-local && node aa_plan.js --check        # resolve every AA address (nee
 cd obyte-local && node test_settlement_aa.js     # rollup + dispute lifecycle (Linux)
 cd obyte-local && node test_vault_withdraw_aa.js # vault: multi-asset, native mirrors
 cd obyte-local && node test_dispute_risk_aa.js   # risk predicates F1–F6
-cd obyte-local && node deploy_mainnet.js         # deploy all 19 AAs (needs MINUEND_DEPLOY_MNEMONIC, PERP_ASSET_ID)
+cd obyte-local && node deploy_mainnet.js         # deploy all 22 AAs (needs MINUEND_DEPLOY_MNEMONIC, PERP_ASSET_ID)
 ```
 
 ## Architecture
@@ -59,6 +59,7 @@ cd obyte-local && node deploy_mainnet.js         # deploy all 19 AAs (needs MINU
                     │ risk     F1–F6 + frame rules (children: supply,  │
                     │          borrow, repay, lpin, lpout, venue,      │
                     │          vpost, vpos, frame, fend, eval, eint,   │
+                    │          pflow, pfchain, pfsum,                  │
                     │          health, hbal, hloan)                    │
                     │ vault    custody: deposit / proof-gated withdraw │
                     │          / Obyte mirrors of native assets        │
@@ -200,7 +201,7 @@ obyte-local/
   agents/minuend_rollup.aa      assertion chain, pool, finalize, verdicts
   agents/minuend_dispute.aa     deposit / withdraw / reject predicates
   agents/minuend_dispute_risk.aa  F1, F6 + router for the risk children
-  agents/minuend_dispute_*.aa   supply, borrow, repay, lpin, lpout, venue, vpost, vpos, frame, fend, eval, eint, health, hbal, hloan
+  agents/minuend_dispute_*.aa   supply, borrow, repay, lpin, lpout, venue, vpost, vpos, frame, fend, eval, eint, pflow, pfchain, pfsum, health, hbal, hloan
   agents/minuend_vault.aa       custody + native mirrors
   aa_plan.js                    which AA hardcodes which address
   deploy_mainnet.js / deploy_testnet.js  deploy all AAs and bind both dispute slots
@@ -239,9 +240,13 @@ docs/PROTOCOL.md / MECHANISMS.md / ROLLUP-UPGRADE.md
    that rewrites a row its op does not name (a third account's balance,
    another asset's price) is fraud (`frame`, `fend`); end-of-height
    amounts are judged per account/asset (`eval`) and per pool / reduce
-   intent (`eint`), but a pool's cash and lent TOTALS (a sum over every
-   borrower of the asset) and how much a repay trigger moved versus netting
-   are not judged one-shot (whether a user trigger should have fired is:
+   intent (`eint`). A pool's cash and lent TOTALS are a chain of one-shot
+   checks: the end-of-height step commits one `pf:{x}:{a}:{d0}:{d1}:{paid}:
+   {S0}:{S1}:{SP}` row per loan it changed, with running sums in leaf
+   order (`pflow`: the row is its loan's real change; `pfchain`: the sums
+   add up; `pfsum`: the last row matches the pool, no changed loan lacks a
+   row). How much a repay trigger moved versus netting within one loan is
+   not separated (whether a user trigger should have fired is judged:
    `health` mode `trig`).
    Governance proposals are witness rows (`gp:{id}:{asset}:{key}:{value}`,
    `npi:`): a finalize may only change its proposal's `ast:` row, to the
