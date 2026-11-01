@@ -40,6 +40,12 @@ pub struct Engine {
     pub pending_nonce_wal: Vec<(AccountId, u64)>,
     /// #37-14: replay-local withdraw nonce watermark (see asset_withdraw).
     pub replay_withdraw_nonces: std::collections::BTreeMap<AccountId, u64>,
+    /// Whether `replay_withdraw_nonces` already holds the committed
+    /// watermarks of the state replay starts from: a restored engine
+    /// seeds it from the snapshot (never from the WAL, which may be ahead
+    /// of the snapshot); any other engine seeds it from its own state the
+    /// first time it validates (`seed_replay_nonces`).
+    pub replay_seeded: bool,
     /// Per-unit witness roots in log order (one `wit_root` per `apply_one`,
     /// applied or rejected). `Batch::from_applied` takes the last
     /// `applied.len()` entries as the batch trace.
@@ -119,6 +125,7 @@ impl Engine {
             validating: false,
             pending_nonce_wal: Vec::new(),
             replay_withdraw_nonces: std::collections::BTreeMap::new(),
+            replay_seeded: false,
             recent_units: std::collections::VecDeque::new(),
             wit_trace: Vec::new(),
             wit_count_trace: Vec::new(),
@@ -138,6 +145,16 @@ impl Engine {
             Some((_, s, anchors)) => (s, anchors),
             None => (ChainState::new(), Vec::new()),
         };
+        // The snapshot's own watermarks are committed history: a validating
+        // replay from here must reject a reused nonce exactly like the
+        // producer did. WAL nonces may belong to batches newer than the
+        // snapshot (those batches are what the replay re-runs), so they
+        // only feed production.
+        let snapshot_nonces: std::collections::BTreeMap<AccountId, u64> = state
+            .withdraw_nonces
+            .iter()
+            .map(|(a, n)| (*a, *n))
+            .collect();
         let journal = GovNonceJournal::open(dir)?;
         for GovNonceRecord { account, nonce, .. } in journal.read_all()? {
             let cur = state.withdraw_nonces.get(&account).copied().unwrap_or(0);
@@ -164,7 +181,8 @@ impl Engine {
             store_dir: Some(dir.to_path_buf()),
             validating: false,
             pending_nonce_wal: Vec::new(),
-            replay_withdraw_nonces: std::collections::BTreeMap::new(),
+            replay_withdraw_nonces: snapshot_nonces,
+            replay_seeded: true,
             recent_units,
             wit_trace: Vec::new(),
             wit_count_trace: Vec::new(),
@@ -240,6 +258,22 @@ impl Engine {
             j.compact(&self.state.withdraw_nonces)?;
         }
         Ok(())
+    }
+
+    /// Seed the validating watermarks from this engine's state the first
+    /// time it replays a batch (see `replay_seeded`): a validator that
+    /// starts from a producer's state must see the nonces that state
+    /// already consumed, or it applies a reused nonce the producer
+    /// rejected.
+    pub fn seed_replay_nonces(&mut self) {
+        if self.replay_seeded {
+            return;
+        }
+        for (a, n) in &self.state.withdraw_nonces {
+            let cur = self.replay_withdraw_nonces.entry(*a).or_insert(0);
+            *cur = (*cur).max(*n);
+        }
+        self.replay_seeded = true;
     }
 
     /// End-of-height transition, shared by the producer
@@ -1943,14 +1977,18 @@ mod tests {
         allow_all(&mut eng);
         let g = genesis_id();
         eng.ingest(gov_dep(vec![g], &sk(1), 10_000, 7)).unwrap();
-        eng.ingest(gov_with(vec![g], &sk(1), 1_000, 5)).unwrap();
+        // Snapshot BEFORE the withdrawal; its nonce reaches only the WAL
+        // (the batch that consumed it commits after the snapshot).
         eng.flush_snapshot().unwrap();
+        eng.ingest(gov_with(vec![g], &sk(1), 1_000, 5)).unwrap();
+        eng.flush_nonce_wal().unwrap();
         assert_eq!(eng.state.withdraw_nonces[&acct_of(&sk(1))], 5);
-        // The persisted watermark is 5. A FRESH unit (different parent so it
+        // The WAL watermark is 5. A FRESH unit (different parent so it
         // is not the same DAG unit) carrying nonce 5 must still be accepted
-        // in validating mode: the restored watermark is from a batch newer
+        // in validating mode: the WAL watermark is from a batch newer
         // than the snapshot, and replay is catching up to it.
         let mut replayer = Engine::load_or_genesis(&dir).unwrap();
+        assert_eq!(replayer.state.withdraw_nonces[&acct_of(&sk(1))], 5);
         allow_all(&mut replayer);
         replayer.validating = true;
         // Use a parent that is ancestor-known (the gov_dep unit) so the
@@ -1968,6 +2006,23 @@ mod tests {
         // (amount differs) so the DAG does not short-circuit on duplicate id.
         let evs2 = replayer.ingest(gov_with(vec![g], &sk(1), 999, 5)).unwrap();
         assert!(evs2.iter().any(|e| matches!(
+            e,
+            ExecEvent::Rejected {
+                reason: RejectReason::DuplicateNonce,
+                ..
+            }
+        )));
+        // A snapshot that already holds nonce 5 is committed history: a
+        // validating replay from it rejects a reused nonce like production.
+        eng.flush_snapshot().unwrap();
+        let mut restored = Engine::load_or_genesis(&dir).unwrap();
+        allow_all(&mut restored);
+        restored.validating = true;
+        restored.seed_replay_nonces();
+        let evs3 = restored
+            .ingest(gov_with(vec![dep_id], &sk(1), 777, 3))
+            .unwrap();
+        assert!(evs3.iter().any(|e| matches!(
             e,
             ExecEvent::Rejected {
                 reason: RejectReason::DuplicateNonce,

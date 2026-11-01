@@ -711,6 +711,7 @@ impl Batch {
         // H2: validation replays must never write gov nonces to the WAL —
         // only the committing engine (`from_applied`) persists them.
         replay.validating = true;
+        replay.seed_replay_nonces();
         if replay.state.state_root() != prev_root {
             return Err(SettleError::PrevMismatch);
         }
@@ -1752,6 +1753,40 @@ mod tests {
         batch.deposit_evidences = evidences;
         let mut replay = pre.clone();
         assert_eq!(batch.validate_against(prev_root, &mut replay), Ok(()));
+    }
+
+    #[test]
+    fn reused_withdraw_nonce_replays_rejected_like_production() {
+        // Batch 1 commits alice's withdrawal nonce 1. In batch 2 alice signs
+        // a new withdrawal reusing nonce 1: the producer rejects it
+        // (DuplicateNonce). A validator replaying batch 2 from the batch-1
+        // state (a clone of the producer, or a restored snapshot) used to
+        // judge nonces only by its replay-local watermark, which starts
+        // empty there, so it applied the withdrawal and the honest batch
+        // failed validation.
+        let (mut eng, pre, applied, _, evidences) = seed_batch();
+        let mut b1 = Batch::from_applied(&pre.state, &mut eng, &applied).unwrap();
+        b1.deposit_evidences = evidences;
+        let prev2 = eng.clone();
+        let w = sign_unit(
+            vec![*applied.last().unwrap()],
+            Op::AssetWithdraw {
+                asset: minuend_types::COLLATERAL_ASSET,
+                account: acct_of(&sk(1)),
+                amount: 3 * USD_SCALE as i128,
+                nonce: 1,
+            },
+            &sk(1),
+        );
+        let wid = unit_id(&w);
+        eng.ingest(w).unwrap();
+        assert_eq!(eng.unit_applied(&wid), Some(false), "nonce 1 reused");
+        let b2 = Batch::from_applied(&prev2.state, &mut eng, &[wid]).unwrap();
+        let mut replay = prev2.clone();
+        assert_eq!(
+            b2.validate_against(prev2.state.state_root(), &mut replay),
+            Ok(())
+        );
     }
 
     #[test]
