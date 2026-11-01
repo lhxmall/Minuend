@@ -753,6 +753,24 @@ pub struct VpostRows {
     pub vexo: String,
     pub pos0: String,
     pub pos1: String,
+    /// Proven: the pre tree already holds 4 venue accounts of the account
+    /// (`ven:{acct}:` rows) / 16 positions of the venue account.
+    pub capv: bool,
+    pub capp: bool,
+}
+
+/// Cap proof of a block of rows starting with `pfx` in `leaves`: two
+/// members `d` apart (`{a, a_proof, b, b_proof}`), when the block has at
+/// least `d + 1` rows.
+pub fn cap_proof(leaves: &[String], pfx: &str, d: usize) -> Option<Value> {
+    let i = leaves.iter().position(|l| l.starts_with(pfx))?;
+    let b = leaves.get(i + d).filter(|l| l.starts_with(pfx))?;
+    Some(serde_json::json!({
+        "a": leaves[i],
+        "a_proof": proof_json(leaves, i),
+        "b": b,
+        "b_proof": proof_json(leaves, i + d),
+    }))
 }
 
 /// Is a `vex:{exec}:{bond}:{unlock}` row an active executor (unlock 0)?
@@ -836,7 +854,9 @@ pub fn vpos_is_fraud(op: &str, w: &VpostRows) -> Option<bool> {
     let takeover_ok = w.ven0.is_empty()
         || w.ven0.get(vpfx.len()..vpfx.len() + 64) == Some(exec)
         || !vex_active(&w.vexo);
-    Some(!(takeover_ok && n < 1 << 63 && mag <= limit && w.pos1 == want_pos))
+    let capped =
+        (w.ven0.is_empty() && w.capv) || (w.pos0.is_empty() && !w.pos1.is_empty() && w.capp);
+    Some(capped || !(takeover_ok && n < 1 << 63 && mag <= limit && w.pos1 == want_pos))
 }
 
 /// The rows the `vpost` and `vpos` claims read at step `k` (and proofs).
@@ -874,6 +894,20 @@ fn vpost_rows(
             *slot = l;
             d.insert(key.into(), o);
         }
+        // Caps (engine: 4 venue accounts per account, 16 positions per
+        // venue account).
+        let acct = &op[68..132];
+        let venue = f0(&op[133..]);
+        let vmax = minuend_state::venue::MAX_VENUES_PER_ACCOUNT;
+        let pmax = minuend_state::venue::MAX_VENUE_POSITIONS;
+        if let Some(c) = cap_proof(pre, &format!("ven:{acct}:"), vmax - 1) {
+            w.capv = true;
+            d.insert("capv".into(), c);
+        }
+        if let Some(c) = cap_proof(pre, &format!("vpos:{acct}:{venue}:"), pmax - 1) {
+            w.capp = true;
+            d.insert("capp".into(), c);
+        }
     }
     Some((w, d))
 }
@@ -883,7 +917,7 @@ fn vpost_rows(
 fn vclaim(batch: &Batch, k: usize, op: &str, pre: &[String], pos: bool) -> Option<BuiltProof> {
     let (_, rows) = vpost_rows(batch, k, op, pre)?;
     let keys: &[&str] = if pos {
-        &["int0", "ven0", "vexo", "pos0", "pos1"]
+        &["int0", "ven0", "vexo", "pos0", "pos1", "capv", "capp"]
     } else {
         &["int0", "vex0", "int1", "ven1"]
     };
@@ -923,6 +957,22 @@ fn vpost_proof(batch: &Batch, k: usize, op: &str, pre: &[String]) -> Option<Buil
 mod tests {
     use super::*;
     use crate::fixture::{aa_verdict, tamper, transfer_chain};
+
+    #[test]
+    fn cap_proof_needs_a_full_block() {
+        let a = "a".repeat(64);
+        let mut leaves: Vec<String> = (1..=3).map(|v| format!("ven:{a}:{v}:x:0:0:1")).collect();
+        leaves.push("vpos:z".into());
+        leaves.insert(0, "ast:0:6:10000".into());
+        let pfx = format!("ven:{a}:");
+        assert!(cap_proof(&leaves, &pfx, 3).is_none(), "3 rows");
+        leaves.insert(4, format!("ven:{a}:4:x:0:0:1"));
+        let c = cap_proof(&leaves, &pfx, 3).expect("4 rows");
+        assert_eq!(c["b_proof"]["index"].as_u64(), Some(4));
+        // A neighbour of another account is not part of the block.
+        leaves[4] = format!("ven:{}:4:x:0:0:1", "b".repeat(64));
+        assert!(cap_proof(&leaves, &pfx, 3).is_none());
+    }
 
     #[test]
     fn venue_rule_edges() {
@@ -1197,6 +1247,7 @@ mod tests {
             vexo: vexo.into(),
             pos0: pos0.into(),
             pos1: pos1.into(),
+            ..Default::default()
         };
         let mine = format!("ven:{a}:1:{e}:1:0:3");
         let theirs = format!("ven:{a}:1:{x}:1:0:3");

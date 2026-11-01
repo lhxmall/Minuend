@@ -16,8 +16,14 @@
 	//     intent's market is the pre one + fill_qty (buy) or - fill_qty
 	//     (sell), no row at 0, within i64 (fill_qty <= 2^63 - 1, the
 	//     position in [-2^63, 2^63 - 1]).
-	// Anything else is fraud. Not judged (tasks.md known issues): the caps
-	// a new venue account (4) or position (16) would pass.
+	// Anything else is fraud, and so is passing a cap (the engine rejects
+	// both): a NEW venue account (no pre ven:{acct}:{venue}: row) when the
+	// account already had 4 (capv), or a NEW position row (absent before,
+	// present after) when the venue account already had 16 (capp). The
+	// challenger proves a full block with two pre leaves 3 (15) apart that
+	// both start with ven:{acct}: (vpos:{acct}:{venue}:) — leaves sharing
+	// a prefix are contiguous in the sorted tree, so the block holds at
+	// least 4 (16) rows.
 	//
 	// A proven predicate sends {verdict:'fraud', rollup, height,
 	// challenger} with 20000 bytes to the risk AA named in the trigger
@@ -26,7 +32,8 @@
 	//
 	// Challenge: {pred:'vpos', height, rollup, risk, k, op, ops_proof,
 	// trace_root, ops_root, pre_wit, pre_proof (k>0), post_wit,
-	// post_proof, int0, ven0, vexo, pos0, pos1} payment 30000. Proofs come
+	// post_proof, int0, ven0, vexo, pos0, pos1, capv?, capp? ({a, a_proof,
+	// b, b_proof})} payment 30000. Proofs come
 	// from crates/minuend-watch/src/prove_risk.rs (vpos_claim).
 	//
 	// The getters between the 'shared risk getters' markers are identical
@@ -125,6 +132,9 @@
 			return $i < 0 ? '' : substring($s, $i + 1);
 		};
 		// ---- end shared risk getters ----
+		// Two members of $root $d indices apart, both starting with $pfx.
+		$twin = ($o, $pfx, $d, $root) => typeof($o) == 'object' AND $in($o.a, $o.a_proof, $root) AND $in($o.b, $o.b_proof, $root)
+			AND $o.b_proof.index == $o.a_proof.index + $d AND starts_with($o.a, $pfx) AND starts_with($o.b, $pfx);
 	}",
 	messages: {
 		cases: [
@@ -173,7 +183,9 @@
 					$flip = !$up AND $lt($cm, $fq);
 					$mg = $up ? $add($cm, $fq) : ($flip ? $sub($fq, $cm) : $sub($cm, $fq));
 					$ng = $flip ? $dn : $cn;
-					if (($xo == $ex OR $xr == '' OR $cut($cut(substring($xr, 4))) != '0')
+					$capv = $v0 == '' AND $twin(trigger.data.capv, 'ven:' || $ac || ':', 3, trigger.data.pre_wit);
+					$capp = $p0 == '' AND $p1 != '' AND $twin(trigger.data.capp, 'vpos:' || $ac || ':' || $f0($t) || ':', 15, trigger.data.pre_wit);
+					if (!$capv AND !$capp AND ($xo == $ex OR $xr == '' OR $cut($cut(substring($xr, 4))) != '0')
 						AND !$lt('9223372036854775807', $fq)
 						AND !$lt('922337203685477580' || ($ng ? '8' : '7'), $mg)
 						AND $p1 == ($mg == '0' ? '' : $pp || ($ng ? '-' : '') || $mg))

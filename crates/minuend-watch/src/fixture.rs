@@ -1729,6 +1729,134 @@ pub fn frame_scenarios() -> Vec<Scenario> {
     out
 }
 
+/// Venue caps (4 venue accounts per account, 16 positions per venue
+/// account): k=0 deposit, k=1 bond; al fills 16 markets on venue 1 (one
+/// intent and report each, k=2..33) and one market on venues 2-4
+/// (k=34..39); then reports the engine rejects: k=41 a 17th market on
+/// venue 1, k=43 a fifth venue (their intents at k=40 and k=42 apply).
+pub fn cap_chain() -> Chain {
+    let mut c = Chain::new();
+    let (ex, a_ex, a_al) = (exec_key(), acct_of(&exec_key()), acct_of(&al()));
+    let bond = minuend_state::venue::EXECUTOR_MIN_BOND as i128;
+    c.deposit(&ex, COLLATERAL_ASSET, bond);
+    assert!(c.run(
+        Op::BondExecutor {
+            account: a_ex,
+            amount: bond
+        },
+        &ex
+    ));
+    let px = 100 * minuend_types::PRICE_SCALE as i64;
+    let fill = |c: &mut Chain, id: u64, venue: u8, market: u32| {
+        assert!(c.run(
+            Op::SubmitIntent {
+                account: a_al,
+                id,
+                executor: a_ex,
+                venue,
+                market,
+                buy: true,
+                qty: 10,
+                limit: px,
+            },
+            &al()
+        ));
+        c.run(
+            Op::VenueReport {
+                executor: a_ex,
+                account: a_al,
+                venue,
+                intent: id,
+                fill_qty: 10,
+                fill_px: px,
+                equity: 500,
+                mm: 0,
+            },
+            &ex,
+        )
+    };
+    for m in 0..16 {
+        assert!(fill(&mut c, u64::from(m), 1, m));
+    }
+    for v in 2..=4u8 {
+        assert!(fill(&mut c, 100 + u64::from(v), v, 0));
+    }
+    assert!(!fill(&mut c, 200, 1, 99), "17th position");
+    assert!(!fill(&mut c, 201, 5, 0), "fifth venue");
+    c
+}
+
+/// What the engine would have posted for the rejected report at `k`
+/// without the cap: the op labelled applied, the intent filled, the
+/// venue row (new for a new venue, at the batch's state height) and the
+/// new position row.
+fn uncapped(b: &Batch, k: usize, venue: u8, id: u64, market: u32) -> Batch {
+    let mut liar = b.clone();
+    relabel_applied(&mut liar, k);
+    let a = hex::encode(acct_of(&al()).0);
+    let ex = hex::encode(acct_of(&exec_key()).0);
+    let ik = format!("int:{a}:{id}:");
+    let int0 = prove_risk::row_leaf(&b.leaf_trace[k], &ik).unwrap().0;
+    let int1 = format!("{}10", int0.strip_suffix('0').unwrap());
+    tamper_leaf(&mut liar, k, &ik, int1);
+    let ven1 = prove_risk::row_leaf(&b.leaf_trace[k], &format!("ven:{a}:1:"))
+        .unwrap()
+        .0;
+    let height = ven1.rsplit(':').next().unwrap();
+    tamper_leaf(
+        &mut liar,
+        k,
+        &format!("ven:{a}:{venue}:"),
+        format!("ven:{a}:{venue}:{ex}:500:0:{height}"),
+    );
+    tamper_leaf(
+        &mut liar,
+        k,
+        &format!("vpos:{a}:{venue}:{market}:"),
+        format!("vpos:{a}:{venue}:{market}:10"),
+    );
+    liar
+}
+
+/// Cap scenarios: a 17th position and a fifth venue account posted as
+/// if the engine had applied them are verdicts (their books are
+/// otherwise right, so only the cap catches them); the 16th honest fill
+/// bounces.
+pub fn cap_scenarios() -> Vec<Scenario> {
+    let c = cap_chain();
+    let b = c.batch();
+    assert!(
+        build_proof(&b, &mut c.replay(), &[], 0).is_none(),
+        "honest cap batch"
+    );
+    let mut out = Vec::new();
+    for (k, venue, id, market, cap, name) in [
+        (
+            41,
+            1u8,
+            200u64,
+            99u32,
+            "capp",
+            "F6 17th position on a venue account",
+        ),
+        (43, 5, 201, 0, "capv", "F6 fifth venue account"),
+    ] {
+        let liar = uncapped(&b, k, venue, id, market);
+        let p = proven(&c, &liar);
+        assert_eq!(
+            (p.pred.as_str(), p.data["k"].as_u64()),
+            ("vpos", Some(k as u64)),
+            "{name}"
+        );
+        assert!(p.data.get(cap).is_some(), "{name}");
+        out.push(Scenario::new(name, &liar, p, true));
+    }
+    let honest = prove_risk::vpos_claim(&b, 33, &b.ops[33], &b.leaf_trace[32]).unwrap();
+    assert!(honest.data.get("capp").is_none());
+    out.push(Scenario::new("F6 honest 16th position", &b, honest, false));
+    out
+}
+
 /// Every risk scenario in E2E order (heights of height-bound claims grow;
 /// the rollup keeps at most 50 heights unfinalized, so claims that read
 /// no height go before the first height-bound batch at 22).
@@ -1737,6 +1865,7 @@ pub fn risk_scenarios() -> Vec<Scenario> {
     all.extend(supply_scenarios());
     all.extend(venue_scenarios());
     all.extend(frame_scenarios());
+    all.extend(cap_scenarios());
     all.extend(lend_scenarios());
     all.extend(health_scenarios());
     all.extend(end_scenarios());
@@ -1775,6 +1904,17 @@ pub fn aa_get(o: &Value, pfx: &str, root: &str) -> Option<String> {
     let (r, rp) = member(&o["right"], &o["right_proof"], root)?;
     (rp.index == lp.index + 1 && l.as_str() < pfx && pfx < r.as_str() && !r.starts_with(pfx))
         .then(String::new)
+}
+
+/// Mirror of the vpos AA's `$twin` (two members `d` apart sharing `pfx`).
+fn aa_twin(o: &Value, pfx: &str, d: u32, root: &str) -> bool {
+    let (Some((a, ap)), Some((b, bp))) = (
+        member(&o["a"], &o["a_proof"], root),
+        member(&o["b"], &o["b_proof"], root),
+    ) else {
+        return false;
+    };
+    bp.index == ap.index + d && a.starts_with(pfx) && b.starts_with(pfx)
 }
 
 /// Mirror of `$get` + `$fld`.
@@ -2008,6 +2148,10 @@ pub fn aa_verdict_at(pred: &str, d: &Value, h: u64) -> Option<bool> {
             w.vexo = aa_get(&d["vexo"], &vexo, pre_wit)?;
             w.pos0 = aa_get(&d["pos0"], &pos, pre_wit)?;
             w.pos1 = aa_get(&d["pos1"], &pos, post_wit)?;
+            let acct = &op[68..132];
+            let venue = op[133..].split(':').next()?;
+            w.capv = aa_twin(&d["capv"], &format!("ven:{acct}:"), 3, pre_wit);
+            w.capp = aa_twin(&d["capp"], &format!("vpos:{acct}:{venue}:"), 15, pre_wit);
             prove_risk::vpos_is_fraud(op, &w)
         }
         "frame" => {

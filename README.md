@@ -220,9 +220,8 @@ docs/PROTOCOL.md / MECHANISMS.md / ROLLUP-UPGRADE.md
 3. **Executor state in F6.** F6 judges a report against its intent
    (`venue`), the step's post state (`vpost`: executor still bonded,
    intent `filled` advanced, venue row equity/mm) and the takeover rule and
-   position row (`vpos`); it does not judge the per-account caps (4 venue
-   accounts, 16 positions) (see the known-issues list in the project
-   tracker).
+   position row (`vpos`, which also judges the per-account caps: a new
+   venue account past 4, a new position past 16).
 4. **AA budgets.** Every AA must keep 150 of its 2000 ops spare
    (`tools/check_aa_complexity.js` exits 3 otherwise).
 5. **Order is UnitId-lexicographic**, hence grindable; orphan eviction can
