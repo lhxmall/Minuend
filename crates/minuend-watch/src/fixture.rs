@@ -8,7 +8,9 @@
 //! against one set of batches.
 
 use crate::prove::{build_proof, BuiltProof};
-use crate::prove_risk::{self, fld, issue_is_fraud, mint_is_fraud, transfer_side_is_fraud};
+use crate::prove_risk::{
+    self, fld, issue_is_fraud, lend_is_fraud, lp_is_fraud, mint_is_fraud, transfer_side_is_fraud,
+};
 use ed25519_dalek::SigningKey;
 use minuend_dag::{genesis_id, sign_unit, unit_id, Op};
 use minuend_exec::Engine;
@@ -23,11 +25,13 @@ pub fn acct_of(secret: &[u8; 32]) -> AccountId {
     account_id_from_pubkey(&pk)
 }
 
-/// Signs a chain of ops on one engine; everything ingested is one batch
-/// at height 1 (prev = genesis).
+/// Signs a chain of ops on one engine. Units since the last [`Chain::seal`]
+/// form the batch of the next height (prev = the sealed state).
 #[derive(Clone)]
 pub struct Chain {
     pub eng: Engine,
+    /// Engine as of the last sealed height (the batch's prev state).
+    pub base: Engine,
     parent: UnitId,
     pub ids: Vec<UnitId>,
 }
@@ -42,6 +46,7 @@ impl Chain {
     pub fn new() -> Self {
         Self {
             eng: Engine::new(),
+            base: Engine::new(),
             parent: genesis_id(),
             ids: Vec::new(),
         }
@@ -57,7 +62,8 @@ impl Chain {
     }
     /// Endorsed vault deposit (must apply).
     pub fn deposit(&mut self, who: &[u8; 32], asset: AssetId, amount: i128) {
-        let aa = [self.ids.len() as u8 + 100; 32];
+        let aa =
+            [(self.eng.state.height as u8).wrapping_mul(16) ^ (self.ids.len() as u8 + 100); 32];
         self.eng.state.deposits_allowed.insert((aa, asset));
         assert!(self.run(
             Op::AssetDeposit {
@@ -70,15 +76,30 @@ impl Chain {
             who,
         ));
     }
-    /// The batch of everything ingested so far.
+    /// Commit the pending units as one height, then `empty` heights with
+    /// no units; later units go to the batch after them.
+    pub fn seal(&mut self, empty: u64) {
+        if !self.ids.is_empty() {
+            Batch::from_applied(&self.base.state, &mut self.eng, &self.ids).expect("seal");
+        }
+        for _ in 0..empty {
+            let h = self.eng.state.height + 1;
+            self.eng.commit_height(h);
+        }
+        self.base = self.eng.clone();
+        self.ids.clear();
+    }
+    /// The batch of everything since the last seal.
     pub fn batch(&self) -> Batch {
         let mut eng = self.eng.clone();
-        Batch::from_applied(&minuend_state::ChainState::new(), &mut eng, &self.ids).expect("batch")
+        Batch::from_applied(&self.base.state, &mut eng, &self.ids).expect("batch")
     }
-    /// Fresh replay engine at genesis with the same deposit endorsements.
+    /// Replay engine at the batch's prev state with every endorsement.
     pub fn replay(&self) -> Engine {
-        let mut e = Engine::new();
-        e.state.deposits_allowed = self.eng.state.deposits_allowed.clone();
+        let mut e = self.base.clone();
+        e.state
+            .deposits_allowed
+            .extend(self.eng.state.deposits_allowed.iter().copied());
         e
     }
 }
@@ -119,6 +140,9 @@ pub fn submit_fields(b: &Batch) -> Value {
 #[derive(Clone, Debug)]
 pub struct Scenario {
     pub name: String,
+    /// Rollup height the claim must be judged at (interest depends on
+    /// it); `None` when the claim does not read the height.
+    pub height: Option<u64>,
     pub pred: String,
     pub verdict: bool,
     pub submit: Value,
@@ -127,8 +151,10 @@ pub struct Scenario {
 
 impl Scenario {
     fn new(name: &str, b: &Batch, p: BuiltProof, verdict: bool) -> Self {
+        let height = matches!(p.pred.as_str(), "borrow" | "repay").then_some(b.checkpoint.height);
         Self {
             name: name.into(),
+            height,
             pred: p.pred,
             verdict,
             submit: submit_fields(b),
@@ -138,6 +164,7 @@ impl Scenario {
     pub fn to_json(&self) -> Value {
         json!({
             "name": self.name,
+            "height": self.height,
             "pred": self.pred,
             "verdict": self.verdict,
             "submit": self.submit,
@@ -386,10 +413,210 @@ pub fn supply_scenarios() -> Vec<Scenario> {
     out
 }
 
-/// Every risk scenario in E2E order.
+fn carol() -> [u8; 32] {
+    [3u8; 32]
+}
+
+/// Height-1 setup, 20 empty heights, then one batch at height 22:
+/// carol manages and funds an asset-0 pool (rate 1e-6 per height), al
+/// borrowed 400_000_000 at height 1.
+/// k=0 deposit, k=1 al borrows 100_000_000 (interest on 21 heights),
+/// k=2 al repays 200_000_000, k=3 carol deposits 1_000_000_000 to the
+/// pool, k=4 carol withdraws 500_000_000 shares, k=5 al borrows
+/// 2_000_000_000 (rejected: past the credit limit).
+pub fn lend_chain() -> Chain {
+    let mut c = Chain::new();
+    c.eng
+        .state
+        .prices
+        .insert(COLLATERAL_ASSET, minuend_types::PRICE_SCALE as i64);
+    c.deposit(&al(), COLLATERAL_ASSET, 1_000_000_000);
+    c.deposit(&carol(), COLLATERAL_ASSET, 5_000_000_000);
+    let (a_al, a_carol) = (acct_of(&al()), acct_of(&carol()));
+    let a0 = COLLATERAL_ASSET;
+    assert!(c.run(
+        Op::CreatePool {
+            creator: a_carol,
+            asset: a0,
+            rate: 1_000_000
+        },
+        &carol()
+    ));
+    assert!(c.run(
+        Op::PoolDeposit {
+            account: a_carol,
+            asset: a0,
+            amount: 3_000_000_000
+        },
+        &carol()
+    ));
+    assert!(c.run(
+        Op::SetCreditLimit {
+            manager: a_carol,
+            asset: a0,
+            borrower: a_al,
+            limit: 1_000_000_000
+        },
+        &carol(),
+    ));
+    assert!(c.run(
+        Op::Borrow {
+            account: a_al,
+            asset: a0,
+            amount: 400_000_000
+        },
+        &al()
+    ));
+    c.seal(20);
+    c.deposit(&carol(), COLLATERAL_ASSET, 7);
+    assert!(c.run(
+        Op::Borrow {
+            account: a_al,
+            asset: a0,
+            amount: 100_000_000
+        },
+        &al()
+    ));
+    assert!(c.run(
+        Op::Repay {
+            account: a_al,
+            asset: a0,
+            amount: 200_000_000
+        },
+        &al()
+    ));
+    assert!(c.run(
+        Op::PoolDeposit {
+            account: a_carol,
+            asset: a0,
+            amount: 1_000_000_000
+        },
+        &carol()
+    ));
+    assert!(c.run(
+        Op::PoolWithdraw {
+            account: a_carol,
+            asset: a0,
+            shares: 500_000_000
+        },
+        &carol()
+    ));
+    assert!(!c.run(
+        Op::Borrow {
+            account: a_al,
+            asset: a0,
+            amount: 2_000_000_000
+        },
+        &al()
+    ));
+    c
+}
+
+fn loan_pfx() -> String {
+    format!("loan:{}:0:", hex::encode(acct_of(&al()).0))
+}
+
+/// F3 scenarios (verdicts at height 22 first: a live height takes no
+/// other batch): honest borrow/repay/pool deposit/pool withdraw claims
+/// bounce; a borrow that skips the interest, a repay that books the
+/// wrong pool cash, a borrow past the credit limit, an LP deposit that
+/// mints extra shares and an LP withdrawal that pays out too much are
+/// verdicts.
+pub fn lend_scenarios() -> Vec<Scenario> {
+    let mut out = Vec::new();
+    let c = lend_chain();
+    let b = c.batch();
+    assert_eq!(b.checkpoint.height, 22);
+    assert!(
+        build_proof(&b, &mut c.replay(), &[], 0).is_none(),
+        "honest lend batch"
+    );
+    let lend = |b: &Batch, k| {
+        prove_risk::lend_claim(b, k, &b.ops[k], &b.leaf_trace[k - 1]).expect("claim")
+    };
+    let lp =
+        |b: &Batch, k| prove_risk::lp_claim(b, k, &b.ops[k], &b.leaf_trace[k - 1]).expect("claim");
+    // Borrow with the 21-height interest dropped from the loan.
+    let mut liar = b.clone();
+    let owed_without = 400_000_000u128 + 100_000_000;
+    tamper(&mut liar, 1, &loan_pfx(), &owed_without.to_string());
+    out.push(Scenario::new(
+        "F3 borrow skips interest",
+        &liar,
+        proven(&c, &liar),
+        true,
+    ));
+    let mut liar = b.clone();
+    let cash: u128 = fld(
+        &prove_risk::row_leaf(&b.leaf_trace[2], "pool:0:").unwrap().0,
+        "pool:0:",
+    )
+    .parse()
+    .unwrap();
+    tamper(&mut liar, 2, "pool:0:", &(cash - 1).to_string());
+    out.push(Scenario::new(
+        "F3 repay books 1 less pool cash",
+        &liar,
+        proven(&c, &liar),
+        true,
+    ));
+    let mut liar = b.clone();
+    relabel_applied(&mut liar, 5);
+    tamper(&mut liar, 5, &loan_pfx(), "2400000000");
+    out.push(Scenario::new(
+        "F3 borrow past the credit limit applied",
+        &liar,
+        proven(&c, &liar),
+        true,
+    ));
+    // Honest claims at height 22 share one submission, after the
+    // height-22 verdicts (each re-submits the frozen height).
+    out.push(Scenario::new(
+        "F3 honest borrow with interest",
+        &b,
+        lend(&b, 1),
+        false,
+    ));
+    out.push(Scenario::new("F3 honest repay", &b, lend(&b, 2), false));
+    out.push(Scenario::new("F3 honest LP deposit", &b, lp(&b, 3), false));
+    out.push(Scenario::new("F3 honest LP withdraw", &b, lp(&b, 4), false));
+    let lp_pfx = format!("lp:{}:0:", hex::encode(acct_of(&carol()).0));
+    let held: u128 = fld(
+        &prove_risk::row_leaf(&b.leaf_trace[3], &lp_pfx).unwrap().0,
+        &lp_pfx,
+    )
+    .parse()
+    .unwrap();
+    let mut liar = b.clone();
+    tamper(&mut liar, 3, &lp_pfx, &(held + 1_000).to_string());
+    out.push(Scenario::new(
+        "F3 LP deposit mints extra shares",
+        &liar,
+        proven(&c, &liar),
+        true,
+    ));
+    let cash: u128 = fld(
+        &prove_risk::row_leaf(&b.leaf_trace[4], "pool:0:").unwrap().0,
+        "pool:0:",
+    )
+    .parse()
+    .unwrap();
+    let mut liar = b.clone();
+    tamper(&mut liar, 4, "pool:0:", &(cash - 5).to_string());
+    out.push(Scenario::new(
+        "F3 LP withdraw pays out 5 extra",
+        &liar,
+        proven(&c, &liar),
+        true,
+    ));
+    out
+}
+
+/// Every risk scenario in E2E order (heights of height-bound claims grow).
 pub fn risk_scenarios() -> Vec<Scenario> {
     let mut all = transfer_scenarios();
     all.extend(supply_scenarios());
+    all.extend(lend_scenarios());
     all
 }
 
@@ -451,6 +678,11 @@ fn aa_header(d: &Value) -> Option<()> {
 /// What the risk dispute AA does with `data` for `pred`: `Some(true)` a
 /// verdict, `Some(false)` 'no fraud', `None` any other bounce.
 pub fn aa_verdict(pred: &str, d: &Value) -> Option<bool> {
+    aa_verdict_at(pred, d, 1)
+}
+
+/// [`aa_verdict`] for a claim judged at rollup height `h`.
+pub fn aa_verdict_at(pred: &str, d: &Value, h: u64) -> Option<bool> {
     aa_header(d)?;
     match pred {
         "transfer" => {
@@ -488,6 +720,38 @@ pub fn aa_verdict(pred: &str, d: &Value) -> Option<bool> {
                 Some(false)
             }
         }
+        "borrow" | "repay" | "lpin" | "lpout" => {
+            let op = d["op"].as_str()?;
+            let p: Vec<&str> = op.split(':').collect();
+            let (acct, asset) = (*p.get(1)?, *p.get(2)?);
+            let (pre_wit, post_wit) = (d["pre_wit"].as_str()?, d["post_wit"].as_str()?);
+            let pool = format!("pool:{asset}:");
+            let pool0 = aa_get(&d["pool0"], &pool, pre_wit)?;
+            let pool1 = aa_get(&d["pool1"], &pool, post_wit)?;
+            if pred == "borrow" || pred == "repay" {
+                let loan = format!("loan:{acct}:{asset}:");
+                let cl = format!("cl:{acct}:{asset}:");
+                lend_is_fraud(
+                    op,
+                    h,
+                    &pool0,
+                    &aa_get(&d["loan0"], &loan, pre_wit)?,
+                    &aa_get(&d["cl0"], &cl, pre_wit)?,
+                    &pool1,
+                    &aa_get(&d["loan1"], &loan, post_wit)?,
+                )
+            } else {
+                let lp = format!("lp:{acct}:{asset}:");
+                lp_is_fraud(
+                    op,
+                    d["q"].as_str()?,
+                    &pool0,
+                    &aa_get(&d["lp0"], &lp, pre_wit)?,
+                    &pool1,
+                    &aa_get(&d["lp1"], &lp, post_wit)?,
+                )
+            }
+        }
         _ => None,
     }
 }
@@ -501,7 +765,13 @@ mod tests {
         let all = risk_scenarios();
         assert!(all.iter().any(|s| s.verdict) && all.iter().any(|s| !s.verdict));
         for s in all {
-            assert_eq!(aa_verdict(&s.pred, &s.data), Some(s.verdict), "{}", s.name);
+            let h = s.height.unwrap_or(1);
+            assert_eq!(
+                aa_verdict_at(&s.pred, &s.data, h),
+                Some(s.verdict),
+                "{}",
+                s.name
+            );
             // E2E anchors pre wit through the trace, never a previous height.
             assert!(s.data["k"].as_u64().unwrap() > 0, "{}", s.name);
             assert!(

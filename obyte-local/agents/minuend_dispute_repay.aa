@@ -1,0 +1,237 @@
+{
+	// MINUEND repay dispute AA (minuend-v2) — child of
+	// minuend_dispute_risk.aa (unified account F3, repay and interest).
+	//
+	// A proven predicate sends {verdict:'fraud', rollup, height,
+	// challenger} with 20000 bytes to the risk AA named in the trigger
+	// (trigger.data.risk), which hardcodes THIS address and forwards the
+	// verdict to the rollup. Claims pay 30000. Proofs come from
+	// crates/minuend-watch/src/prove_risk.rs.
+	//
+	// The getters between the 'shared risk getters' markers are identical
+	// in every risk AA, the 'shared chunk getters' in the four lending
+	// AAs (see minuend_dispute_risk.aa for the number and row
+	// conventions).
+	bounce_fees: { base: 10000 },
+	getters: "{
+		// ---- shared risk getters (identical in every minuend_dispute_* risk AA) ----
+		$in = ($l, $p, $root) => typeof($l) == 'string' AND typeof($p) == 'object'
+			AND is_valid_merkle_proof($l, $p) AND $p.root == $root;
+		// Shared challenge header: rollup, live height, committed roots,
+		// the op at k, the pre wit anchor and the post wit at k.
+		$head = ($d) => {
+			$rollup = $d.rollup;
+			if (typeof($rollup) != 'string' OR length($rollup) != 32 OR !is_valid_address($rollup))
+				bounce('bad rollup');
+			$h = $d.height;
+			$n = var[$rollup]['unit_count_' || $h];
+			if (!$h OR !$n) bounce('no height');
+			if (var[$rollup]['frozen_' || $h] OR timestamp >= (var[$rollup]['submitted_at_' || $h] otherwise 0) + 3600)
+				bounce('challenge not possible');
+			if ($d.trace_root != var[$rollup]['trace_root_' || $h] OR $d.ops_root != var[$rollup]['ops_root_' || $h])
+				bounce('stale roots');
+			$k = $d.k;
+			if (!is_integer($k) OR $k < 0 OR $k >= $n) bounce('bad k');
+			if (!$in($d.op, $d.ops_proof, $d.ops_root) OR $d.ops_proof.index != $k) bounce('bad ops proof');
+			$pre_wit = $d.pre_wit;
+			if ($k == 0){
+				if ($h == 1){
+					if ($pre_wit != '9O3Q8XIbeCtG/w9STgGEjZ/VtU2f2Ed2ZIcRjr59pKA=') bounce('bad pre wit');
+				} else {
+					if ($pre_wit != var[$rollup]['wit_root_' || ($h - 1)]) bounce('bad pre wit');
+				}
+			} else {
+				if (!$in($pre_wit, $d.pre_proof, $d.trace_root) OR $d.pre_proof.index != $k - 1) bounce('bad pre proof');
+			}
+			if (!$in($d.post_wit, $d.post_proof, $d.trace_root) OR $d.post_proof.index != $k) bounce('bad post proof');
+		};
+		// Row $pfx in tree $root: the proven member leaf, '' for a proven
+		// absence (adjacent pair around the prefix), false otherwise.
+		$get = ($o, $pfx, $root) => {
+			if (typeof($o) != 'object') return false;
+			if ($o.leaf)
+				return ($in($o.leaf, $o.proof, $root) AND starts_with($o.leaf, $pfx)) ? $o.leaf : false;
+			return ($in($o.left, $o.left_proof, $root) AND $in($o.right, $o.right_proof, $root)
+				AND $o.right_proof.index == $o.left_proof.index + 1
+				AND $o.left < $pfx AND $pfx < $o.right AND !starts_with($o.right, $pfx)) ? '' : false;
+		};
+		// First field after the prefix ('0' for an absent row).
+		$fld = ($l, $pfx) => {
+			if ($l == '') return '0';
+			$t = substring($l, length($pfx));
+			$i = index_of($t, ':');
+			return $i < 0 ? $t : substring($t, 0, $i);
+		};
+		// Exact decimal-string math (non-negative integers, <= 26 digits).
+		// $dig: canonical decimal of any length ($lt compares those);
+		// $num: one $add/$sub may take (<= 26 digits).
+		$dig = ($s) => typeof($s) == 'string' AND length($s) >= 1
+			AND ($s == '0' OR !starts_with($s, '0'))
+			AND index_of($s, '.') < 0 AND index_of($s, 'e') < 0 AND index_of($s, 'E') < 0
+			AND index_of($s, '-') < 0 AND index_of($s, '+') < 0;
+		$num = ($s) => $dig($s) AND length($s) <= 26;
+		$hi = ($a) => length($a) > 13 ? 0 + substring($a, 0, length($a) - 13) : 0;
+		$lo = ($a) => 0 + substring($a, length($a) > 13 ? length($a) - 13 : 0);
+		$fmt = ($x, $y) => {
+			$p = '0000000000000' || $y;
+			return $x > 0 ? $x || substring($p, length($p) - 13) : $y || '';
+		};
+		$add = ($a, $b) => {
+			$l = $lo($a) + $lo($b);
+			$c = $l >= 10000000000000 ? 1 : 0;
+			return $fmt($hi($a) + $hi($b) + $c, $l - $c * 10000000000000);
+		};
+		// $a >= $b required ($lt first).
+		$sub = ($a, $b) => {
+			$l = $lo($a) - $lo($b);
+			$c = $l < 0 ? 1 : 0;
+			return $fmt($hi($a) - $hi($b) - $c, $l + $c * 10000000000000);
+		};
+		$lt = ($a, $b) => length($a) < length($b) OR (length($a) == length($b) AND $a < $b);
+		// ---- end shared risk getters ----
+		// ---- shared chunk getters (borrow, repay, lpin, lpout AAs) ----
+		// Big decimals as 8 little-endian 7-digit chunks (up to 56
+		// digits): every chunk product stays below 1e14, inside Oscript's
+		// 15 significant digits.
+		// $arr: a decimal below 1e28 (4 chunks; chunks 4..7 are 0).
+		$arr = ($s) => {
+			$z = '0000000000000000000000000000' || $s;
+			$n = length($z);
+			return [0 + substring($z, $n - 7, 7), 0 + substring($z, $n - 14, 7), 0 + substring($z, $n - 21, 7), 0 + substring($z, $n - 28, 7), 0, 0, 0, 0];
+		};
+		// $str: chunks back to a canonical decimal string.
+		$str = ($a) => {
+			$t = $a[7] > 0 ? 7 : ($a[6] > 0 ? 6 : ($a[5] > 0 ? 5 : ($a[4] > 0 ? 4 : ($a[3] > 0 ? 3 : ($a[2] > 0 ? 2 : ($a[1] > 0 ? 1 : 0))))));
+			$f = substring(($a[6] + 10000000) || '', 1) || substring(($a[5] + 10000000) || '', 1) || substring(($a[4] + 10000000) || '', 1)
+				|| substring(($a[3] + 10000000) || '', 1) || substring(($a[2] + 10000000) || '', 1) || substring(($a[1] + 10000000) || '', 1)
+				|| substring(($a[0] + 10000000) || '', 1);
+			return $a[$t] || substring($f, 49 - 7 * $t);
+		};
+		// $lta: chunks $a < chunks $b.
+		$lta = ($a, $b) => $a[7] != $b[7] ? $a[7] < $b[7] : ($a[6] != $b[6] ? $a[6] < $b[6] : ($a[5] != $b[5] ? $a[5] < $b[5]
+			: ($a[4] != $b[4] ? $a[4] < $b[4] : ($a[3] != $b[3] ? $a[3] < $b[3] : ($a[2] != $b[2] ? $a[2] < $b[2]
+			: ($a[1] != $b[1] ? $a[1] < $b[1] : $a[0] < $b[0]))))));
+		// chunks x $f (0 <= $f < 1e7); the result must fit 56 digits.
+		$mulsm = ($a, $f) => {
+			$q0 = $a[0] * $f;
+			$q1 = $a[1] * $f + floor($q0 / 10000000);
+			$q2 = $a[2] * $f + floor($q1 / 10000000);
+			$q3 = $a[3] * $f + floor($q2 / 10000000);
+			$q4 = $a[4] * $f + floor($q3 / 10000000);
+			$q5 = $a[5] * $f + floor($q4 / 10000000);
+			$q6 = $a[6] * $f + floor($q5 / 10000000);
+			$q7 = $a[7] * $f + floor($q6 / 10000000);
+			return [$q0 % 10000000, $q1 % 10000000, $q2 % 10000000, $q3 % 10000000, $q4 % 10000000, $q5 % 10000000, $q6 % 10000000, $q7 % 10000000];
+		};
+		// chunks x chunks, both below 1e28 (chunks 4..7 zero).
+		$mul = ($a, $b) => {
+			$s0 = $a[0] * $b[0];
+			$s1 = $a[0] * $b[1] + $a[1] * $b[0] + floor($s0 / 10000000);
+			$s2 = $a[0] * $b[2] + $a[1] * $b[1] + $a[2] * $b[0] + floor($s1 / 10000000);
+			$s3 = $a[0] * $b[3] + $a[1] * $b[2] + $a[2] * $b[1] + $a[3] * $b[0] + floor($s2 / 10000000);
+			$s4 = $a[1] * $b[3] + $a[2] * $b[2] + $a[3] * $b[1] + floor($s3 / 10000000);
+			$s5 = $a[2] * $b[3] + $a[3] * $b[2] + floor($s4 / 10000000);
+			$s6 = $a[3] * $b[3] + floor($s5 / 10000000);
+			return [$s0 % 10000000, $s1 % 10000000, $s2 % 10000000, $s3 % 10000000, $s4 % 10000000, $s5 % 10000000, $s6 % 10000000, floor($s6 / 10000000)];
+		};
+		$adda = ($a, $b) => {
+			$t0 = $a[0] + $b[0];
+			$t1 = $a[1] + $b[1] + floor($t0 / 10000000);
+			$t2 = $a[2] + $b[2] + floor($t1 / 10000000);
+			$t3 = $a[3] + $b[3] + floor($t2 / 10000000);
+			$t4 = $a[4] + $b[4] + floor($t3 / 10000000);
+			$t5 = $a[5] + $b[5] + floor($t4 / 10000000);
+			$t6 = $a[6] + $b[6] + floor($t5 / 10000000);
+			$t7 = $a[7] + $b[7] + floor($t6 / 10000000);
+			return [$t0 % 10000000, $t1 % 10000000, $t2 % 10000000, $t3 % 10000000, $t4 % 10000000, $t5 % 10000000, $t6 % 10000000, $t7 % 10000000];
+		};
+		// ---- end shared chunk getters ----
+	}",
+	messages: {
+		cases: [
+			{
+				// F3 P-repay: r:{acct}:{asset}:{amount} against the pre and
+				// post pool:{asset}:{cash}:{lent}:{shares}:{rate}:{manager}
+				// and loan:{acct}:{asset}:{debt}:{since} rows. Interest settles at h - 1:
+				// i = floor(debt x rate x (h - 1 - since) / 1e12), exact in
+				// 7-digit chunks (rate and the height gap below 1e7).
+				// Repay: pool and loan exist, amount > 0, pay = min(amount,
+				// debt + i); post pool cash + pay, lent + i - pay (floored at
+				// 0); post loan debt + i - pay at h - 1, or no row at 0.
+				if: "{trigger.data.pred == 'repay'}",
+				init: "{
+					$head(trigger.data);
+					$risk = trigger.data.risk;
+					if (typeof($risk) != 'string' OR length($risk) != 32 OR !is_valid_address($risk))
+						bounce('bad risk');
+					$p = split(trigger.data.op, ':');
+					if (array_length($p) != 4 OR $p[0] != 'r') bounce('no fraud');
+					$h = trigger.data.height;
+					$pp = 'pool:' || $p[2] || ':';
+					$lp = 'loan:' || $p[1] || ':' || $p[2] || ':';
+					$C0 = '';
+					$P0 = $get(trigger.data.pool0, $pp, trigger.data.pre_wit);
+					$L0 = $get(trigger.data.loan0, $lp, trigger.data.pre_wit);
+					$P1 = $get(trigger.data.pool1, $pp, trigger.data.post_wit);
+					$L1 = $get(trigger.data.loan1, $lp, trigger.data.post_wit);
+					if (typeof($P0) == 'boolean' OR typeof($L0) == 'boolean' OR typeof($C0) == 'boolean'
+						OR typeof($P1) == 'boolean' OR typeof($L1) == 'boolean')
+						bounce('bad leaf proof');
+					$amt = $p[3];
+					if (length($amt) > 26) bounce('out of range');
+					// Pre-state values are canonical in any batch honest up
+					// to this op; only their length is checked here.
+					if ($P0 != '' AND $amt != '0' AND $L0 != ''){
+						$f = split($P0, ':');
+						if (array_length($f) != 7 OR length($f[2]) > 26 OR length($f[3]) > 26 OR length($f[5]) > 7)
+							bounce('out of range');
+						$g = split($L0 == '' ? 'loan:x:x:0:' || ($h - 1) : $L0, ':');
+						if (array_length($g) != 5 OR length($g[3]) > 26) bounce('out of range');
+						$dh = $h - 1 - $g[4];
+						if ($dh < 0 OR $dh > 9999999) bounce('out of range');
+						$x = $str($mulsm($mulsm($arr($g[3]), 0 + $f[5]), $dh));
+						$i = length($x) > 12 ? substring($x, 0, length($x) - 12) : '0';
+						if (length($i) > 26) bounce('out of range');
+						$owed = $add($g[3], $i);
+						$pay = $lt($amt, $owed) ? $amt : $owed;
+						$rest = $sub($owed, $pay);
+						$li = $add($f[3], $i);
+						if ($P1 == ($pp || $add($f[2], $pay) || ':' || ($lt($li, $pay) ? '0' : $sub($li, $pay)) || ':' || $f[4] || ':' || $f[5] || ':' || $f[6])
+							AND $L1 == ($rest == '0' ? '' : $lp || $rest || ':' || ($h - 1)))
+							bounce('no fraud');
+					}
+					if (trigger.output[[asset=base]] < 30000) bounce('need fee');
+				}",
+				messages: [
+					{
+						app: "payment",
+						payload: {
+							asset: "base",
+							outputs: [
+								{
+									address: "{trigger.data.risk}",
+									amount: 20000
+								}
+							]
+						}
+					},
+					{
+						app: "data",
+						payload: {
+							verdict: "fraud",
+							rollup: "{trigger.data.rollup}",
+							height: "{trigger.data.height}",
+							challenger: "{trigger.address}"
+						}
+					},
+					{
+						app: "state",
+						state: "{
+							var['fraud_' || trigger.data.height] = trigger.address;
+						}"
+					}
+				]
+			}
+		]
+	}
+}

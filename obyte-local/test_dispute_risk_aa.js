@@ -8,15 +8,15 @@
 // watcher's prover builds. Rust has already checked each claim against its
 // mirror of the AA; this test checks the AA agrees on-chain.
 //
-// Child AAs (minuend_dispute_supply.aa, F2) prove their predicates and
+// Child AAs (supply F2; borrow, repay, lpin, lpout F3) prove their predicates and
 // send the verdict through the risk AA, the only one the rollup trusts.
 //
 // Flow: bind the risk AA (set_dispute2), fund the submit pool, then per
 // scenario submit the batch's roots at the next height and post the claim.
 //   verdict: the height is frozen (2), the challenger is credited the slash,
 //            and the next scenario re-submits the same height.
-//   honest:  the claim bounces 'no fraud', the height stays live, and the
-//            next scenario submits on top of it.
+//   honest:  the claim bounces 'no fraud', the height stays live; claims on
+//            the same batch share it, the next batch goes on top of it.
 // Header negatives (stale roots, bad ops proof, bad side, unbound sender)
 // run against the first live honest height.
 //
@@ -63,10 +63,17 @@ function writeResolved(file, subs, out) {
 // slot stays unbound here (minuend_dispute.aa has its own E2E).
 // Children hash first (they carry no addresses), the risk AA hardcodes
 // them, the rollup hardcodes the risk AA.
-const CHILDREN = { supply: "RISK_SUPPLY_AA_HERE" }; // pred -> placeholder
-const CHILD_SRC = {
-  supply: writeResolved("minuend_dispute_supply.aa", {}, ".e2e_risk_supply.aa"),
+// pred -> placeholder in the risk AA; each child is minuend_dispute_<pred>.aa
+const CHILDREN = {
+  supply: "RISK_SUPPLY_AA_HERE",
+  borrow: "RISK_BORROW_AA_HERE",
+  repay: "RISK_REPAY_AA_HERE",
+  lpin: "RISK_LPIN_AA_HERE",
+  lpout: "RISK_LPOUT_AA_HERE",
 };
+const CHILD_SRC = {};
+for (const pred of Object.keys(CHILDREN))
+  CHILD_SRC[pred] = writeResolved(`minuend_dispute_${pred}.aa`, {}, `.e2e_risk_${pred}.aa`);
 const childSubs = {};
 for (const [pred, ph] of Object.entries(CHILDREN)) childSubs[ph] = chashOf(fs.readFileSync(CHILD_SRC[pred], "utf8"));
 const RISK_SRC = writeResolved("minuend_dispute_risk.aa", childSubs, ".e2e_risk.aa");
@@ -126,10 +133,11 @@ async function vars(aa) {
 async function main() {
   const scenarios = fixture();
   console.log(`fixture: ${scenarios.length} scenarios`);
-  network = await Network.create()
+  let net = Network.create()
     .with.agent({ rollup: ROLLUP_SRC })
-    .with.agent({ risk: RISK_SRC })
-    .with.agent({ supply: CHILD_SRC.supply })
+    .with.agent({ risk: RISK_SRC });
+  for (const pred of Object.keys(CHILDREN)) net = net.with.agent({ [pred]: CHILD_SRC[pred] });
+  network = await net
     .with.wallet({ operator: 2e14 })
     .with.wallet({ challenger: 1e10 })
     .run();
@@ -137,8 +145,11 @@ async function main() {
   const rollup = network.agent.rollup;
   const risk = network.agent.risk;
   if (rollup !== ROLLUP_ADDR || risk !== RISK_ADDR) throw new Error("address precompute mismatch");
-  const childAa = { supply: network.agent.supply };
-  if (childAa.supply !== childSubs.RISK_SUPPLY_AA_HERE) throw new Error("child address mismatch");
+  const childAa = {};
+  for (const [pred, ph] of Object.entries(CHILDREN)) {
+    childAa[pred] = network.agent[pred];
+    if (childAa[pred] !== childSubs[ph]) throw new Error(`child ${pred} address mismatch`);
+  }
   // Where a claim goes: risk-AA predicates to the risk AA, the rest to
   // their child with the risk AA named in the data.
   function target(pred, data) {
@@ -187,49 +198,79 @@ async function main() {
     if (res.error || res.resp.bounced) throw new Error(`submit h${h} failed: ` + (res.error || res.log).slice(0, 1500));
     roots[h] = stateRoot;
   }
+  // h: the next height to submit at. Claims on the batch that is already
+  // live at a height share that submission (honest claims stack); a
+  // verdict freezes the height, so the next batch re-submits it.
+  let live = null;
   for (const s of scenarios) {
-    await submit(s.submit);
-    const [aa, data, fee] = target(s.pred, Object.assign({ pred: s.pred, height: h, rollup }, s.data));
+    const key = JSON.stringify(s.submit);
+    let at;
+    if (live && live.key === key) {
+      at = live.h;
+    } else {
+      // Height-bound claims (interest) are judged at their batch height:
+      // fill the gap with live placeholder heights.
+      if (s.height != null) {
+        if (h > s.height) throw new Error(`${s.name}: fixture height ${s.height} already passed (h${h})`);
+        while (h < s.height) {
+          await submit({
+            trace_root: crypto.createHash("sha256").update("fill" + h).digest("base64"),
+            ops_root: crypto.createHash("sha256").update("fill-ops" + h).digest("base64"),
+            units_root: crypto.createHash("sha256").update("fill-u" + h).digest("base64"),
+            units_set_root: crypto.createHash("sha256").update("fill-s" + h).digest("base64"),
+            unit_count: 1,
+            wit_root: crypto.createHash("sha256").update("fill-w" + h).digest("base64"),
+            wit_count: 1,
+          });
+          h++;
+        }
+      }
+      await submit(s.submit);
+      at = h;
+      live = { h, key };
+      h++;
+    }
+    const [aa, data, fee] = target(s.pred, Object.assign({ pred: s.pred, height: at, rollup }, s.data));
     if (!s.verdict) {
       if (!firstHonest) {
-        firstHonest = { h, aa, data, fee };
+        firstHonest = { h: at, aa, data, fee };
         // Header negatives against this live height.
         await expectBounce(challenger, aa, Object.assign({}, data, { trace_root: s.data.ops_root }), fee, "stale roots", "wrong trace root");
         await expectBounce(challenger, aa, Object.assign({}, data, { k: 0 }), fee, "bad ops proof", "k does not match the ops proof");
         await expectBounce(challenger, aa, Object.assign({}, data, { side: "up" }), fee, "bad side", "unknown side");
-        await expectBounce(challenger, aa, Object.assign({}, data, { height: h + 7 }), fee, "no height", "height never submitted");
+        await expectBounce(challenger, aa, Object.assign({}, data, { height: at + 70 }), fee, "no height", "height never submitted");
       }
-      if (s.pred === "supply" && !firstChild) {
+      if (childAa[s.pred] && !firstChild) {
         firstChild = true;
         await expectBounce(challenger, aa, Object.assign({}, data, { risk: "nope" }), fee, "bad risk", "child claim without a risk AA");
       }
       await expectBounce(challenger, aa, data, fee, "no fraud", s.name);
       st = await vars(rollup);
-      if (Number(st["frozen_" + h] || 0) !== 0) fail(`${s.name}: honest h${h} frozen`);
-      console.log(`3. h${h} ${s.name}: honest claim bounced`);
-      h++;
+      if (Number(st["frozen_" + at] || 0) !== 0) fail(`${s.name}: honest h${at} frozen`);
+      console.log(`3. h${at} ${s.name}: honest claim bounced`);
     } else {
       const before = Number((await vars(rollup))["slash_reward_" + challengerAddr] || 0);
       const res = await send(challenger, aa, data, fee);
       st = await vars(rollup);
-      if (res.error || res.resp.bounced || Number(st["frozen_" + h]) !== 2) {
-        fail(`${s.name}: expected a verdict on h${h}, got ${(res.error || res.log).slice(0, 1500)}`);
-        h++;
+      if (res.error || res.resp.bounced || Number(st["frozen_" + at]) !== 2) {
+        fail(`${s.name}: expected a verdict on h${at}, got ${(res.error || res.log).slice(0, 1500)}`);
         continue;
       }
       const after = Number(st["slash_reward_" + challengerAddr] || 0);
       if (after - before !== SLASH_HALF) fail(`${s.name}: slash credit ${after - before}`);
       const rv = await vars(risk);
-      if (rv["fraud_" + h] !== challengerAddr) fail(`${s.name}: fraud_${h} not recorded`);
-      console.log(`3. h${h} ${s.name}: verdict, h${h} frozen`);
-      // The frozen height is re-submitted by the next scenario.
+      if (rv["fraud_" + at] !== challengerAddr) fail(`${s.name}: fraud_${at} not recorded by the risk AA`);
+      console.log(`3. h${at} ${s.name}: verdict, h${at} frozen`);
+      // The frozen height is re-submitted by the next batch.
+      h = at;
+      live = null;
     }
   }
 
   // ---- 4. a frozen height cannot be judged twice --------------------------
   st = await vars(rollup);
   if (Number(st.last_submitted) !== h && Number(st.last_submitted) !== h - 1)
-    fail("last_submitted drifted: " + st.last_submitted);
+    fail("last_submitted drifted: " + st.last_submitted + " h" + h);
   if (firstHonest) {
     await network.timetravel({ shift: "3601s" });
     await expectBounce(challenger, firstHonest.aa, firstHonest.data, firstHonest.fee, "challenge not possible", "claim after the window");

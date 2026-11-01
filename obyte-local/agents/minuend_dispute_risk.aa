@@ -31,7 +31,8 @@
 	// live in children whose addresses are hardcoded here (RISK_*_AA_HERE,
 	// substituted at deploy, children first). A child proves fraud and
 	// sends {verdict, rollup, height, challenger} + 20000 here; this AA
-	// forwards the verdict. Children: minuend_dispute_supply.aa (F2).
+	// forwards the verdict. Children: minuend_dispute_supply.aa (F2),
+	// minuend_dispute_borrow / _repay / _lpin / _lpout.aa (F3).
 	//
 	// The getters between the 'shared risk getters' markers are identical
 	// in every risk AA (Rust test risk_aas_share_their_getters).
@@ -159,7 +160,9 @@
 				// no address of this AA (it hardcodes theirs).
 				if: "{trigger.data.verdict}",
 				init: "{
-					if (trigger.address != 'RISK_SUPPLY_AA_HERE')
+					$a = trigger.address;
+					if ($a != 'RISK_SUPPLY_AA_HERE' AND $a != 'RISK_BORROW_AA_HERE' AND $a != 'RISK_REPAY_AA_HERE'
+						AND $a != 'RISK_LPIN_AA_HERE' AND $a != 'RISK_LPOUT_AA_HERE')
 						bounce('not a risk child');
 					if (trigger.data.verdict != 'fraud' OR typeof(trigger.data.rollup) != 'string' OR length(trigger.data.rollup) != 32)
 						bounce('bad verdict');

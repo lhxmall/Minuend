@@ -2731,7 +2731,14 @@ mod tests {
         let empty = minuend_state::obyte_merkle::root(&[]);
         assert!(!aa.contains(&format!("'{empty}'")), "stale empty sentinel");
         // The risk dispute AAs anchor their shared header the same way.
-        for f in ["minuend_dispute_risk.aa", "minuend_dispute_supply.aa"] {
+        for f in [
+            "minuend_dispute_risk.aa",
+            "minuend_dispute_supply.aa",
+            "minuend_dispute_borrow.aa",
+            "minuend_dispute_repay.aa",
+            "minuend_dispute_lpin.aa",
+            "minuend_dispute_lpout.aa",
+        ] {
             // (crates/minuend-watch RISK_AA_FILES)
             let risk = std::fs::read_to_string(format!(
                 "{}/../../obyte-local/agents/{f}",

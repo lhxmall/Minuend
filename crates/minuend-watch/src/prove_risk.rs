@@ -22,10 +22,25 @@ use minuend_state::obyte_merkle;
 use serde_json::{json, Map, Value};
 
 /// Predicates the risk dispute AA judges (the poster routes these there).
-pub const RISK_PREDS: &[&str] = &["transfer", "supply"];
+pub const RISK_PREDS: &[&str] = &["transfer", "supply", "borrow", "repay", "lpin", "lpout"];
 
 /// Every risk dispute AA (the risk AA and its children).
-pub const RISK_AA_FILES: &[&str] = &["minuend_dispute_risk.aa", "minuend_dispute_supply.aa"];
+pub const RISK_AA_FILES: &[&str] = &[
+    "minuend_dispute_risk.aa",
+    "minuend_dispute_supply.aa",
+    "minuend_dispute_borrow.aa",
+    "minuend_dispute_repay.aa",
+    "minuend_dispute_lpin.aa",
+    "minuend_dispute_lpout.aa",
+];
+
+/// The lending AAs, which also share the chunk-math getters.
+pub const LENDING_AA_FILES: &[&str] = &[
+    "minuend_dispute_borrow.aa",
+    "minuend_dispute_repay.aa",
+    "minuend_dispute_lpin.aa",
+    "minuend_dispute_lpout.aa",
+];
 
 /// Most decimal digits an AA input may have: two 13-digit chunks keep
 /// every partial sum below 15 significant digits.
@@ -40,6 +55,12 @@ pub fn risk_proof(batch: &Batch, k: usize, op: &str, replay_pre: &[String]) -> O
     }
     if op.starts_with("ia:") || op.starts_with("mi:") {
         return supply_proof(batch, k, op, &pre);
+    }
+    if op.starts_with("b:") || op.starts_with("r:") {
+        return lend_proof(batch, k, op, &pre);
+    }
+    if op.starts_with("pd:") || op.starts_with("pw:") {
+        return lp_proof(batch, k, op, &pre);
     }
     None
 }
@@ -298,6 +319,286 @@ fn supply_proof(batch: &Batch, k: usize, op: &str, pre: &[String]) -> Option<Bui
     }
 }
 
+/// Largest height gap the AA multiplies interest by (one 7-digit chunk).
+pub const MAX_AA_HEIGHT_GAP: u64 = 9_999_999;
+
+/// `floor(debt × rate × dh / 1e12)` exactly (the AA: chunked products,
+/// then the last 12 digits dropped). Matches `lending::accrued` wherever
+/// that does not saturate.
+pub fn interest(debt: u128, rate: u128, dh: u128) -> Option<u128> {
+    let x = debt.checked_mul(rate)?;
+    let (q, r) = (x / 1_000_000_000_000, x % 1_000_000_000_000);
+    q.checked_mul(dh)?
+        .checked_add(r.checked_mul(dh)? / 1_000_000_000_000)
+}
+
+/// Fields of `pool:{asset}:{cash}:{lent}:{shares}:{rate}:{manager}`.
+fn pool_fields(l: &str) -> Option<(u128, u128, u128, u128, String)> {
+    let f: Vec<&str> = l.split(':').collect();
+    if f.len() != 7 || f[0] != "pool" || f[5].len() > 7 {
+        return None;
+    }
+    Some((
+        aa_num(f[2])?,
+        aa_num(f[3])?,
+        aa_num(f[4])?,
+        aa_num(f[5])?,
+        f[6].to_string(),
+    ))
+}
+
+/// F3a rule for `b:`/`r:{acct}:{asset}:{amount}` at rollup height `h`
+/// over the pre/post `pool:` and `loan:` rows and the pre `cl:` row
+/// ("" = absent). Interest settles at `h - 1` (the height units of `h`
+/// run at). Borrow: the pool must exist, amount in 1..=cash, the new debt
+/// within the credit limit; post rows are exactly
+/// `pool:{a}:{cash-amt}:{lent+i+amt}:..` and `loan:..:{debt+i+amt}:{h-1}`.
+/// Repay: the loan must exist, amount > 0, `pay = min(amount, owed)`;
+/// post `pool:{a}:{cash+pay}:{max(0, lent+i-pay)}:..` and the loan row
+/// with `owed - pay` (removed at 0).
+#[allow(clippy::too_many_arguments)]
+pub fn lend_is_fraud(
+    op: &str,
+    h: u64,
+    pool0: &str,
+    loan0: &str,
+    cl0: &str,
+    pool1: &str,
+    loan1: &str,
+) -> Option<bool> {
+    let p: Vec<&str> = op.split(':').collect();
+    if p.len() != 4 || (p[0] != "b" && p[0] != "r") {
+        return Some(false);
+    }
+    let borrow = p[0] == "b";
+    let (acct, asset) = (p[1], p[2]);
+    let amt = aa_num(p[3])?;
+    if pool0.is_empty() || amt == 0 {
+        return Some(true);
+    }
+    let (cash, lent, shares, rate, mgr) = pool_fields(pool0)?;
+    let (debt, since) = if loan0.is_empty() {
+        if !borrow {
+            return Some(true);
+        }
+        (0, h.checked_sub(1)?)
+    } else {
+        let f: Vec<&str> = loan0.split(':').collect();
+        if f.len() != 5 || !dig(f[4]) {
+            return None;
+        }
+        (aa_num(f[3])?, f[4].parse().ok()?)
+    };
+    let dh = h.checked_sub(1)?.checked_sub(since)?;
+    if dh > MAX_AA_HEIGHT_GAP {
+        return None;
+    }
+    let i = interest(debt, rate, dh.into())?;
+    if i.to_string().len() > MAX_AA_DIGITS {
+        return None;
+    }
+    let owed = debt + i;
+    let now = h - 1;
+    let (cash1, lent1, debt1) = if borrow {
+        let limit = if cl0.is_empty() {
+            0
+        } else {
+            aa_num(&fld(cl0, &format!("cl:{acct}:{asset}:")))?
+        };
+        let d1 = owed + amt;
+        if amt > cash || limit < d1 {
+            return Some(true);
+        }
+        (cash - amt, lent + i + amt, d1)
+    } else {
+        let pay = amt.min(owed);
+        (cash + pay, (lent + i).saturating_sub(pay), owed - pay)
+    };
+    let want_pool = format!("pool:{asset}:{cash1}:{lent1}:{shares}:{rate}:{mgr}");
+    let want_loan = if debt1 == 0 {
+        String::new()
+    } else {
+        format!("loan:{acct}:{asset}:{debt1}:{now}")
+    };
+    Some(pool1 != want_pool || loan1 != want_loan)
+}
+
+fn lend_rows(op: &str) -> Option<(String, String, String)> {
+    let p: Vec<&str> = op.split(':').collect();
+    let (acct, asset) = (p.get(1)?, p.get(2)?);
+    Some((
+        format!("pool:{asset}:"),
+        format!("loan:{acct}:{asset}:"),
+        format!("cl:{acct}:{asset}:"),
+    ))
+}
+
+/// The `borrow`/`repay` claim for a `b:`/`r:` op at `k`, fraud or not.
+pub fn lend_claim(batch: &Batch, k: usize, op: &str, pre: &[String]) -> Option<BuiltProof> {
+    let post = batch.leaf_trace.get(k)?;
+    let (pool, loan, cl) = lend_rows(op)?;
+    let mut d = header(batch, k, op, pre)?;
+    d.insert("pool0".into(), row_leaf(pre, &pool)?.1);
+    d.insert("loan0".into(), row_leaf(pre, &loan)?.1);
+    d.insert("cl0".into(), row_leaf(pre, &cl)?.1);
+    d.insert("pool1".into(), row_leaf(post, &pool)?.1);
+    d.insert("loan1".into(), row_leaf(post, &loan)?.1);
+    Some(BuiltProof {
+        pred: if op.starts_with("b:") {
+            "borrow"
+        } else {
+            "repay"
+        }
+        .into(),
+        data: Value::Object(d),
+    })
+}
+
+fn lend_proof(batch: &Batch, k: usize, op: &str, pre: &[String]) -> Option<BuiltProof> {
+    let post = batch.leaf_trace.get(k)?;
+    let (pool, loan, cl) = lend_rows(op)?;
+    let fraud = lend_is_fraud(
+        op,
+        batch.checkpoint.height,
+        &row_leaf(pre, &pool)?.0,
+        &row_leaf(pre, &loan)?.0,
+        &row_leaf(pre, &cl)?.0,
+        &row_leaf(post, &pool)?.0,
+        &row_leaf(post, &loan)?.0,
+    );
+    (fraud == Some(true)).then(|| lend_claim(batch, k, op, pre))?
+}
+
+/// F3b rule for `pd:{acct}:{asset}:{amount}` / `pw:{acct}:{asset}:
+/// {shares}` over the pre/post `pool:` and `lp:` rows. `q` is the
+/// claimed quotient (the AA checks `q·D <= N < (q+1)·D`): for pd the
+/// minted shares `floor(amount·shares / max(cash+lent, 1))` (= amount on
+/// an empty pool), for pw the payout `floor(shares·(cash+lent) / pool
+/// shares)`. pd: pool must exist, minted > 0; post pool
+/// `{cash+amt}:{lent}:{shares+minted}`, lp `+minted`. pw: 0 < shares <=
+/// held, 0 < out <= cash; post pool `{cash-out}:{lent}:{shares-burnt}`,
+/// lp `-burnt` (removed at 0). `None` for a wrong `q` or out of range.
+pub fn lp_is_fraud(
+    op: &str,
+    q: &str,
+    pool0: &str,
+    lp0: &str,
+    pool1: &str,
+    lp1: &str,
+) -> Option<bool> {
+    let p: Vec<&str> = op.split(':').collect();
+    if p.len() != 4 || (p[0] != "pd" && p[0] != "pw") {
+        return Some(false);
+    }
+    let deposit = p[0] == "pd";
+    let (acct, asset) = (p[1], p[2]);
+    let amt = aa_num(p[3])?;
+    if pool0.is_empty() || amt == 0 {
+        return Some(true);
+    }
+    let (cash, lent, shares, rate, mgr) = pool_fields(pool0)?;
+    let held = if lp0.is_empty() {
+        0
+    } else {
+        aa_num(&fld(lp0, &format!("lp:{acct}:{asset}:")))?
+    };
+    if !deposit && (amt > held || shares == 0) {
+        return Some(true);
+    }
+    let value = cash + lent;
+    let (n, dv) = if deposit {
+        if shares == 0 {
+            (amt, 1)
+        } else {
+            (amt.checked_mul(shares)?, value.max(1))
+        }
+    } else {
+        (amt.checked_mul(value)?, shares)
+    };
+    let q = aa_num(q)?;
+    let qd = q.checked_mul(dv)?;
+    if qd > n || n >= qd.checked_add(dv)? {
+        return None;
+    }
+    let (cash1, shares1, held1) = if deposit {
+        if q == 0 {
+            return Some(true);
+        }
+        (cash + amt, shares + q, held + q)
+    } else {
+        if q == 0 || q > cash {
+            return Some(true);
+        }
+        (cash - q, shares - amt, held - amt)
+    };
+    let want_pool = format!("pool:{asset}:{cash1}:{lent}:{shares1}:{rate}:{mgr}");
+    let want_lp = if held1 == 0 {
+        String::new()
+    } else {
+        format!("lp:{acct}:{asset}:{held1}")
+    };
+    Some(pool1 != want_pool || lp1 != want_lp)
+}
+
+/// The honest quotient for an `lp` claim (pre rows only).
+pub fn lp_quotient(op: &str, pool0: &str) -> Option<u128> {
+    let p: Vec<&str> = op.split(':').collect();
+    let amt = aa_num(p.get(3)?)?;
+    let (cash, lent, shares, _, _) = pool_fields(pool0)?;
+    Some(if p[0] == "pd" {
+        if shares == 0 {
+            amt
+        } else {
+            amt.checked_mul(shares)? / (cash + lent).max(1)
+        }
+    } else {
+        amt.checked_mul(cash + lent)? / shares.max(1)
+    })
+}
+
+/// The `lpin`/`lpout` claim for a `pd:`/`pw:` op at `k`, fraud or not.
+pub fn lp_claim(batch: &Batch, k: usize, op: &str, pre: &[String]) -> Option<BuiltProof> {
+    let post = batch.leaf_trace.get(k)?;
+    let p: Vec<&str> = op.split(':').collect();
+    let (pool, lp) = (
+        format!("pool:{}:", p.get(2)?),
+        format!("lp:{}:{}:", p.get(1)?, p[2]),
+    );
+    let (pool0, pool0_obj) = row_leaf(pre, &pool)?;
+    let q = lp_quotient(op, &pool0).unwrap_or(0);
+    let mut d = header(batch, k, op, pre)?;
+    d.insert("q".into(), q.to_string().into());
+    d.insert("pool0".into(), pool0_obj);
+    d.insert("lp0".into(), row_leaf(pre, &lp)?.1);
+    d.insert("pool1".into(), row_leaf(post, &pool)?.1);
+    d.insert("lp1".into(), row_leaf(post, &lp)?.1);
+    Some(BuiltProof {
+        pred: if op.starts_with("pd:") {
+            "lpin"
+        } else {
+            "lpout"
+        }
+        .into(),
+        data: Value::Object(d),
+    })
+}
+
+fn lp_proof(batch: &Batch, k: usize, op: &str, pre: &[String]) -> Option<BuiltProof> {
+    let c = lp_claim(batch, k, op, pre)?;
+    let post = batch.leaf_trace.get(k)?;
+    let p: Vec<&str> = op.split(':').collect();
+    let (pool, lp) = (format!("pool:{}:", p[2]), format!("lp:{}:{}:", p[1], p[2]));
+    let fraud = lp_is_fraud(
+        op,
+        c.data["q"].as_str()?,
+        &row_leaf(pre, &pool)?.0,
+        &row_leaf(pre, &lp)?.0,
+        &row_leaf(post, &pool)?.0,
+        &row_leaf(post, &lp)?.0,
+    );
+    (fraud == Some(true)).then_some(c)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -349,19 +650,31 @@ mod tests {
     /// Every risk AA carries the same header, row and math getters.
     #[test]
     fn risk_aas_share_their_getters() {
-        let shared = |f: &str| -> String {
+        let shared = |f: &str, marker: &str| -> String {
             let src = std::fs::read_to_string(format!(
                 "{}/../../obyte-local/agents/{f}",
                 env!("CARGO_MANIFEST_DIR")
             ))
             .unwrap();
-            let a = src.find("// ---- shared risk getters").expect(f);
-            let b = src.find("// ---- end shared risk getters").expect(f);
+            let a = src.find(&format!("// ---- {marker}")).expect(f);
+            let b = src.find(&format!("// ---- end {marker}")).expect(f);
             src[a..b].to_string()
         };
-        let base = shared("minuend_dispute_risk.aa");
+        let base = shared("minuend_dispute_risk.aa", "shared risk getters");
         for f in RISK_AA_FILES {
-            assert_eq!(shared(f), base, "{f} drifted from minuend_dispute_risk.aa");
+            assert_eq!(
+                shared(f, "shared risk getters"),
+                base,
+                "{f} drifted from minuend_dispute_risk.aa"
+            );
+        }
+        let chunk = shared(LENDING_AA_FILES[0], "shared chunk getters");
+        for f in LENDING_AA_FILES {
+            assert_eq!(
+                shared(f, "shared chunk getters"),
+                chunk,
+                "{f} chunk getters drifted"
+            );
         }
     }
 
