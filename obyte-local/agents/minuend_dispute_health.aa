@@ -133,6 +133,44 @@
 	messages: {
 		cases: [
 			{
+				// A valued bal: / loan: row from the row AAs. First: its data
+				// carries no pred, and comparing a missing (false) pred with a
+				// string is an Oscript error, so the pred cases must not see it.
+				if: "{trigger.data.term}",
+				init: "{
+					$c = trigger.data.challenger;
+					$ph = var['f_' || $c];
+					if (!(trigger.address == 'HEALTH_BAL_AA_HERE' AND $ph == 1) AND !(trigger.address == 'HEALTH_LOAN_AA_HERE' AND $ph == 2))
+						bounce('not a row AA');
+					$rollup = var['r_' || $c];
+					$h = var['h_' || $c];
+					if (!$rollup OR trigger.data.n != var['n_' || $c]) bounce('stale row');
+					if (var[$rollup]['frozen_' || $h] OR timestamp >= (var[$rollup]['submitted_at_' || $h] otherwise 0) + 3600)
+						bounce('challenge not possible');
+					if (var[$rollup][(var['m_' || $c] == 2 ? 'wit_root_' : 'trace_root_') || $h] != var['t_' || $c]) bounce('stale roots');
+					// ct/lt ride as 'q' || value (trigger.data would turn a
+					// bare number into a 15-digit one).
+					$ct = substring(trigger.data.ct, 1);
+					$lt1 = substring(trigger.data.lt, 1);
+					if (length($ct) > 26 OR length($lt1) > 26) bounce('out of range');
+					$cv = $add(var['cv_' || $c], $ct);
+					$lv = $add(var['lv_' || $c], $lt1);
+					if (length($cv) > 26 OR length($lv) > 26) bounce('out of range');
+				}",
+				messages: [
+					{
+						app: "state",
+						state: "{
+							var['n_' || $c] = trigger.data.n + 1;
+							var['cv_' || $c] = $cv;
+							var['lv_' || $c] = $lv;
+							if (trigger.data.unp) var['u_' || $c] = 1;
+							if (trigger.data.net) var['x_' || $c] = 1;
+						}"
+					}
+				]
+			},
+			{
 				if: "{trigger.data.pred == 'health' AND trigger.data.step == 'open'}",
 				init: "{
 					$d = trigger.data;
@@ -178,42 +216,6 @@
 							var['lv_' || $c] = '0';
 							var['u_' || $c] = 0;
 							var['x_' || $c] = 0;
-						}"
-					}
-				]
-			},
-			{
-				// A valued bal: / loan: row from the row AAs.
-				if: "{trigger.data.term}",
-				init: "{
-					$c = trigger.data.challenger;
-					$ph = var['f_' || $c];
-					if (!(trigger.address == 'HEALTH_BAL_AA_HERE' AND $ph == 1) AND !(trigger.address == 'HEALTH_LOAN_AA_HERE' AND $ph == 2))
-						bounce('not a row AA');
-					$rollup = var['r_' || $c];
-					$h = var['h_' || $c];
-					if (!$rollup OR trigger.data.n != var['n_' || $c]) bounce('stale row');
-					if (var[$rollup]['frozen_' || $h] OR timestamp >= (var[$rollup]['submitted_at_' || $h] otherwise 0) + 3600)
-						bounce('challenge not possible');
-					if (var[$rollup][(var['m_' || $c] == 2 ? 'wit_root_' : 'trace_root_') || $h] != var['t_' || $c]) bounce('stale roots');
-					// ct/lt ride as 'q' || value (trigger.data would turn a
-					// bare number into a 15-digit one).
-					$ct = substring(trigger.data.ct, 1);
-					$lt1 = substring(trigger.data.lt, 1);
-					if (length($ct) > 26 OR length($lt1) > 26) bounce('out of range');
-					$cv = $add(var['cv_' || $c], $ct);
-					$lv = $add(var['lv_' || $c], $lt1);
-					if (length($cv) > 26 OR length($lv) > 26) bounce('out of range');
-				}",
-				messages: [
-					{
-						app: "state",
-						state: "{
-							var['n_' || $c] = trigger.data.n + 1;
-							var['cv_' || $c] = $cv;
-							var['lv_' || $c] = $lv;
-							if (trigger.data.unp) var['u_' || $c] = 1;
-							if (trigger.data.net) var['x_' || $c] = 1;
 						}"
 					}
 				]
