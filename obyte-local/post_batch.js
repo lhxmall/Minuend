@@ -26,9 +26,9 @@ const {
 } = require("./batch_frames");
 // ===== CONFIG: PERP governance asset ================================
 // Set to the real PERP asset id once issued; must match deploy_testnet.js.
-// devnet (default) has no issued asset: fall back to 'base' — the
-// perp-deposit branch is keyed on trigger.data.deposit_perp, so base can
-// never reach it here.
+// devnet (default) has no issued asset: fall back to 'base' — the vault's
+// asset table refuses any non-zero asset id that maps to base, so asset 1
+// is simply unusable on devnet.
 let PERP_ASSET_ID = "PERP_ASSET_ID_HERE";
 // ====================================================================
 
@@ -55,9 +55,8 @@ if (process.env.testnet) {
   process.env.mainnet = "1";
 } else {
   process.env.devnet = "1";
-  // devnet has no issued asset: fall back to 'base' — the perp-deposit
-  // branch is keyed on trigger.data.deposit_perp, so base can never reach
-  // it here.
+  // devnet has no issued asset: fall back to 'base' (asset 1 then bounces
+  // 'unknown asset' in the vault).
   PERP_ASSET_ID = "base";
 }
 

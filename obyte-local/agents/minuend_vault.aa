@@ -14,68 +14,81 @@
 	//   node = sha256(left_hex + right_hex) -> hex
 	//   leaf = sha256(bal: + address + : + asset_id + : + balance_decimal
 	//                 + : + withdrawn_decimal) -> hex
-	// one leaf per (address, sidechain asset). This vault pays asset 0
-	// (base) only: withdraw requires amount, withdrawn, leaf_account,
-	// balance, shard, proof. shard = the account shard index 0..15;
-	// withdrawn = the asset-0 leaf's cumulative withdrawal total
-	// W — the sidechain's own debit record and the ONLY payment authority
+	// one leaf per (address, sidechain asset). MULTI-ASSET (C4): every
+	// asset in the vault's asset table can be deposited and is withdrawn
+	// against its OWN leaf and its OWN wd_ watermark. withdraw requires
+	// amount, withdrawn, leaf_account, balance, shard, proof and an
+	// optional asset (sidechain asset id, default 0). shard = the account
+	// shard index 0..15; withdrawn = that asset leaf's cumulative
+	// withdrawal total W — the sidechain's own debit record and the ONLY
+	// payment authority
 	// (#37-11): the gate is amount + wd_<addr> <= withdrawn, so payouts are
 	// bounded by debited-withdrawn bytes, wd_ advances kill stale-leaf
 	// replays, and later forests raise W so sequential withdrawals never
 	// dead-end (the old min(collateral, withdrawn) gate brick accounts
 	// whose W exceed their residual collateral; amount non-negative;
-	// decimal strings capped at 15 chars). PERP (asset 1) payouts stay
-	// disabled until the multi-asset vault (C4). proof = sibling list within the
+	// decimal strings capped at 15 chars). proof = sibling list within the
 	// shard tree (depth <= 16); the AA folds it, extracts the claimed
 	// shard root via substring(shard*64, 64) and compares.
 	// #37-4: the finalized forest must fold to the rollup's stored
 	// aa_root_<h> before any shard root is consulted.
 	// Empty shards commit a distinct sentinel root off-chain so zero-proofs
 	// cannot hop shards. ROLLUP_AA_HERE is substituted at deploy/test time.
-	// State vars: wd_<addr> (cumulative base withdrawn), pperp_<addr>
-	// (PERP deposits received).
+	//
+	// Asset table (sidechain asset id -> Obyte asset), mirrored from the
+	// sidechain genesis registry (minuend_types::genesis_assets): 0 = base,
+	// 1 = PERP (PERP_ASSET_ID_HERE, substituted at deploy). The table is
+	// fixed per vault definition — this vault has no owner key, so a new
+	// vault-held asset ships with a new vault version (funds migrate via
+	// the same finalized-root withdrawal path). Only asset 0 may be base:
+	// a table that maps any other id to base bounces every trigger for
+	// that id, so a mis-substituted placeholder can never pay base out
+	// against a non-base leaf.
+	// State vars: wd_<asset>_<addr> (cumulative paid out of that asset),
+	// dep_<asset>_<addr> (deposits received; reconciliation mirror of the
+	// sidechain's AssetDeposit credits, which key on the paying unit).
 	bounce_fees: { base: 10000 },
 	messages: {
 		cases: [
 			{
+				// Deposit of any table asset: {deposit:1[, asset:<id>]}.
+				// Base deposits pay amount + the 10000 bounce fee; asset
+				// deposits pay the asset and exactly the base bounce fee
+				// (extra base would be swallowed uncredited: the sidechain
+				// evidence credits one output in the op's asset).
 				if: "{trigger.data.deposit}",
 				init: "{
-					if (trigger.output[[asset=base]] - 10000 <= 0)
+					$assets = {'0': 'base', '1': 'PERP_ASSET_ID_HERE'};
+					$aid = (trigger.data.asset otherwise 0) || '';
+					$obyte = $assets[$aid];
+					if (!$obyte OR ($aid != '0' AND $obyte == 'base'))
+						bounce('unknown asset');
+					$amt = $obyte == 'base' ? trigger.output[[asset=base]] - 10000 : trigger.output[[asset=$obyte]];
+					if ($amt <= 0)
 						bounce('deposit too small');
+					if ($obyte != 'base' AND trigger.output[[asset=base]] > 10000)
+						bounce('mixed deposit');
 				}",
 				messages: [
 					{
 						app: "state",
 						state: "{
-						}"
-					}
-				]
-			},
-			{
-				// PERP governance asset deposit: credits pperp_<address>,
-				// the reconciliation mirror of the sidechain's PERP AssetDeposit
-				// credits (keyed by aa_unit). Without this explicit case
-				// ocore's auto-bounce would swallow the asset-bearing
-				// payment; here it is accepted and ledgered instead.
-				if: "{trigger.data.deposit_perp}",
-				init: "{
-					if (!(trigger.output[[asset='PERP_ASSET_ID_HERE']] > 0))
-						bounce('bad deposit');
-				}",
-				messages: [
-					{
-						app: "state",
-						state: "{
-							var['pperp_' || trigger.address] = (var['pperp_' || trigger.address] otherwise 0) + trigger.output[[asset='PERP_ASSET_ID_HERE']];
+							var['dep_' || $aid || '_' || trigger.address] += $amt;
 						}"
 					}
 				]
 			},
 			{
 				// PROOF-GATED withdrawal against the rollup AA's finalized
-				// aa_forest. Payment authority = the proven asset-0 leaf's W.
+				// aa_forest. Payment authority = the proven asset leaf's W.
 				if: "{trigger.data.withdraw}",
 				init: "{
+					$assets = {'0': 'base', '1': 'PERP_ASSET_ID_HERE'};
+					$aid = (trigger.data.asset otherwise 0) || '';
+					$obyte = $assets[$aid];
+					if (!$obyte OR ($aid != '0' AND $obyte == 'base'))
+						bounce('unknown asset');
+					$wd = 'wd_' || $aid || '_' || trigger.address;
 					$lf = var['ROLLUP_AA_HERE']['last_finalized'];
 					$h = $lf;
 					if (!$lf)
@@ -140,24 +153,24 @@
 					if (trigger.data.leaf_account != trigger.address
 						OR length(trigger.data.balance) > 15 OR length(trigger.data.withdrawn) > 15
 						OR trigger.data.amount < 0
-						OR trigger.data.amount + (var['wd_' || trigger.address] otherwise 0) > trigger.data.withdrawn)
+						OR trigger.data.amount + (var[$wd] otherwise 0) > trigger.data.withdrawn)
 						bounce('bad claim amount');
 					$fold = ($acc, $i, $sib) => (!$acc OR !$sib.hash) ? false
 						: sha256(($sib.right ? $acc || $sib.hash : $sib.hash || $acc), 'hex');
 					$root = reduce(trigger.data.proof, 16, $fold,
-						sha256('bal:' || trigger.data.leaf_account || ':0:' || trigger.data.balance || ':' || trigger.data.withdrawn, 'hex'));
+						sha256('bal:' || trigger.data.leaf_account || ':' || $aid || ':' || trigger.data.balance || ':' || trigger.data.withdrawn, 'hex'));
 					// Extract the claimed shard's root from the 1024-hex forest.
 					if ($root != substring($src, $shard * 64, 64))
 						bounce('bad merkle root');
 				}",
 				messages: [
 					{
-						// A zero-amount claim emits no base output — Oscript
+						// A zero-amount claim emits no output — Oscript
 						// forbids 0-amount outputs.
 						if: "{trigger.data.amount > 0}",
 						app: "payment",
 						payload: {
-							asset: "base",
+							asset: "{$obyte}",
 							outputs: [
 								{
 									address: "{trigger.address}",
@@ -169,7 +182,7 @@
 					{
 						app: "state",
 						state: "{
-							var['wd_' || trigger.address] += trigger.data.amount;
+							var[$wd] += trigger.data.amount;
 						}"
 					}
 				]

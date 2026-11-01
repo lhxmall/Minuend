@@ -1780,6 +1780,33 @@ mod tests {
         assert_eq!(ops_element("ff", &w), format!("w:{hexa}:0:7:9"));
     }
 
+    /// The vault AA's fixed asset table (C4) must mirror every vault-held
+    /// entry of the genesis registry: a sidechain asset the vault cannot
+    /// map would be creditable but never withdrawable, and vice versa.
+    #[test]
+    fn vault_asset_table_mirrors_genesis_registry() {
+        let src = include_str!("../../../obyte-local/agents/minuend_vault.aa");
+        let mut entries: Vec<String> = minuend_types::genesis_assets()
+            .iter()
+            .filter_map(|(id, info)| match info.origin {
+                minuend_types::AssetOrigin::ObyteBase => Some(format!("'{}': 'base'", id.0)),
+                minuend_types::AssetOrigin::ObyteAsset(a) => {
+                    assert_eq!(a, minuend_types::PERP_ASSET, "only PERP is vault-held");
+                    Some(format!(
+                        "'{}': '{}'",
+                        id.0,
+                        minuend_types::PERP_ASSET_PLACEHOLDER
+                    ))
+                }
+                minuend_types::AssetOrigin::Native => None,
+            })
+            .collect();
+        entries.sort();
+        let table = format!("$assets = {{{}}};", entries.join(", "));
+        // Deposit and withdraw cases carry the same table.
+        assert_eq!(src.matches(&table).count(), 2, "vault table != {table}");
+    }
+
     #[test]
     fn evidence_asset_must_match_op_asset() {
         // A base payment declared as collateral, but the op claims PERP.

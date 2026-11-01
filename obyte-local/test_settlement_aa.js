@@ -56,7 +56,7 @@ const { Network } = Testkit({
 const objectHash = require("ocore/object_hash.js");
 const parseOjson = require("ocore/formula/parse_ojson").parse;
 
-const PERP_ASSET = "base"; // devnet: no issued asset; deposit_perp branch keyed by data, not asset
+const PERP_ASSET = "base"; // devnet: no issued asset; the vault refuses asset 1 when it maps to base
 
 function sha256Hex(s) {
   return crypto.createHash("sha256").update(s, "utf8").digest("hex");
