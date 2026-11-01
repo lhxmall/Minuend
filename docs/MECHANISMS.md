@@ -1,26 +1,27 @@
 # MINUEND 机制详解（Mechanism Reference）
 
-本文是 MINUEND 所有运行机制的完整参考，面向需要理解或复现每一层内部行为
-的读者。概览见 [README](../README.md)；设计动机叙事版见
-[PROTOCOL.md](PROTOCOL.md)。本文按"机制 → 精确规则 → 边界情况"逐层展开，
-所有数字均可在 `crates/minuend-types/src/lib.rs` 找到对应常量。
+本文是 MINUEND 统一账户链各层机制的参考，面向需要理解或复现内部行为的
+读者。概览见 [README](../README.zh-CN.md)；设计动机见
+[PROTOCOL.md](PROTOCOL.md)。数字都能在 `crates/minuend-types/src/lib.rs`
+和各模块（`minuend-state/src/{lending,venue,trigger,issue,liquidation}.rs`）
+找到对应常量。原生订单簿、逐仓保证金、资金费率已在统一账户改造中删除。
 
 ---
 
 ## 目录
 
-1. [账本与定值体系](#1-账本与定值体系)
+1. [定值与标识](#1-定值与标识)
 2. [DAG 与单元](#2-dag-与单元)
-3. [订单簿撮合](#3-订单簿撮合)
-4. [账户与风险引擎](#4-账户与风险引擎)
-5. [清算、keeper 与保险基金](#5-清算keeper-与保险基金)
-6. [手续费与资金费率](#6-手续费与资金费率)
-7. [预言机与 mark 价格](#7-预言机与-mark-价格)
+3. [资产、账户与存取款](#3-资产账户与存取款)
+4. [健康度与预言机](#4-健康度与预言机)
+5. [借贷池](#5-借贷池)
+6. [执行器、意图与场所上报](#6-执行器意图与场所上报)
+7. [清算与触发器](#7-清算与触发器)
 8. [批次与结算验证](#8-批次与结算验证)
-9. [双 Merkle 树](#9-double-merkle-树)
+9. [两棵 Merkle 树](#9-两棵-merkle-树)
 10. [结算 AA 状态机](#10-结算-aa-状态机chain_idminuend-v2)
-11. [Witness 树与谓词承诺](#11-witness-树与谓词承诺)
-12. [多 operator 手续费竞速](#12-multi-operator-手续费竞速)
+11. [见证树、描述串与谓词](#11-见证树描述串与谓词)
+12. [多 operator 手续费竞速](#12-多-operator-手续费竞速)
 13. [Optimistic / Final 状态提升](#13-optimistic--final-状态提升)
 14. [威胁模型对照表](#14-威胁模型对照表)
 15. [明确的已知边界](#15-明确的已知边界)
@@ -28,50 +29,18 @@
 
 ---
 
-## 1. 账本与定值体系
+## 1. 定值与标识
 
-### 1.1 三种数量纲
-
-| 类型 | 底层 | 缩放 | 例子 |
+| 类型 | 底层 | 缩放 | 用途 |
 |---|---|---|---|
-| `Price` | i64 | 1e8 | 可为负（穿仓/归零附近定价）；正数 canonical 字节与 u64 时代逐字节相同 |
-| `Qty` | u64 | 1e8 | 1 BTC = `100_000_000` |
-| `Usd` | i128 | 1e6 | $1 = `1_000_000`（微美元） |
+| 资产金额 | i128 | 资产自己的精度 | 余额、借款、转账（0 号资产 = 6 位，USD_SCALE） |
+| `Price` | i64 | 1e8（PRICE_SCALE） | 预言机价格：每个整币多少 USD |
+| `Qty` | u64 | 1e8（QTY_SCALE） | 场所意图和仓位的数量 |
+| 利率 | u64 | 1e12（RATE_SCALE） | 借贷池每高度利率，上限 1e-6 |
 
-全程整数运算，无浮点。名义额：
-
-```
-notional_usd(qty, price) =
-    i128(qty) × i128(price) / PRICE_SCALE × USD_SCALE / QTY_SCALE
-```
-
-例：1 BTC @ $100,000 → `1e8 × 1e13 / 1e8 × 1e6 / 1e8 = 1e11`（= $100,000）。
-
-### 1.2 标识符推导
-
-| 标识 | 推导 |
-|---|---|
-| `AccountId` | `sha256(ed25519 公钥)`，32 字节 |
-| `OrderId` | `sha256(account32 ‖ market_u32le ‖ client_seq_u64le)` |
-| `UnitId` | `sha256(canonical_bytes)`，canonical 前缀为 ASCII `"ODX1"` |
-| 清算单 id | `sha256(b"liq" ‖ unit_id_32)` |
-
-### 1.3 入口溢出防护（DoS 防线）
-
-place() 在任何算术前拒绝：
-
-```
-qty > i64::MAX                    → Risk（仓位以 i64 存储）
-price·qty 溢出 i128               → Risk（名义额计算前置校验）
-market 不存在或已 delisted       → Risk（无许可市场，见 §16）
-client_seq ≠ last+1               → DuplicateClientSeq
-```
-
-### 1.4 client_seq 连续性
-
-每账户的 Place 携带严格递增 client_seq（首笔必须 = 1）。作用：订单幂等
-（重复 seq 被拒）、重放安全（无法重发历史订单）、缺口检测（跳号即丢单）。
-client_seq 是账户级全局计数（跨市场），非每市场独立。
+全程整数运算。标识：`AccountId = sha256(ed25519 公钥)`；`UnitId =
+sha256(canonical_bytes)`（canonical 前缀 `ODX1`，`UpdateExternalPrice` 用
+`ODX2`）；`AssetId(u32)` 按登记顺序分配（`nai:` 叶记下一个可用号）。
 
 ---
 
@@ -88,38 +57,40 @@ Unit {
 }
 ```
 
-操作类型与 canonical 编码 tag：
+操作与 canonical tag（字段按定义顺序小端编码，见 `minuend-dag`）：
 
-| op | tag | 字段序 |
-|---|---|---|
-| Place | 1 | account, market_le4, side_u8, typ_u8, tif_u8, price_le8, qty_le8, client_seq_le8, isolated_u8（0/1）, margin_le8 |
-| Cancel | 2 | account, order_id |
-| Deposit | 3 | account, amount_le16, aa_unit_32 |
-| Withdraw | 4 | account, amount_le16, nonce_le8 |
-| ReportPrice | 6 | oracle, market_le4, price_le8 |
-| Liquidate | 7 | caller, target, market_le4 |
-| GovDeposit | 8 | account, amount_le16, aa_unit_32 |
-| GovWithdraw | 9 | account, amount_le16, nonce_le8 |
-| CreateProposal | 11 | creator, market_le4, key_u8（ParamKey）, value_le8 |
-| Vote | 12 | voter, proposal_id_le8, approve_u8（0/1） |
-| FinalizeProposal | 13 | caller, proposal_id_le8 |
-后续轮次追加的 v2 操作使用新的 canonical 前缀 `ODX2`（与上表 `ODX1`
-区分）：StakeOracle(tag 14)、UnstakeOracle(15)、SlashOracle(16)、
-UpdateExternalPrice(17，外部喂价锚，§6.2 末)。（原 Commit(18)/Reveal(19)
-commit-reveal 排序已在统一账户改造中删除。）
-canonical 尾部追加 pubkey。签名验证用 ed25519 **verify_strict**：
-拒绝可延展签名（非规范 s 值、小阶分量）。
+| tag | op | tag | op |
+|---|---|---|---|
+| 12 | Vote | 27 | Borrow |
+| 13 | FinalizeProposal | 28 | Repay |
+| 14 | StakeOracle | 29 | BondExecutor |
+| 15 | UnstakeOracle | 30 | UnbondExecutor |
+| 18 | AssetDeposit | 31 | SubmitIntent |
+| 19 | AssetWithdraw | 32 | CancelIntent |
+| 20 | ReportPrice | 33 | VenueReport |
+| 21 | SlashOracle | 34 | Liquidate |
+| 22 | UpdateExternalPrice | 35 | CreateProposal |
+| 23 | CreatePool | 36 | SetTrigger |
+| 24 | SetCreditLimit | 37 | CancelTrigger |
+| 25 | PoolDeposit | 38 | IssueAsset |
+| 26 | PoolWithdraw | 39 | Mint |
+|  |  | 40 | Transfer |
+
+旧的 Place/Cancel/Deposit/Withdraw/GovDeposit/GovWithdraw/CreateMarket/
+Commit/Reveal 已删除，它们的 tag 不再复用。签名验证用 ed25519
+**verify_strict**。
 
 ### 2.2 身份绑定
 
 每个 op 的关键字段必须与签名者一致：
 
-- Place/Cancel/Deposit/Withdraw：account == sha256(pubkey)
-- Liquidate：caller == sha256(pubkey) —— keeper 身份密码学绑定，
-  自我清算在验证层即被拒（caller == target → BadAccount）
-- ReportPrice/GovDeposit/GovWithdraw/CreateProposal/Vote/
-  FinalizeProposal：首字段（oracle/account/creator/voter/caller）
-  == sha256(pubkey)
+- 账户类操作（AssetDeposit/AssetWithdraw/Transfer 的 from/借贷/意图/触发器）：
+  account == sha256(pubkey)
+- Liquidate：caller == sha256(pubkey)，caller == target → BadAccount
+- VenueReport：executor == sha256(pubkey)（执行器签名）
+- ReportPrice/SlashOracle/UpdateExternalPrice/CreateProposal/Vote/
+  FinalizeProposal/CreatePool/SetCreditLimit/IssueAsset/Mint：首字段
+  （oracle/challenger/source/creator/voter/caller/manager/issuer）== sha256(pubkey)
 
 ### 2.3 插入与乱序恢复
 
@@ -139,7 +110,7 @@ orphan 缓冲容量 4096。驱逐按**盐化序**执行：对缓冲单元取
 `epoch = height / ORDERING_EPOCH_UNITS(512)`——引擎在 `note_finalized`
 时轮换盐（`Dag::set_eviction_salt`），同 epoch 内稳定、跨 epoch 轮换。
 同一 id 的重复重试若携带不同 canonical 字节，返回
-`DagError::RetryMismatch`；Deposit/GovDeposit 的 Obyte 地址超过
+`DagError::RetryMismatch`；AssetDeposit 的 Obyte 地址超过
 `MAX_ADDR_LEN = 128` 字符时，在任何缓冲/验签之前即拒绝
 （`DagError::AddrTooLong`）。mark_executed 时做不动点扫描：所有"父母已
 全部已知"的孤儿链式解锁。残余边界：各副本观测 finalize 的时刻不同，
@@ -154,7 +125,7 @@ orphan 缓冲容量 4096。驱逐按**盐化序**执行：对缓冲单元取
 仅用于 §2.3 的孤儿驱逐；原因：观测 finalize 时刻不同的副本会派生不同
 排序盐而互不认同执行序，盐化执行序待 finalize 批内确定性设计落地后
 回归）。这是唯一公开全序——任何副本对同一 pending 集算出同一执行
-顺序，无需通信。该排序即撮合"价格时间优先"中的时间。
+顺序，无需通信。
 
 ### 2.6 WantUnits gossip（纯 P2P 层）
 
@@ -166,277 +137,129 @@ orphan 缓冲两侧服务，单响应 ≤ 64 个单元且限频。本层不进�
 
 ---
 
-## 3. 订单簿撮合
+---
 
-### 3.1 数据结构
+## 3. 资产、账户与存取款
 
-```
-bids: BTreeMap<Reverse<Price>, VecDeque<OrderId>>   # Reverse 使最高价居首
-asks: BTreeMap<Price, VecDeque<OrderId>>
-orders: HashMap<OrderId, Order>                      # O(1) 查询/撤单
-bid_qty / ask_qty: BTreeMap<..., Qty>                # level 可见量缓存
-```
+### 3.1 资产登记表
 
-### 3.2 撮合循环规则
+`AssetInfo{symbol[16], decimals, issuer, max_supply, mintable, haircut_bps,
+collateral, origin}`，origin ∈ `ObyteBase`（0 号）/ `ObyteAsset(id)`（1 号
+PERP）/ `Native`。每个资产一片 `ast:{id}:{decimals}:{weight}` 叶进状态根。
+`IssueAsset`（上限 ≤ `MAX_NATIVE_SUPPLY` = 26 位，`initial` 记给发行方）、
+`Mint`（只有发行方、只对可增发资产、不超上限）维护 `sup:{id}:{supply}:
+{max}:{mintable}:{issuer}`；原生资产默认 100% 折扣、不能当抵押。
 
-```
-while taker.remaining > 0:
-  head = 对手方向队列头（taker 为 Bid → 取 ask 头；反之 bid 头）
-  无对手头 → break
+### 3.2 账户
 
-  crosses:
-    Limit Bid: maker_price ≤ order.price
-    Limit Ask: maker_price ≥ order.price
-    Market:    无条件
+每个账户最多 16 种资产，每行一片 `bal:{账户}:{资产}:{余额}:{累计提现}`
+叶。非抵押资产余额清零时删除这一行；`W` 由提现账本单独保存，不随行删除。
+`Transfer` 两边都在副本上记账，发送方必须仍然健康。
 
-  maker.account == taker.account:
-    若策略为 Reject 且 maker.margin_left > 0 → 拒绝 incoming Place，不产生成交
-    否则撤掉 maker；若其有托管则退回；继续匹配下一单
-  否则：
-    fill_qty = min(taker.remaining, maker.remaining)
-    双方 remaining -= fill_qty；可见量缓存 -= fill_qty（maker level）
-    记录 Fill（成交价 = maker_price）
-    maker_done → orders.remove(maker_id); pop_head(maker 自己所在侧)
-```
+### 3.3 存款与凭证
 
-Place 对带托管的自家 maker 使用 Reject，避免同单元退款现金腿无法被填充谓词建模；
-无托管 cross maker 使用 cancel-maker-continue。Liquidate 等其他撮合调用默认
-cancel-maker-continue。TIF：GTC Limit 余量回挂队尾（缓存 += remaining）；IOC/Market 余量丢弃。
+`AssetDeposit{account, asset, addr, amount, aa_unit}`：
 
-### 3.3 可见量缓存不变量
+1. 资产已登记；`aa_unit` 没被消费过（永久 `dep` 叶）；
+2. `(aa_unit, asset)` 在本批 `deposits_allowed` 里——批次必须带凭证，
+   `verify_all` 逐条核验：joint 哈希 = aa_unit；首作者 = payer = 侧链 addr；
+   joint 的**第一条 data 消息**会把 vault 路由到存款分支且资产号相同
+   （`deposit` 为 1/"1"/true，`asset` 缺省为 0）；付给 vault 的金额按
+   ocore `trigger.output` 的口径对所有输出求和（base 要等于金额 + 10000
+   手续费；资产要正好等于金额，且 base 不能超过 10000——否则 vault 判
+   'mixed deposit' 退款）；原生资产的 joint 付的是 vault 镜像，凭证里的
+   `mirror_def` 必须是 vault 自己写的定义单元、data 为 `{mirror: 资产号}`，
+   它的单元哈希就是镜像资产号；
+3. 首次存款绑定 Obyte 地址（之后不能换）；先在副本上记账，成功才写状态。
 
-任意时刻 `bid_qty[p] == Σ remaining(bids[p] 中活单)`。维护点：
-挂单 += remaining；成交 −= fill_qty（maker 侧）；撤单（任意位置）
-−= remaining。非队首撤单留 ghost id 在 deque 中，next_*_head 匹配时
-惰性弹出——O(1) 撤单且深度始终正确。best_bid/best_ask 读缓存首元素：
-O(log depth)。
+### 3.4 提现
 
-### 3.4 价格时间优先的正确含义
+`AssetWithdraw{account, asset, amount, nonce}`：nonce 严格递增（所有资产
+共用；验证重放用自己的水位）；在副本上扣款后必须健康；成功后 `W += amount`，
+vault 按 `amount + wd_<资产>_<地址> ≤ W` 付款。原生资产的 `W` 不能超过
+15 位（`MAX_VAULT_W`），否则 vault 永远付不出来。
 
-"时间"由 §2.4 确定性线性化赋予：同价位先后就是 unit_id 排序中先执行者。
-跨副本永远一致。
+### 3.5 原生资产镜像（vault）
+
+`{define_mirror: id}`（id ≥ 2 的数字、至少 20000 base、这个号还没有镜像）
+让 vault 发一条 `asset` 消息定义镜像（不设上限、只有 vault 能发行、
+auto_destroy），记 `mir_<id> = response_unit`，同一单元带 data
+`{mirror: id}`。提现付这个镜像（vault 余额不够时自动发行）；镜像存回来
+（`{deposit:1, asset:id}`）记 `dep_<id>_<地址>`，币被销毁。没有镜像的号
+一律 'unknown asset'。
 
 ---
 
-## 4. 账户与风险引擎
+## 4. 健康度与预言机
 
-### 4.1 成交应用（apply_fill）
-
-每笔成交同时更新 taker/maker 两腿：
-
-- 开仓/加仓（旧仓零或同向）：VWAP 入场价
-  entry' = (|pos|·entry + qty·price) / (|pos|+qty)，u128 中间量
-- 平仓/反手：实现 PnL
-  多头 pnl = close × (exit − entry)/PRICE_SCALE × USD_SCALE/QTY_SCALE；
-  空头符号翻转。PnL 即时结算进 collateral（§4.3）；反手余量按成交价开新仓
-- 仓位数量 checked_add（防累计溢出 → Overflow）
-
-### 4.2 风险快照
+### 4.1 健康度
 
 ```
-upnl   = Σ signed_notional(qty, mark) − signed_notional(qty, entry)
-mm     = Σ bps(|qty·mark|, market.mm_bps)    # 创世默认 500
-im     = Σ bps(|qty·mark|, market.im_bps)    # 创世默认 1000
-equity = collateral + upnl               # PnL 已结算进 collateral
-liquidatable : mm>0 ∧ equity×10000 ≤ mm×10500   # ≤1.05
-reduce_only  : has_unmarked ∨ (mm>0 ∧ equity×10000 ≤ mm×12000)  # ≤1.20
+health = Σ_{bal>0} bal × px × weight / 10_000      （weight = 抵押标志 ? 10_000 − haircut : 0）
+       − Σ_{bal<0} |bal| × px
+       − Σ_loans (debt + 应计利息) × px
+       − Σ_venues max(0, mm − equity)
 ```
-IM/MM 为**每市场参数**（创世市场默认 500/1000 bps；快照按仓位所在市场取 `im_bps`/`mm_bps`，市场不在表中时回退
-全局默认）。
 
-无 mark 仓位：不计入 upnl/mm/im 且强制 reduce_only。否则 mark=0 给多头
-记全额虚亏（可提光）、给空头记全额虚利（可无限加仓）。
+数值换算按资产精度与 PRICE_SCALE 统一到 USD_SCALE。没有价格的资产不计
+价值；没有价格的借款判为不健康。健康比率（bps）= 抵押价值 / 负债，给
+用户触发器用。
 
-### 4.3 PnL 结算模型
+### 4.2 预言机
 
-平仓瞬间已实现 PnL 进入 collateral：collateral += pnl（checked）；
-realized_pnl 仅作统计累加。效果：赢利者立刻可提取全部利润；提款证明
-叶子（只承诺 collateral）反映真实偿付能力。
-
-### 4.4 提款
-
-debit(amount)：amount>0；collateral 足额；debit 后快照落入 reduce-only
-带则回滚报 Insufficient。重复 nonce 返回 DuplicateNonce。
-
-引擎侧 withdrawals 映射（防重复 nonce 的提款记录）容量上限
-65 536 条目，防止无界状态增长。
-
-### 4.5 逐仓保证金（per-order isolated margin）
-
-`Place { isolated, margin }` 携带模式与保证金金额（USD_SCALE），无新
-Op；Order/Position 各带 `isolated` 标志。跨仓单 `margin` 必须为 0。
-
-- **模式唯一**：pos_mode（有仓取仓）＞ order_mode（有挂单取首张），
-  与订单 mode 不符 → Risk。同一市场绝不混仓。
-- **开仓门**（isolated）：`margin ≥ max(extra_im, 1)`、`margin ≤
-  collateral`、`equity − margin ≥ im + resting`；无 MIN_OPEN_EQUITY
-  （margin 下限即其等价物）。逐仓纯减仓带 margin → Risk。
-- **`resting` 口径**（`resting_open_im`，跨/逐仓共用）：只对**真正开仓
-  的数量**计价——bids 先减空头、asks 先减多头，超出可减量的部分才
-  按该侧加权单价 × `im_bps` 预留；每市场取 `max(bid_im, ask_im)` 后跨
-  市场累加。整侧名义额计价会把纯减仓挂单也按全额 IM 拒掉，已修
-  （#37-19）。逐仓挂单不计入（其保证金在 place 时已离开 collateral，
-  再计即双重预留）。
-- **托管**：place 时 `collateral -= margin`；每笔成交按
-  `post = fill ≥ remaining_before ? margin_left : margin_left·fill/
-  remaining_before`（floor，末笔吃余数）记入
-  `isolated_margin[market]` 桶；撤单、未驻留余量退回 collateral。
-  自成交（STP）：cross 挂单（`margin_left = 0`）撤 maker 续拍；带托管的
-  自家挂单直接拒单（place 路径 `SelfTrade::Reject`）——撤单退款是同一
-  单元内的现金腿，填充谓词的精确恒等式无法建模。守恒：
-  `collateral + Σ桶 + Σlive margin_left` 只经存提/PnL 变动。
-- **平仓释放**：`release = 桶·close/old`（全平取整桶）先入
-  collateral，再结算已实现 PnL——桶永不为负；PnL 超桶的缺口落
-  collateral 后仍可能为负。逐仓隔离是开仓与风险判定边界，不是坏账担保：
-  普通成交随后仅按 §5.3 从非保险对手方可用正抵押有限 clawback；未覆盖部分
-  保持负抵押，保险不补。
-  产生开仓量的成交 post 进桶；纯减仓 post 直接回 collateral。
-- **风险隔离**：`snapshot` 跳过 `isolated` 仓位（跨仓 equity/mm/im
-  看不见它）；`isolated_risk(market)` 独立判定：equity = 桶 + uPnL，
-  mark 缺失 → reduce_only 且 equity = 桶。清算入口按目标仓位模式
-  分叉（逐仓 → isolated_risk，跨仓 → snapshot）；离簿资金费清算的
-  target_equity、ADL 排序分母同样分叉。
-- **提款**：debit 只看跨仓快照；桶不属于 collateral，提现碰不到它。
+- `StakeOracle` 押 `ORACLE_BOND_PERP` = 50 000 PERP；`UnstakeOracle` 256
+  个高度后在高度结束钩子里退还。
+- `ReportPrice{asset, price}` 只能给登记过的资产报价；有效价格 = 带区间的
+  中位数；mark 每个高度最多朝中位数走 10%，被 TWAP 往回拉但不越过这一步。
+- `SlashOracle`：连续 3 个高度偏离 TWAP 超过 500 bps 可罚没；被罚报价人
+  所有资产的报价一起清掉。
+- `UpdateExternalPrice`：allowlist keeper 的外部价格环，治理切换后生效。
+- 价格进 meta 叶，并以 `px:{资产}:{价格}` 见证叶给风险谓词用。
 
 ---
 
-## 5. 清算、keeper 与保险基金
+## 5. 借贷池
 
-### 5.1 清算流程
-
-`Place` 成交后会立即复核成交双方；仍可清算的非保险账户可能在同一单元内进入
-清算。嵌套清算出错不会回滚已经应用的用户成交，也不会自动重试。
-
-keeper 发起的 `Liquidate { caller, target, market }` 由 `caller` 签名；
-`caller == target`、保险账户作为 caller/target、无仓位或目标不满足清算条件
-均拒绝。普通市场先对订单簿提交平仓方向的 Market IOC；若目标仍可清算，剩余
-数量再以 mark 价 ADL 给反向持仓账户。ADL 候选排除目标和保险账户，按仓位
-绝对值降序、`AccountId` 升序打破平局；对手持仓不足时，未平数量留在目标账户，
-不会由保险基金接盘。
-
-### 5.2 keeper 奖励
-
-奖励率是每市场参数（创世市场为 100 bps，§16.2）。普通市场以本次清算产生的
-各笔成交名义额计算。奖励仅从被清算方
-的正 collateral 扣取，不足时只支付可用余额；目标无正 collateral 时 keeper
-拿 0，清算不因此取消。保险基金不为 keeper 奖励出资。
-
-### 5.3 普通成交的有限零和 clawback
-
-普通双非保险方成交应用后，逐方检查 collateral：若一方为负，则
-`pay = min(-party.collateral, max(counterparty.collateral, 0))`；双方之间
-转移这笔金额，保持零和。
-
-该计算不读 account snapshot equity，只看本次成交后的 collateral。即使对手方
-可用余额不足，party 仍可保持负 collateral；缺口不会被打印，也不会记到保险基金。
-涉及保险账户的成交不会从保险处 claw，也不会 claw 入保险。
-
-### 5.4 保险基金
-
-创世注入 `INSURANCE_SEED = 10,000 USD`，并接收 taker 手续费（§6.1）；保险
-账户仍可作为普通账户参与资金费（§6.2）。但其不承担用户交易坏账或 keeper
-奖励，也不作为清算目标或普通 ADL 的对手方。
+- `CreatePool{asset, rate}`：每资产一个池（最多 `MAX_POOLS` = 64），创建者
+  是管理人；`rate ≤ MAX_POOL_RATE`（1e6 / 1e12 每高度）。
+- `SetCreditLimit`：管理人给借款人设授信（默认 0，不能借）。
+- `PoolDeposit`/`PoolWithdraw`：份额价值 = (cash + lent) / shares；存入池子
+  要保持健康。
+- `Borrow`/`Repay`：每账户最多 4 笔借款；借款在高度 h 执行时
+  `state.height = h − 1`，利息 = floor(debt × rate × (h−1 − since) / 1e12)，
+  动到借款时并入本金；`lent` 恒等于各笔借款之和。
+- 见证叶：`pool:{asset}:{cash}:{lent}:{shares}:{rate}:{manager}`、
+  `loan:{acct}:{asset}:{debt}:{since}`、`lp:`、`cl:`。
 
 ---
 
-## 6. 手续费与资金费率
+## 6. 执行器、意图与场所上报
 
-### 6.1 Taker 手续费（保险收入腿）
-
-每笔成交后：fee = bps(notional, TAKER_FEE_BPS=5)  # 0.05%
-taker.collateral −= fee；insurance.collateral += fee。
-走 Account 结算路径自动进入证明叶子承诺的 collateral。
-taker fee bps 为**每市场参数**（创世市场默认 5，§16.2）。
-
-### 6.2 资金费率（多空互付）
-有效报告数 ≥ 2 时**每高度至多结算一次**（§7；同高度后续报告跳过，
-`last_funding_height` 记该高度，diff == 0 也记）：
-index = 该市场全部已质押报价者最新报价的**中位数**（未钳位）
-spot  = 钳位后的 marks[market]
-diff_bps = clamp((spot−index)×10000/index, ±FUNDING_CAP_BPS=50)
-每账户 payment = signed_notional(pos.qty, oracle_a) × diff_bps / 10000
-payer.collateral  −= payment（钳在上限 = 可用抵押内）   # 借记钳在可用抵押内
-receiver.credit   ≤ Σ 实际借记总额                      # 贷记以总借记封顶
-
-spot > index：正 payment → 多头付，空头收；反向镜像。
-守恒语义：付款方借记先按其可用抵押钳住，收款方入账总额不超过实际扣减
-总额——严格守恒、不产生负余额，截断残差为亚单位灰尘（设计允许）。
-保险基金作为普通账户参与资金费（可持有清算对冲仓位）。±50bps 钳幅防
-极端偏差抽干一方。
-资金费 index 锚可选接入外部价（doc 06）：`Op::UpdateExternalPrice`
-(tag 17) 仅接受 `external_sources` 白名单内的 keeper，且仅在市场资金源
-切到 `FundingSourceKind::AggregatedExternal` 后生效。index 取外部环的
-TWAP；环空或最新样本超过 `FUNDING_EXTERNAL_MAX_STALENESS = 32` 个高度
-即视为过期，逐级回退 债券中位数 TWAP → 即时中位数——喂价死亡不会冻结
-资金费。环与白名单、资金源选择器均进 meta 叶承诺（§9.1）。
-（`spot_only` 市场与 `funding_rate` 资金费率市场的 peg 结算已在统一账户改造中删除。）
-
-### 6.3 dust 说明
-
-整数除法截断产生亚微美元残差，随交易数线性累积，经济上可忽略。
-系统性 dust 归集属 Phase 2 卫生项。
+- `BondExecutor`：押 0 号资产，至少 `EXECUTOR_MIN_BOND` = 1000 USD；
+  `UnbondExecutor` 后 256 个高度退还。
+- `SubmitIntent{id, executor, venue, market, buy, qty, limit}` /
+  `CancelIntent`：每账户最多 32 个意图；`int:{acct}:{id}:{exec}:{venue}:
+  {market}:{buy}:{qty}:{limit}:{filled}`。
+- `VenueReport{executor, account, venue, intent, fill_qty, fill_px, equity,
+  mm}`：执行器签名；必须引用这个用户给这个执行器、这个场所的意图；
+  `fill_qty ≤ qty − filled`，价格不越过限价；同时更新场所权益和维持
+  保证金。每个（账户, 场所）一个场所账户（最多 4 个场所、16 个仓位），
+  换执行器只能在原执行器不再活跃时。
 
 ---
 
-## 7. 预言机与 mark 价格
+## 7. 清算与触发器
 
-### 7.1 mark 的多重防线
-
-| 防线 | 规则 | 目的 |
-|---|---|---|
-| 名义额门槛 | notional ≥ 100 USD 的成交才有资格动 mark | 灰尘单无法操纵 |
-| 偏离帽 | 新价相对旧 mark 偏移 ≤ ±10%（旧价 > 0 时） | 单笔巨价无法跳变 |
-| 预言机权威 | 一旦市场有任一有效预言机报价，成交永久失去 mark 定价权 | 撮合层与定价层解耦 |
-| 无 index 冻结 | 非零 mark 只有在 `last_index`（报告者指数）非零时才允许成交继续移动 | 无外部锚时成交不能逐步走偏 mark |
-| index 带 | oracle 写入的 mark 必须落在 funding index 的 ±10% 带内：带外中位数被拒（保留旧 mark；无 mark 时以 index 自举） | 中位数被腐化也走不出指数锚 |
-
-### 7.2 债券注册制 + 中位数定价
-
-```
-Op::ReportPrice { oracle, market, price }        # canonical tag 6
-```
-
-无许可注册：任何人向侧链质押 `ORACLE_BOND_PERP = 50_000` PERP 即成为
-报价者；债券记入 `oracle_bonds`，无白名单、无审批。退出走
-`UnstakeOracle`(tag 15) 的 `ORACLE_UNBOND_HEIGHTS = 256` 高度解锁排队，
-期间报价即失效；`SlashOracle`(tag 16) 对 TWAP 连续偏移达标者罚没
-（500 bps 偏移 ×3 连续采样双条件，`ORACLE_SLASH_ACTIVATION_HEIGHT = 0`，
-自高度 0 可用）。另有两条可罚性门槛
-（`apply_slash` 前置）：报告历史不足 `SLASH_TWAP_STREAK` 条、或最近一次
-报告距当前高度 > 256（新鲜度），任一成立 → `SlashNotEligible`。
-罚没 = 债券 ×
-slash_reward_bps **烧毁**、余下归挑战者（`apply_slash`：
-`burn = bond × SLASH_REWARD_BPS / 10_000`，`reward = bond − burn`；
-默认 5000 bps 下恰好各半，但每市场 `OracleConfig.slash_reward_bps`
-一旦被治理改写即分叉）。
-
-规则：
-
-- `price == 0` 或 `(market, oracle)` 无债券的报价被忽略（exec 层前置
-  校验，state 层防御性忽略）
-- 最新报价存入 `oracle_reports[(market, oracle)]`——每记者每市场一价，
-  新报价覆盖旧报价
-- 有效报价者集合 = 有债券且有最新报价的账户；对同一市场取全部价格的
-  **中位数**：奇数取正中，偶数取较小中间值（确定性，任何副本一致）
-- `last_index[market] = 中位数`（未钳位，资金费率 index 用）
-- spot 写入 `marks[market]` 先过旧 mark ±10% 帽（首个报价无条件设定；
-  帽按旧 mark 量级度量，负 mark 同样可步进），再过 funding index ±10%
-  带：带外 → 保留旧 mark，无 mark 则以 index 自举（§7.1）
-- 该市场有效报告数 ≥ 2 时，资金费**每高度至多结算一次**（同高度的后续
-  报告不再付，`last_funding_height` 记该高度；§6.2）
-
-解锁到期的债券经 unstake 路径回到 `perp_balances`，走与其他 PERP 相同的
-双币种 Merkle 证明出金路径（§10.5）。`(market, oracle)` 一旦无债券，
-其后续报价自动失效。
-
-### 7.3 残余操纵风险
-
-±10% 帽允许攻击者以每 tick 10% 步进逐渐走偏 mark；中位数要求腐化按
-债券计的多数报价者配合。两处步进现在被外部锚收窄：无 `last_index` 时
-成交把非零 mark 冻结在首个打印价（§7.1），oracle 写入还必须落在 funding
-index ±10% 带内。TWAP 平滑（oracle/funding 双环）与连续偏移罚没
-已落地，但合谋多数仍可在两次罚没之间施压；外部多源锚（§6.2 末）需
-治理启用后才提供第二意见。
+- `Liquidate{caller, target, debt_asset, seize_asset, max_repay}`：只在目标
+  不健康时允许。debt == seize 时用目标自己的余额净额还池，清算人拿
+  `LIQ_REWARD_BPS`（1%）；否则清算人代还，按预言机价拿等值抵押品加
+  `LIQ_BONUS_BPS`（5%）；清算人自己也必须健康。
+- 高度结束钩子 `run_triggers`：有借款或场所账户的账户在风险集合里；每
+  高度最多查 `MAX_TRIGGER_CHECKS` = 256 个（轮转游标），最多
+  `MAX_AUTO_LIQUIDATIONS` = 64 次净额清算；统计写在
+  `trg:{cursor}:{at_risk}:{checked}:{liquidations}:{fired}`。
+- `SetTrigger`/`CancelTrigger`：每账户最多 4 个；健康比率低于阈值时执行
+  一次（kind 0 用自己余额还款，kind 1 给执行器发减仓意图），`tg:` 叶。
 
 ---
 
@@ -456,7 +279,7 @@ engine.state.height ← height    （先推进再取根，meta_leaf 绑定高度
 state_root                      = engine.state.state_root()
 aa_root                         = aa_forest_hash(aa_sharded_roots)
 wit_root / trace_root / units_root / units_set_root /
-ops_root / fills_root / counts_root = obyte_merkle（见 §11）
+ops_root / counts_root = obyte_merkle（见 §11）
 unit_count / wit_count          = applied.len() / wit_leaves.len()
 ```
 
@@ -468,8 +291,8 @@ unit_count / wit_count          = applied.len() / wit_leaves.len()
 header 只带标量（`chain_id`、height、各根计数、`aa_shard_roots`、
 `perp_burned`、`validity_proof_hash`）外加 `frames_blob` XOR
 （`packages`+`data_root`）；逐单元数组不再进 header。每个 frame 是一单元
-JSON（`u,t,o,c,f?,l?,e?`）：`u` 为该单元 JSON（含签名），`t`/`o`/`c` 为
-trace/ops/counts 条目，无成交时省略 `f`，`e` 仅 Deposit/GovDeposit 携带
+JSON（`u,t,o,c,l?,e?`）：`u` 为该单元 JSON（含签名），`t`/`o`/`c` 为
+trace/ops/counts 条目，`e` 仅 AssetDeposit 携带
 （按 `aa_unit` 匹配证据），`l` 为该单元叶集（print-only 可省略）。
 每包内部的多帧以 LF 分隔；第一个包不加前缀，之后每个包在 gunzip 后以一个
 LF 开头；新包都不以 LF 结尾。直接拼接新格式 package 字节后，得到无尾 LF 的
@@ -516,136 +339,77 @@ post_batch.js 把信封两字段直接委托给 ocore，不手写副本。
 
 ```
 chain_id ≠ CHAIN_ID                          → ChainMismatch
-header 计数字段 > u32::MAX（fill_count/unit_count/  → RootMismatch（拒绝截断）
-  wit_count/assertion_version；原 `as u32` 会静默回绕）
+header 计数字段 > u32::MAX（unit_count/wit_count/   → RootMismatch（拒绝截断）
+  assertion_version；原 `as u32` 会静默回绕）
 replay 初始 root ≠ prev_root                 → PrevMismatch
-批次含 Deposit/GovDeposit → 独立验证充值证据（不再自证）：
-  evidences_from_payload(data) 从 temp_data 取回证据，verify_all 以
-  (expected_vault, perp_asset) 为绑定逐条复算 unit_hash(joint)，
-  并确认 joint 实际向该 vault 地址支付所报金额/资产
-                                              → 失败 DepositEvidence
-注入 deposits_allowed ← batch 内 Deposit ops 的 aa_unit 集
+批次含 AssetDeposit → 独立验证充值证据（不再自证，见 §3.3）：
+  verify_all 以 (expected_vault, 资产登记表) 为绑定逐条复算
+  unit_hash(joint)，核对 payer、data 路由、金额（按 vault 的求和口径）、
+  资产（原生资产核对镜像定义单元）      → 失败 DepositEvidence
+注入 deposits_allowed ← batch 内 AssetDeposit 的 (aa_unit, 资产)
 逐 unit ingest（BadSig 等）                  → Replay
-重放事件聚合 fills_root/counts_root 等承诺不符  → RootMismatch
+重放得到的 trace/ops/counts 等承诺不符       → RootMismatch
 checkpoint.height ≠ replay.height + 1        → RootMismatch（高度绑定）
 engine.state.height 推进至 checkpoint.height 后按窗口剪枝
-(withdrawals / seen_aa_units / deposits_allowed / commits，以及到期
- oracle unbonding 的债券返还 —— 全部与 `from_applied` 同一 height 同一次
-序，剪枝集完全一致)
+(withdrawals / seen_aa_units / deposits_allowed，以及高度结束钩子：
+ 解押返还、触发器与自动清算 —— 全部经 `Engine::commit_height`，与
+ `from_applied` 同一 height 同一次序)
 last_unit 不符 ∨ state_root 不符 ∨ 承诺根不符  → RootMismatch
 ```
 
 ---
 
-## 9. 双 Merkle 树
 
-侧链维护两棵承诺同一组余额的 Merkle 树，原因见 §9.3。
+---
+
+## 9. 两棵 Merkle 树
 
 ### 9.1 字节域树（state_root）
 
-叶子（排序后两两合并，奇数复制末位，父 = sha256(left‖right)）：
-
-```
-account_leaf = sha256("acct" ‖ id32 ‖ collateral_i128le16
-                      ‖ realized_i128le16 ‖ pos_count_u32le ‖ positions…
-                      ‖ iso_count_u32le ‖ [market_le4 margin_i128le16]*
-                      ‖ perp_u128le16)
-               # positions = 每仓 [market_le4 qty_le8 entry_le8]
-               # iso = 逐仓保证金桶（BTreeMap 序，§4.5）；money 已出
-               #   collateral，漏承诺会低估账户资产
-               # perp 取自 perp_balances（PERP 治理余额，§16），
-               # 与 collateral 并列进入承诺
-book_leaf    = sha256(params_57B ‖ b"book" ‖ market_le4 ‖ [price_le8 ‖
-               (order_id32 ‖ remaining_le8 ‖ isolated_u8 ‖ margin_left_le8)*]*)
-               # params_57B = symbol16 ‖ tick_size_le8 ‖ im_bps_le8
-               #   ‖ mm_bps_le8 ‖ taker_fee_bps_le8 ‖ keeper_reward_bps_le8
-               #   ‖ delisted_u8（定宽 57 字节）
-               #   ——市场参数本身成为被承诺
-               #   的共识状态；同时提交每一个价格档与每个活单，
-               #   簿深度与参数都逃不过审计
-meta_leaf    = sha256(b"meta" ‖ height ‖ seq ‖ last_unit
-                      ‖ perp_burned ‖ next_proposal_id
-                      ‖ Σ_market(mark, funding_index)
-                      ‖ oracle_bonds ‖ oracle_unbonding ‖ oracle_slash_nonce
-                      ‖ oracle_twap ‖ funding_twap ‖ funding_index_twap
-                      ‖ external_price_ring ‖ external_sources
-                      ‖ last_funding_height(资金费去重时钟)
-                      ‖ funding_source
-                      ‖ oracle_configs ‖ oracle_reports
-                      ‖ oracle_report_history
-                      ‖ proposals(含投票集合与权重快照)
-                      ‖ perp_balances ‖ perp_supply)
-               # 每个 BTreeMap/Set 均带 u32 len 前缀 + 排序迭代写入；
-               # TWAP 样本携带 seq；HashSet（voted）排序后提交。
-               # 覆盖账户树之外的全部共识状态，重放无法在价格/资金费/
-               # 治理/承诺状态上分叉。此为 state_root 格式的破坏性变更。
-```
-此外，`state_root` 还包含每个已消费充值 anchor 的独立 `dep` 前缀叶；该集合
-永久保留且不并入 `meta_leaf`，同一 anchor 再次入账会改变根。
-
-共识破坏记录（主网未发，无迁移）：`CreateMarket` canonical 尾部追加
-`spot_only_u8`；book 叶市场参数承诺 57B→58B；`Price` 由 u64 改为 i64
-（`tick_size` 同为 i64 但恒为正；`price == 0` 仍拒绝/忽略）。
-其后又追加 `funding_rate_u8`（tag 10 尾部）：book 叶参数 58B→59B、
-`meta_leaf` 在 `external_sources` 后提交 `last_funding_height`、
-snapshot 格式版本 1→2（v1 快照不再加载）。
-统一账户改造（B3）删除 CreateMarket、`spot_only`、`funding_rate`、
-`usd_per_unit`、`funding_cap_bps`、`min_price`/`max_price` 与 `next_market_id`：
-book 叶参数回到 57B，meta 叶不再含 `next_market_id`。
-正数 canonical 字节逐字节不变。
-当前 snapshot 格式头为 v3，不做跨版本迁移。`load_latest` 按高度从新到旧尝试，
-跳过未知版本或不可解码文件；没有可读候选时返回 `None`。`load_or_genesis` 随后
-从 genesis 建立状态并合并 gov-nonce WAL；调用方须从 genesis（或最近可读快照）
-重放 finalized 批次。快照只是恢复加速器，不是共识状态。
-
-meta_leaf 绑定 height（from_applied 先把 engine.state.height 推到
-checkpoint.height 再取根），使 state_root 跨批次成链：改历史高度必然断链。
-meta_leaf **不含** finalized_height——Final 提升只影响本地节点视图，
-不属于被承诺的共识状态（见 §12）。
+叶子 = 每个账户一片（各资产行）∥ meta 叶（height、seq、last_unit、预言机、
+治理、触发统计、提现账本等全部共识元数据）∥ 每个资产的 `ast` 叶 ∥ 借贷池、
+借款、LP、授信等账本的见证字符串（和见证树完全同一串）∥ 每个已消费存款
+锚点一片 `dep` 叶（永久保留）。排序后两两合并，奇数复制末位。meta 叶含
+高度，`prev_state_hash` 链因此防重组。
 
 ### 9.2 hex 字符串域森林（aa_forest，16 分片）
 
-Oscript 的 `sha256()` 对参数 UTF-8 文本哈希且默认输出 base64——字节域树
-无法在 AA 内复算。因此另建同构字符串域承诺，并按 doc 10 的 v2 方案**分片**：
-账户按地址划入 16 个 shard，每个 shard 内：
-
 ```
-leaf = sha256_hex("acct:" + address + ":" + collateral十进制串
-                  + ":" + perp十进制串 + ":" + withdrawn十进制串)
-node = sha256_hex(left_hex + right_hex)      # 每 shard 深度 ≤ 16
+leaf = sha256_hex("bal:" + 地址 + ":" + 资产号 + ":" + 余额 + ":" + W)
+node = sha256_hex(left + right)
+aa_forest = shard0_root ‖ … ‖ shard15_root     # 恰好 1024 hex
 ```
 
-每批提交 16 个 shard 根**拼接为一个 1024-hex 字符串 `aa_forest`**
-(shard i 位于偏移 i*64)，恰好命中 Oscript `MAX_STATE_VAR_VALUE_LENGTH
-= 1024`，submit/lock/失败清扫保持单变量操作。空 shard 提交离线生成的
-哨兵根 `hex(sha256("empty:<shard>"))`，零证明无法跨 shard 跳动。Rust
-侧构造分片森林与证明；AA 用 `substring(shard*64, 64)` 取出所声明的
-shard 根后折叠兄弟路径比对——AA **信任 shard 标签**，但叶子前像保证
-可靠性：错报 shard 只会折到错误的根上。经探针 AA 对拍验证 root 逐字节
-一致。
+只有绑定了 Obyte 地址的账户进森林；按地址分到 16 个 shard；空 shard 提交
+`hex(sha256("empty:<shard>"))`；单成员 shard 用 PAD 诱饵补到 ≥2（ocore 不接受
+空数组）。证明深度上限 16。
 
 ### 9.3 为什么提款用字符串域森林
 
-AA 只能做字符串拼接与 sha256——它无法解析 i128 LE、无法遍历仓位数组。
-字符串域森林把"证明我有多少钱"压缩成 AA 能完成的两次 sha256 调用
-（叶子重算 + 兄弟折叠）。字节域树则继续承担完整状态承诺（撮合簿、仓位、
-进度），供 Rust 观察者全量审计。
+Oscript 的 `sha256()` 对 UTF-8 文本做哈希，字节域树在 AA 里复算不了；
+字符串域森林让 vault 只用字符串拼接和 `sha256(x, 'hex')` 就能折叠证明。
+余额超过 15 位时以 `"q<数字>"` 传给 vault，因为 ocore 会把 trigger.data
+里的数字串读成 15 位精度的数。
 
 ---
 
 ## 10. 结算 AA 状态机（CHAIN_ID=minuend-v2）
 
-三个 AA 分属三类职责：`minuend_rollup.aa`（主张链）、dispute AA
-（`minuend_dispute.aa` 充提与 Cancel-only escrow；P-omit 禁用；rollup 另留一个未绑定的第二 dispute 槽）和
-`minuend_vault.aa`（托管）。金库无 owner key，claim 在 rollup。
+12 个 AA：`minuend_rollup.aa`（主张链）、`minuend_dispute.aa`（第一 dispute
+槽：存取款、reject）、`minuend_dispute_risk.aa`（第二 dispute 槽：F1、F6，
+并转发子 AA 的判决）和它的子 AA（supply、borrow、repay、lpin、lpout、
+health；health 又有行 AA hbal、hloan）、`minuend_vault.aa`（托管）。地址和
+部署顺序由 `obyte-local/aa_plan.js` 统一算出，`deploy_mainnet.js` /
+`deploy_testnet.js` 全部部署并给两个 dispute 槽各发一次 `{bind:1, rollup}`。
+vault 没有 owner key，claim 在 rollup。
 
 rollup 状态变量（`<h>` 为高度后缀）：
 
 ```
 last_submitted, last_finalized, dispute_aa, dispute2_aa
-submitted_at_h, state_root_h, aa_forest_h(1024 hex), prev_h
+submitted_at_h, state_root_h, aa_forest_h(1024 hex), aa_root_h, prev_h
 wit_root_h, trace_root_h, units_root_h, units_set_root_h
-ops_root_h, fills_root_h, unit_count_h, wit_count_h, fill_count_h
+ops_root_h, unit_count_h, wit_count_h
 da_unit_h, active_bond_h, fee_winner_h
 frozen_h ∈ {∅/0=live, 2=failed}
 inbox_<unit_id_hex>, inbox_upto_h
@@ -670,7 +434,7 @@ sbond_<addr>, reward_<addr>, slash_reward_<addr>（sbond 仅遗留 claim 路径�
 ∧ state_root/prev 64 hex ∧ aa_forest 1024 hex
 ∧ `aa_root` 64 hex 且 `sha256(aa_forest,'hex') == aa_root`（散列绑定，
   错配 bounce 'bad submit'）
-∧ 六个承诺根 44 b64
+∧ 承诺根 44 b64
 ∧ 组合单元（temp_data 在同一 unit，`da_unit_h=trigger.unit`）
 ∧ 输出 ≥ 10000（仅 bounce 费）∧ `pool_<sender> >= 1e12`
 ∧ `last_submitted-last_finalized < 50`（在途占用）
@@ -678,24 +442,29 @@ sbond_<addr>, reward_<addr>, slash_reward_<addr>（sbond 仅遗留 claim 路径�
   活高度重发（h ≤ last_submitted 且 frozen≠2）→ bounce('height taken')；
   frozen==2 高度原位重提复位 frozen=0。无 lock。
 
-### 10.2 谓词揭发 — dispute
+
+### 10.2 谓词揭发
 
 | 谓词 | AA | 证明什么 |
 |---|---|---|
-| deposit / withdraw（含 D/W gov） | dispute | op 前后余额算术（含 pre_absent 非成员） |
-| escrow（P-escrow） | dispute | 仅 Cancel：post collateral 必须精确等于 pre collateral + 被撤订单 pre-leaf 的 `margin_left`；Place escrow 没有此证明分支 |
-| omit | dispute | 当前禁用：force 只记录时间戳，不能证明 unit 存在；该 case 恒 bounce `no fraud` |
+| deposit / withdraw | dispute | `d:`/`w:` 前后 `bal:` 叶：余额和 `W` 的算术（26 位以内按字符串分段） |
+| reject | dispute | `R:` 单元前后 wit 不同 |
+| omit | dispute | 禁用：force 只记时间戳，恒 bounce `no fraud` |
+| F1 转账 | risk | `t:` 两边前后 `bal:` 叶（没有叶子 = 0，用不存在证明） |
+| F2 超发 | supply | `ia:`/`mi:` 对照 `nai:`、前后 `sup:`：超上限、不可增发却增发 |
+| F3 借贷池记账 | borrow / repay / lpin / lpout | `b:`/`r:`/`pd:`/`pw:` 对照 `pool:`、`loan:`、`lp:`、`bal:`；利息 7 位分段 56 位精确乘法 |
+| F4 健康度 / 折扣率 | health（+ hbal、hloan） | applied 的提现/借款/转账/存入池子之后健康度 < 0；多次触发逐行遍历，连续证明下标保证每行都数到，见证树末尾 `zz:end` 哨兵 |
+| F5 该清算没清算 | health | 高度结束树里 `trg:` 显示全扫且清算数 < 64，而账户不健康、又持有所欠资产的正余额 |
+| F6 场所上报 | risk | `vr:` 对照前状态 `int:`：意图不存在、执行器或场所不符、mm 为负、成交量超过 qty−filled、价格 ≤0 或越过限价 |
 
-fill_math / ghost / skip 三个成交谓词及 `minuend_dispute_fill.aa` 已在统一账户改造中删除。
+公共门：高度活着、在窗口内、成员证明的 `.root` 等于 rollup 存的对应根。
+挑战者至少付 20000 bytes；验不过 bounce('no fraud')；验过 → 转发
+`{verdict:'fraud', height, challenger}` 给 rollup。风险子 AA 先把判决交给
+risk AA，risk AA 只接受它写死的子 AA 地址。
 
-公共门：`frozen`/`submitted_at+3600`、stale-root 对比 rollup 变量、
-所有成员证明 `.root` 必须等于对应 pre_wit/post_wit/roots。
-揭发者实付 `>= 20000` bytes（dispute AA 门槛，含自身 bounce 余量）；
-验不过 bounce('no fraud')；验过 → 转发 10000 bytes + data
-`{verdict:'fraud', height, challenger}` 给 rollup。
 ### 10.3 verdict(h) — rollup
 
-`trigger.address ∈ {dispute_aa, dispute2_aa}`（第二槽当前未绑定） ∧ verdict=='fraud'
+`trigger.address ∈ {dispute_aa, dispute2_aa}`（第二槽 = 风险 AA） ∧ verdict=='fraud'
 ∧ 高度 live ∧ 窗内 ∧ challenger 是合法 32 字符地址
 → frozen_h=2、清 state_root/aa_forest/aa_root/active_bond/fee_winner、
   last_submitted **保持为 h**（失败高度钉住，不再回退 h-1——回退会让
@@ -712,18 +481,15 @@ fill_math / ghost / skip 三个成交谓词及 `minuend_dispute_fill.aa` 已在�
 然后 last_finalized=h、reward_<fee_winner> += 20000（无 sbond 记账）。
 `{escape_finalize}` 同门，窗口阈值 604800，
 
-### 10.5 withdraw — vault
+
+### 10.5 withdraw / define_mirror — vault
 
 `$lf = var[ROLLUP]['last_finalized']`；`$src = var[ROLLUP]['aa_forest_'||$lf]`，
-先复核 `sha256($src,'hex') == var[ROLLUP]['aa_root_'||$lf]`
-（错配 bounce 'bad forest hash'）。
-叶子 `acct:addr:col:perp:W`（hex 域），16 深折叠，
-`amount + wd_ <= withdrawn`（W=侧链累计借记提款，是唯一的付款依据；
-旧 `min(collateral, withdrawn)` 双重计数会永久锁死 W>col 账户）；
-一律 `bounce('perp claim needs burn')`（#12：侧链仅 GovWithdraw 减
-`perp_balances`，先兑付会双计投票权；PERP 持有者可传 `perp_amount: 0`
-只提抵押品）。`{escape_withdraw}` 无对应 case（vault 仅 `deposit` /
-`deposit_perp` / `withdraw`），按未匹配触发 bounce。
+先复核 `sha256($src,'hex') == var[ROLLUP]['aa_root_'||$lf]`。资产表
+`{0: base, 1: PERP}` 写死在定义里，其他号查 `mir_<id>`。叶子
+`bal:addr:asset:balance:W`，16 深折叠，`amount + wd_<asset>_<addr> ≤ W`
+（W 是侧链已扣款的累计提现，唯一的付款依据）；`withdrawn` ≤ 15 位，
+`balance` ≤ 26 位（只参与哈希）。`define_mirror` 见 §3.5。
 
 ### 10.6 pool / force / claim — rollup
 
@@ -734,41 +500,45 @@ claim 四态：`reward|sbond|slash` 按旧键支付；`pool` 仅链空闲
 （`last_submitted==last_finalized` **且** frozen_<last_submitted>≠2，
 否则 bounce `pool busy`）可取，全额支付并清零。
 
-## 11. Witness 树与谓词承诺
 
-每批 checkpoint 额外携带（`minuend_settle`）：`wit_root`（执行完最后单元的
-witness 叶根）、`trace_root`（每单元 post wit_root 的 Obyte 原生 Merkle，
-按批序）、`units_root` / `units_set_root`（unit_id hex 批序/排序）、
-`ops_root`（op 描述串）、`fills_root`（成交描述串 + 尾随长度哨兵，见下）、
-`counts_root`（每单元叶数）、`unit_count` / `wit_count` / `fill_count`。
+---
 
-成交描述串（`fills_element`，14 字段）：
+## 11. 见证树、描述串与谓词
 
-```
-f:{unit}:{idx}:{taker}:{maker}:{taker_order}:{maker_order}:{market}:{price}:{qty}:{seq}:{side}:{kind}:{taker_post}
-```
+每批 checkpoint 带 `wit_root`、`trace_root`（每单元执行后 wit_root，按批序）、
+`units_root` / `units_set_root`（unit_id 批序/排序）、`ops_root`（描述串）、
+`counts_root`（每单元叶数）、`unit_count` / `wit_count`。
 
-`taker_post` = 该笔成交占用的逐仓托管份额（USD_SCALE，taker 挂单为 cross
-时 0）；fill_math 逐仓恒等式用它 + post `ord` 叶的 `margin_left` 精确核对
-taker 抵押。`fills_root` 树 = 成交描述串 + 尾随长度哨兵 `n:{len}`
-（`fills_root_elements`）：末笔成交的右邻即该哨兵，fill_math 单笔完备性
-只靠右邻证明即可判定，谓词不读任何提交整数。`fill_count` 仍经 submit 存为
-`fill_count_h`（rollup 门与提交头使用），但 dispute 路径不再读它；零成交批次
-的 `fills_root` 是单叶 `n:0`。当前验证路径只使用带哨兵的新编码，没有旧
-`fills_root` 编码选择/回退；用旧编码生成的离线证明材料须按当前实现重建。
-
-witness 叶（`minuend_state::wit_leaves`，排序后 Obyte 原生 Merkle）：
+见证叶（排序后 Obyte 原生 Merkle，`is_valid_merkle_proof` 可直接验）：
 
 ```
-acct:{acct_hex}:{collateral}:{perp}:{W}
-pos:{acct_hex}:{market}:{qty}:{entry}:{isolated:0|1}:{bucket}
-ord:{order_hex}:{market}:{side}:{price}:{seq}:{remaining}:{acct_hex}:{isolated:0|1}:{margin_left}
-meta:{market}:{tick}:{im}:{mm}:{taker_fee_bps}:{keeper}:{delisted}:{mark}
+bal:{acct}:{asset}:{balance}:{W}
+ast:{asset}:{decimals}:{weight}          px:{asset}:{price}
+sup:{asset}:{supply}:{max}:{mintable}:{issuer}       nai:{next_id}
+pool:{asset}:{cash}:{lent}:{shares}:{rate}:{manager}
+loan:{acct}:{asset}:{debt}:{since}       lp:…  cl:…
+vex:…  int:{acct}:{id}:{exec}:{venue}:{market}:{buy}:{qty}:{limit}:{filled}
+ven:…  vpos:…  tg:…  trg:{cursor}:{at_risk}:{checked}:{liquidations}:{fired}
+zz:end                                    （哨兵，健康度遍历用）
 ```
 
-这些数组在 frames 内按单元拆开（`t`/`o`/`f`/`c`/`l`），header 不再带它们；
-`leaf_trace` 单帧可省略（print-only）。`validate_against` 重放复算全部根。
-`is_valid_merkle_proof` 是 ocore 内建（复杂度 1），格式 `{root, siblings, index}`。
+描述串（`ops_element`）：`d:{acct}:{asset}:{amount}`、
+`w:{acct}:{asset}:{amount}:{nonce}`、`t:{from}:{to}:{asset}:{amount}`、
+`ia:{issuer}:{decimals}:{max}:{mintable}:{initial}`、`mi:{issuer}:{asset}:{amount}`、
+`pc:`、`pd:`、`pw:`、`b:`、`r:`、`vr:{exec}:{acct}:{venue}:{intent}:{fill_qty}:
+{fill_px}:{equity}:{mm}`、`L:`…；**被拒操作一律 `R:{unit}`**，所以 F 谓词只需
+判断 applied 的操作。单元在高度 h 执行时 `state.height = h − 1`；高度结束
+钩子的结果是下一高度第一个单元的前状态。
+
+Oscript 实现约定：数字只有 15 位有效数字，`split()`、数组元素和
+`trigger.data` 会把像数字的字符串变成数字——大数字段一律用
+`index_of`/`substring` 切成字符串，按 13 位（加减）或 7 位（乘法）分段；
+跨 `trigger.data` 的数加字母前缀（`q…`、`ct`/`lt`），并且要写成
+`"{'q' || $x}"`（只有整段 `"{...}"` 才求值）。getter 在每个调用点内联，
+整个 AA 累计 ≤ 2000 ops（`tools/check_aa_complexity.js` 调 ocore 的整 AA
+校验器）。
+
+---
 
 ## 12. Multi-operator 手续费竞速
 
@@ -799,6 +569,9 @@ submit(h) 竞速:
 ---
 
 
+
+---
+
 ## 13. Optimistic / Final 状态提升
 引擎事件生命周期：
 
@@ -821,130 +594,39 @@ ingest → Applied{status: Optimistic}     # 立即执行、立即成交
 
 ---
 
+
+---
+
 ## 14. 威胁模型对照表
 
 | 攻击 | 防线 |
 |---|---|
-| 伪造成交 / 假根 | 双 Merkle 根 + validate_against 全量重放 + 一枪谓词（含 fill_math/ghost/skip） |
-| 偷 AA 资金 | 提款只认 finalized 分片森林的 Merkle 证明；leaf 绑定提款人地址；wd_/wp_ 累计标记防证明重放 |
-| 付钱杀根 | 已删除：`{challenge:1}` 无 case；假证明 bounce `no fraud` |
-| 审查用户单元 | rollup inbox `{force}` 钉时间戳；P-omit 已按 #23 禁用（force 只钉时间戳、不能证明单元存在，谓词一律 bounce `no fraud`） |
-| 存款凭空铸造 | deposits_allowed 白名单 + replay 交叉校验 + evidence 绑定 `MINUEND_VAULT_AA` |
+| 假根 / 算错的状态转换 | validate_against 全量重放 + 一枪谓词（存取款、reject、F1–F6） |
+| 偷 vault 资金 | 只认 finalized 分片森林的证明；叶子绑定提款人地址；`wd_` 水位按 W 封顶 |
+| 存款凭空铸造 / 双花 | 凭证带完整 joint，按 vault 路由与求和口径核验；锚点永久消费 |
+| 付钱杀根 | 不存在：没有 challenge case；假证明 bounce `no fraud` |
+| 超发原生资产 | F2；总量 26 位以内 |
+| 执行器乱报 | 押保证金 + F6（只核对与签名意图一致） |
+| 审查用户单元 | inbox `{force}` 只钉时间戳；P-omit 禁用 |
 
 ## 15. 明确的已知边界
 
-- `fill_math` 对任何负的预期 collateral 都 bounce `no fraud`，不会判定欺诈；
-  ADL kind-2 成交没有链上 fill-proof 分支，仓位 entry 比较另有 ±1 最小单位容差
-- P-escrow 只证明 Cancel 退款的精确抵押变化，不覆盖 Place 的托管变动；Place 中
-  带托管的自家 maker 会在撮合时拒单，以免产生未建模的同单元退款现金腿
-- `temp_data` 正文 24h 后被节点剥除——揭发必须自带那一笔与证明
-- `validate_against` 对提供的充值 joint 重算哈希、核收款/金额/资产，并要求
-  joint 首作者 = payer = 侧链 `addr`；它不证明 joint 已进入 Obyte DAG 或稳定。
-  `MINUEND_VAULT_AA` 为空且带 evidence 会被 `validate_against` 拒
-- 预言机为债券注册制（ORACLE_BOND_PERP = 50_000 PERP，无许可）；按债券计
-  的多数合谋仍可在两次罚没之间偏置中位数；外部价锚需治理切换 + keeper 喂价
-- 大载荷内联 temp_data 会触发 ocore 校验器双回调崩溃：post_batch.js 的
-  链上信封字段已直接委托 ocore；devnet E2E 跳过内联揭示
-- 无第三方安全审计；各 AA ≤100 复杂度（探针 `check_aa_complexity.js`）
-- 独立 watcher 已可组谓词 proof；须以与 poster 分离的密钥部署后，
-  互相牵制才算跑通
+- 外部场所仓位是否真实，Obyte 上证明不了（以后在 HyperEVM 锁仓合约一侧罚）。
+- 预言机价格本身对不对证明不了，只核对用的是不是那个签名价；质押多数
+  合谋可以在两次罚没之间偏置中位数。
+- F6 不检查执行器是否仍在押、场所账户换执行器、上报后的仓位/filled。
+- 存款凭证不证明 joint 已进入 Obyte DAG 或已稳定。
+- `temp_data` 正文 24 小时后被剥除——揭发必须自带那一笔与证明。
+- 没有第三方审计；好几个风险 AA 接近 2000 ops 上限。
 
 ---
 
 ## 16. PERP 治理
 
-PERP 是 Obyte 原生治理资产，围绕它实现三件事：无许可市场上架、债券
-注册制预言机（§7）、链上提案投票改参。资产 ID 在发币前未知，全部以
-占位常量落地：Rust 侧 `PERP_ASSET: AssetId = [0u8; 32]`，Oscript/JS 侧
-字面量 `'PERP_ASSET_ID_HERE'`，部署脚本加载 .aa 后做字符串替换写入真实
-asset id。发币时只需改一个常量并重新部署 AA。
-
-### 16.1 记账模型：侧链镜像
-
-不新建第二个 AA——扩展现有 vault AA 接收 PERP 充值：
-
-- **GovDeposit**（tag 8）：镜像现有 deposit——`seen_aa_units` 去重、
-  `deposits_allowed` 白名单（同一集合，replay 时由批次内 GovDeposit ops
-  注入交叉校验），入账 `perp_balances[account] += amount`，
-  `perp_supply += amount`
-- **GovWithdraw**（tag 9）：**独立**的每账户严格递增 nonce 水位线
-  `seen_gov_nonces`（`nonce <= watermark` → `DuplicateNonce`，允许跳号），
-  不共享 `withdrawals` 表、也不受其 65 536 条目上限约束——水位线按账户数
-  有界；无 reduce-only 检查；AA 侧走扩展后的双币种 Merkle 证明提款
-  （§10.5，叶子含 perp 字段）
-
-`perp_supply` 是侧链镜像账本的净供应：Σ 充值 − `GovWithdraw` 记账 − 烧毁；
-它本身不代表 vault 已能向用户兑付 PERP。当前 vault 对非零 PERP claim
-bounce `perp claim needs burn`，因此 GovWithdraw 只更新侧链镜像，不是 Obyte
-AA 的 PERP 付款。
-
-市场只有创世的 BTC_USD（CreateMarket 及 `spot_only` / `funding_rate` 市场已在统一账户改造中删除）。
-IM/MM/taker fee/keeper 奖励是**每市场参数**，治理提案改参数时统一过
-`risk_params_ok` 谓词（minuend-types）：任一为 0 或 > 10 000、`im_bps <= mm_bps`、
-`mm_bps < 500`、`im_bps > 5000`、`taker_fee_bps > 200`、
-`keeper_reward_bps > 500`、`im_bps < 10 × FUNDING_CAP_BPS` 均 Risk。
-CreateProposal 对非 Delist 键先按 finalize 同样方式预演参数更新，结果不
-过谓词即 Risk（提案表不写入）；FinalizePropose 落盘前同样复检——通过但
-非法的提案是 no-op（不写字段，提案仍被消耗）。
-
-delisted 市场（见 16.3 Delist 提案）拒绝新挂单；撤单与清算平仓仍允许
-(清算路径不经 place 校验)。MVP 不做强制拍卖：存量仓位只能平仓或被清算。
-
-### 16.3 提案投票
-
-**CreateProposal**（tag 11）：创建者对指定市场提交参数修改提案，`key` 取
-`ParamKey`（ImBps/MmBps/TakerFeeBps/KeeperRewardBps/Delist）；Delist 键的
-value 必须为 0，否则 Risk 拒绝；bps 键按 finalize 同样的方式预演更新到
-当前 `MarketParams`，结果不过 `risk_params_ok`（§16.2）即 Risk 拒绝。
-并发上限：
-`proposals.len() >= 64` 时新提案 Risk 拒绝（状态膨胀防护，exec
-`create_proposal`）。创建门槛：
-创建者 PERP 余额 ≥ `PROPOSAL_MIN_STAKE_PERP = 1_000`（仅门槛检查，
-质押不锁定）。提案登记即固定两个快照：`created_seq` 与 quorum 分母
-`supply_at_create = perp_supply`——期限与法定人数在创建时刻确定，任何副本
-重放得出相同的通过判定。
-
-**Vote**（tag 12）：权重取自**创建时刻的余额快照**
-`Proposal.weight_snapshot`（`CreateProposal` 时对全部非零
-`perp_balances` 冻结；余额为 0 的账户不入表，计票 `unwrap_or(0)`）。
-此后充值/提款/烧毁都不改变该票权重——烧毁 PERP 既不能放大也不能规避
-投票。每账户一票（`voted` 集合去重）；期限
-`seq < deadline_seq = created_seq + PROPOSAL_DURATION_SEQS
-= created_seq + 20_000 seqs`。
-
-**FinalizeProposal**（tag 13）：任何人可触发，须 `seq ≥ deadline_seq` 且
-未 finalized。通过条件：
-
-```
-yes > no  ∧  yes × PROPOSAL_QUORUM_DEN(100)
-              ≥ supply_at_create × PROPOSAL_QUORUM_NUM(10)
-```
-
-即赞成票超过流通量快照的 **10%**。分母用创建时快照而非当前 supply：
-烧毁/提款导致的后续流通量变化不会改写历史提案的通过判定（重放确定性的
-另一面）。通过后先复检 `risk_params_ok`（§16.2）：合法才写回
-`markets[m]` 对应字段；非法则**不写任何字段**（提案结果是 no-op，提案
-仍被消耗）。Delist 键置 `delisted = true`——delisted 市场拒绝新挂单，
-存量仓位只能平仓或被清算（§16.2）。
-
-### 16.4 烧毁语义
-
-烧毁统一走 `burn_perp`：入口为 `SlashOracle`(tag 16) 罚没中的
-烧毁份额（§7.2）（CreateMarket 上架费已随 CreateMarket 删除）。
-烧毁 = 从 `perp_balances` 扣除并累计 `perp_burned` 统计量，**同时等额扣减
-`perp_supply`**：supply 定义为可赎回流通量，通缩使后续提案的 quorum
-分母随之收缩。
-
-审计对账口径：侧链烧毁只动镜像账本，对应的真实 PERP **永久滞留在 vault
-AA 中、不做链上销毁 sweep**——AA 对 PERP 处于超抵押状态。这是有意设计：
-可赎回总量按 `perp_supply` 通缩，而链上 AA 余额不减少。对账时切勿把
-"AA 持有 > Σ 可赎回"误判为资损缺口；差额恰等于 `perp_burned`。
-
-### 16.5 债券解锁
-
-预言机债券记入 `oracle_bonds`，与可自由支配的 `perp_balances` 分离：进入
-债券的 PERP 不计投票权重、不可直接提款。退出走 `UnstakeOracle`(tag 15)：
-进入 `ORACLE_UNBOND_HEIGHTS = 256` 高度的解锁排队（`oracle_unbonding`，
-meta 叶承诺），到期后债券回到 `perp_balances`，再经双币种 Merkle 证明
-出金（§10.5）。排队期间 `(market, oracle)` 已无债券——最新报价立即退出
-中位数集合、后续报价被防御性忽略（§7.2）。
+PERP（1 号资产）是 Obyte 原生治理资产，不计抵押价值。用途：预言机质押
+（§4.2）和链上提案。`CreateProposal{asset, key, value}`（key 0 = 折扣率
+bps，1 = 能否当抵押）需要提案人持有至少 `PROPOSAL_MIN_STAKE_PERP`；
+`Vote` 权重 = 投票执行时的 PERP 余额，quorum 分母用创建时的供应快照；
+`FinalizeProposal` 过期后任何人可调，通过则改资产参数。提案表最多 64 个。
+PERP 资产号在发币前未知：Oscript/JS 侧用占位 `'PERP_ASSET_ID_HERE'`，部署
+脚本替换成真实资产号。

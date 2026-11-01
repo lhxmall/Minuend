@@ -1,54 +1,22 @@
 "use strict";
 
-// MINUEND vault AA — Obyte TESTNET deployment script.
+// MINUEND AA deployment — Obyte TESTNET drill (aa-testkit network).
 //
-// Deploys the security-hardened minuend_vault.aa to a testnet node, performs an
-// initial smoke deposit, and prints the resulting AA address for operators.
+// Deploys EVERY settlement AA in dependency order (aa_plan.js): health row
+// AAs, health AA, the five risk children, the risk AA (second dispute
+// slot), the first dispute AA, the rollup and the vault; binds both
+// dispute AAs to the rollup and checks the rollup boot state.
 //
 // Prerequisites:
 //   - testnet data dir / node reachable by aa-testkit (see vendor/aa-testkit)
-//   - run from obyte-local/:  node deploy_testnet.js
+//   - run from obyte-local/:  PERP_ASSET_ID=<44-char id> node deploy_testnet.js
 //
-// This script does NOT post batches or move real user funds; it is the first
-// step of the plan's "达标代码 + 测试网部署脚本" deliverable. Mainnet
-// deployment is explicitly out of scope (see plan section E).
+// This script does NOT post batches or move real user funds. Mainnet
+// deployment (deploy_mainnet.js) needs a formal AA audit first.
 
 const path = require("path");
 const fs = require("fs");
 
-// ===== CONFIG: PERP governance asset ================================
-// Set to the real PERP asset id once issued, then redeploy the AA.
-const PERP_ASSET_ID = "PERP_ASSET_ID_HERE";
-// ====================================================================
-
-// Chain id baked into the AA definitions and echoed into deployment.json.
-const CHAIN_ID = "minuend-v2";
-
-// The .aa sources carry PERP_ASSET_ID_HERE / DISPUTE_AA_HERE placeholders;
-// aa-testkit reads agent definitions from disk, so materialize substituted
-// copies and deploy those. #13: the dispute AA hashes FIRST (its def
-// carries no rollup address — mutual hardcoding would be a chash cycle),
-// then the rollup is materialized with the dispute address hardcoded
-// (second dispute slot unbound),
-// then the vault with the deployed rollup address.
-function resolveAa(agentFile, subs, outName) {
-  let src = fs.readFileSync(path.join(__dirname, "agents", agentFile), "utf8");
-  for (const [k, v] of Object.entries(subs)) src = src.split(k).join(v);
-  const out = path.join(__dirname, "agents", outName);
-  fs.writeFileSync(out, src);
-  return out;
-}
-// Second dispute slot of the rollup: unbound (invalid address, no signer).
-const DISPUTE2_UNBOUND = "00000000000000000000000000000000";
-function resolveRollupAa(disputeAddr) {
-  return resolveAa("minuend_rollup.aa", { DISPUTE_AA_HERE: disputeAddr, DISPUTE2_AA_HERE: DISPUTE2_UNBOUND }, ".minuend_rollup.resolved.aa");
-}
-function resolveDisputeAa() {
-  return resolveAa("minuend_dispute.aa", {}, ".minuend_dispute.resolved.aa");
-}
-function resolveVaultAa(rollupAddress, perpAssetId) {
-  return resolveAa("minuend_vault.aa", { ROLLUP_AA_HERE: rollupAddress, PERP_ASSET_ID_HERE: perpAssetId }, ".minuend_vault.resolved.aa");
-}
 const aaRoot = path.join(__dirname, "..", "vendor", "aa-testkit");
 const nm = path.join(aaRoot, "node_modules");
 process.env.NODE_PATH = [nm, process.env.NODE_PATH].filter(Boolean).join(path.delimiter);
@@ -59,80 +27,75 @@ delete process.env.devnet;
 const { Testkit } = require(path.join(aaRoot, "main.js"));
 const objectHash = require("ocore/object_hash.js");
 const parseOjson = require("ocore/formula/parse_ojson").parse;
+const { BINDS, resolvePlan, makeChashOf } = require("./aa_plan.js");
 const { Network } = Testkit({
   TESTDATA_DIR: path.join(__dirname, "testdata-testnet"),
 });
 
+// Chain id baked into the AA definitions and echoed into deployment info.
+const CHAIN_ID = "minuend-v2";
+const PERP_ASSET_ID = process.env.PERP_ASSET_ID || "PERP_ASSET_ID_HERE";
+
 async function main() {
-  if (PERP_ASSET_ID === "PERP_ASSET_ID_HERE")
-    throw new Error("Set PERP_ASSET_ID to the issued asset id before deploying");
-  console.log("deploying minuend_rollup.aa / minuend_dispute.aa / minuend_vault.aa to TESTNET ...");
-  // #13 order: dispute AA hashes first (no rollup in its def), then the
-  // rollup hardcodes it, then vault + binds (rollup rides trigger data).
-  const disputePath = resolveDisputeAa();
-  const chashOf = (file) => {
-    let parsed = null;
-    parseOjson(fs.readFileSync(file, "utf8"), (err, res) => {
-      if (err) throw err;
-      parsed = res[1];
-    });
-    return objectHash.getChash160(["autonomous agent", parsed]);
-  };
-  const disputeAddr = chashOf(disputePath);
-  const rollupPath = resolveRollupAa(disputeAddr);
+  if (PERP_ASSET_ID === "PERP_ASSET_ID_HERE" || PERP_ASSET_ID.length !== 44)
+    throw new Error("Set PERP_ASSET_ID (44-char issued asset id) before deploying");
+  const plan = resolvePlan(PERP_ASSET_ID, makeChashOf(parseOjson, objectHash));
+  console.log(`deploying ${Object.keys(plan).length} AAs to TESTNET ...`);
 
-  const network = await Network.create()
-    .with.agent({ rollup: rollupPath })
-    .with.wallet({ operator: 1e14 })
-    .run();
-  const rollup = network.agent.rollup;
+  const network = await Network.create().with.wallet({ operator: 1e14 }).run();
   const operator = network.wallet.operator;
-  console.log("rollup AA address:", rollup);
+  const addr = {};
+  for (const [name, aa] of Object.entries(plan)) {
+    // aa-testkit deploys from a file: materialize the resolved source.
+    const file = path.join(__dirname, "agents", `.testnet_${name}.aa`);
+    fs.writeFileSync(file, aa.src);
+    const r = await network.deployer.deployAgent(file);
+    if (r.error) throw new Error(`${name} deploy failed: ${r.error}`);
+    if (r.address !== aa.address) throw new Error(`${name}: deployed ${r.address}, planned ${aa.address}`);
+    await network.witnessUntilStable(r.unit);
+    addr[name] = r.address;
+    console.log(`${name.padEnd(8)} ${r.address}`);
+  }
 
-  const network2 = await Network.create()
-    .with.agent({ dispute: disputePath })
-    .with.agent({ vault: resolveVaultAa(rollup, PERP_ASSET_ID) })
-    .with.wallet({ operator: 1e14 })
-    .run();
-  const dispute = network2.agent.dispute;
-  const vault = network2.agent.vault;
-  console.log("dispute AA address:", dispute);
-  console.log("vault AA address  :", vault);
-  // Bind the dispute AA; the rollup refuses verdicts from any other
+  // Bind both dispute AAs; the rollup refuses verdicts from any other
   // address afterwards.
-  const { unit, error } = await operator.triggerAaWithData({
-    toAddress: dispute,
-    amount: 20000,
-    data: { bind: 1, rollup },
-  });
-  if (error || !unit) throw new Error("dispute bind failed: " + error);
-  await network2.witnessUntilStable(unit);
-  console.log("dispute bound; unit =", unit);
-
-  const v = await operator.readAAStateVars(rollup);
+  for (const [name] of BINDS) {
+    const { unit, error } = await operator.triggerAaWithData({
+      toAddress: addr[name],
+      amount: 20000,
+      data: { bind: 1, rollup: addr.rollup },
+    });
+    if (error || !unit) throw new Error(`${name} bind failed: ` + error);
+    await network.witnessUntilStable(unit);
+  }
+  const v = await operator.readAAStateVars(addr.rollup);
   const vars_ = v.vars || v;
-  if (String(vars_.dispute_aa) !== String(dispute))
-    throw new Error("dispute_aa not bound: " + JSON.stringify(vars_.dispute_aa));
-  if (Number(vars_.last_submitted || 0) !== 0)
-    throw new Error("boot last_submitted wrong");
-  if (Number(vars_.last_finalized || 0) !== 0)
-    throw new Error("boot last_finalized wrong");
+  for (const [name, key] of BINDS) {
+    if (String(vars_[key]) !== String(addr[name]))
+      throw new Error(`${key} not bound to ${name}: ` + JSON.stringify(vars_[key]));
+  }
+  if (Number(vars_.last_submitted || 0) !== 0) throw new Error("boot last_submitted wrong");
+  if (Number(vars_.last_finalized || 0) !== 0) throw new Error("boot last_finalized wrong");
+  console.log("both dispute AAs bound");
 
-  // persist deployment info for the operator tooling
   const info = {
     network: "testnet",
-    rollup_aa_address: rollup,
-    dispute_aa_address: dispute,
-    vault_aa_address: vault,
+    rollup_aa_address: addr.rollup,
+    dispute_aa_address: addr.dispute,
+    dispute2_aa_address: addr.risk,
+    vault_aa_address: addr.vault,
+    risk_children: Object.fromEntries(
+      ["supply", "borrow", "repay", "lpin", "lpout", "health", "hbal", "hloan"].map((n) => [n, addr[n]])
+    ),
     perp_asset_id: PERP_ASSET_ID,
     challenge_secs: 3600,
     chain_id: CHAIN_ID,
     pool_fund_gross: 10000000010000,
     deployed_at: new Date().toISOString(),
   };
+  console.log(JSON.stringify(info, null, 2));
   console.log("NOTE: mainnet deployment requires a formal AA audit.");
   await network.stop();
-  await network2.stop();
   process.exit(0);
 }
 
