@@ -238,6 +238,10 @@ async function main() {
   let firstChild = false;
   async function submit(sub) {
     seq++;
+    // Every verdict slashes 5e11 from the operator's pool and a submit
+    // needs 1e12 left: top it up so the scenario count is not capped.
+    if (Number((await vars(rollup))["pool_" + operatorAddr] || 0) < 2 * 1000000000000)
+      await send(operator, rollup, { pool: 1 }, 20 * 1000000000000 + 10000);
     const stateRoot = sha256Hex("state-" + seq);
     const sd = Object.assign({
       submit: 1,
