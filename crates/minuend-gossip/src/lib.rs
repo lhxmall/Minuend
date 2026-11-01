@@ -301,6 +301,19 @@ fn decode_op(r: &mut Reader) -> Result<minuend_dag::Op, GossipError> {
             equity: r.i128()?,
             mm: r.i128()?,
         },
+        minuend_types::SET_TRIGGER_TAG => Op::SetTrigger {
+            account: AccountId(r.arr32()?),
+            id: r.u8()?,
+            below_bps: r.u64()?,
+            kind: r.u8()?,
+            a: r.u32()?,
+            b: r.u32()?,
+            c: r.u128()?,
+        },
+        minuend_types::CANCEL_TRIGGER_TAG => Op::CancelTrigger {
+            account: AccountId(r.arr32()?),
+            id: r.u8()?,
+        },
         _ => return Err(GossipError::Malformed),
     })
 }
@@ -702,6 +715,19 @@ mod tests {
                 fill_px: -4,
                 equity: -5,
                 mm: 6,
+            },
+            Op::SetTrigger {
+                account: acct,
+                id: 3,
+                below_bps: 12_000,
+                kind: 1,
+                a: 2,
+                b: u32::MAX,
+                c: u128::MAX,
+            },
+            Op::CancelTrigger {
+                account: acct,
+                id: 255,
             },
             Op::SlashOracle {
                 challenger: acct,

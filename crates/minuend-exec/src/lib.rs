@@ -249,6 +249,9 @@ impl Engine {
         self.state.prune_oracle_unbonding(height);
         // E2: executor bonds whose unbonding finished go back to asset 0.
         self.state.release_executor_bonds(height);
+        // E4: health checks, user triggers and automatic liquidation —
+        // last, so it sees every other end-of-height change.
+        self.state.run_triggers(height);
     }
 
     /// Whether `id` applied (`Some(true)`) or was rejected (`Some(false)`),
@@ -547,6 +550,32 @@ impl Engine {
                         filled: 0,
                     },
                 )
+                .map_err(map_state),
+            Op::SetTrigger {
+                account,
+                id,
+                below_bps,
+                kind,
+                a,
+                b,
+                c,
+            } => {
+                let action = minuend_state::TriggerAction::from_parts(*kind, *a, *b, *c)
+                    .ok_or(RejectReason::Risk)?;
+                self.state
+                    .apply_set_trigger(
+                        *account,
+                        *id,
+                        minuend_state::Trigger {
+                            below_bps: *below_bps,
+                            action,
+                        },
+                    )
+                    .map_err(map_state)
+            }
+            Op::CancelTrigger { account, id } => self
+                .state
+                .apply_cancel_trigger(*account, *id)
                 .map_err(map_state),
             Op::CancelIntent { account, id } => self
                 .state

@@ -323,6 +323,26 @@ pub fn ops_element(unit_hex: &str, op: &minuend_dag::Op) -> String {
             equity,
             mm
         ),
+        // Triggers (E4).
+        SetTrigger {
+            account,
+            id,
+            below_bps,
+            kind,
+            a,
+            b,
+            c,
+        } => format!(
+            "ts:{}:{}:{}:{}:{}:{}:{}",
+            hex::encode(account.0),
+            id,
+            below_bps,
+            kind,
+            a,
+            b,
+            c
+        ),
+        CancelTrigger { account, id } => format!("tc:{}:{}", hex::encode(account.0), id),
         _ => format!("x:{unit_hex}"),
     }
 }
@@ -2586,6 +2606,57 @@ mod tests {
         b2.validate_against(prev.state.state_root(), &mut rp)
             .unwrap();
         assert_eq!(rp.state.state_root(), eng.state.state_root());
+    }
+
+    /// E4: the end-of-height trigger pass liquidates an account that is
+    /// under the line at commit — on the producer and on every replay —
+    /// and the committed wit_root is the post-liquidation tree.
+    #[test]
+    fn end_of_height_liquidation_is_deterministic_and_committed() {
+        use minuend_types::PRICE_SCALE;
+        let mut eng = Engine::new();
+        let (lp, bob) = (sk(1), sk(2));
+        let (a_lp, a_bob) = (acct_of(&lp), acct_of(&bob));
+        let st = &mut eng.state;
+        st.prices.insert(COLLATERAL_ASSET, PRICE_SCALE as i64);
+        st.account_mut(a_lp).credit(1_000).unwrap();
+        st.apply_create_pool(a_lp, COLLATERAL_ASSET, 0).unwrap();
+        st.apply_pool_deposit(a_lp, COLLATERAL_ASSET, 1_000)
+            .unwrap();
+        st.apply_set_credit_limit(a_lp, COLLATERAL_ASSET, a_bob, 1_000)
+            .unwrap();
+        st.account_mut(a_bob).credit(100).unwrap();
+        st.apply_borrow(a_bob, COLLATERAL_ASSET, 200).unwrap();
+        // A 50% haircut puts bob under the line (150 vs 200).
+        st.assets.get_mut(&COLLATERAL_ASSET).unwrap().haircut_bps = 5_000;
+        let pre = eng.clone();
+        let f = sign_unit(
+            vec![genesis_id()],
+            Op::CancelTrigger {
+                account: a_lp,
+                id: 1,
+            },
+            &lp,
+        );
+        let fid = unit_id(&f);
+        eng.ingest(f).unwrap();
+        // Units alone never liquidate: the loan is still open here.
+        assert!(eng.state.loans.contains_key(&(a_bob, COLLATERAL_ASSET)));
+        let batch = Batch::from_applied(&pre.state, &mut eng, &[fid]).unwrap();
+        assert!(eng.state.loans.is_empty());
+        assert_eq!(eng.state.trigger_stats.liquidations, 1);
+        let post = minuend_state::wit_leaves(&eng.state);
+        assert_eq!(
+            batch.checkpoint.wit_root,
+            minuend_state::obyte_merkle::root(&post)
+        );
+        assert_ne!(batch.checkpoint.wit_root, *batch.trace.last().unwrap());
+        let mut rp = pre.clone();
+        batch
+            .validate_against(pre.state.state_root(), &mut rp)
+            .unwrap();
+        assert_eq!(rp.state.state_root(), eng.state.state_root());
+        assert!(rp.state.loans.is_empty());
     }
 
     #[test]

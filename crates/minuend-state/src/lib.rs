@@ -11,6 +11,8 @@ pub mod lending;
 pub mod liquidation;
 pub mod obyte_merkle;
 pub mod persist;
+pub mod trigger;
+pub use trigger::{Trigger, TriggerAction, TriggerStats};
 mod risk;
 pub mod venue;
 pub use lending::{Loan, Pool};
@@ -122,6 +124,14 @@ pub struct ChainState {
     pub intents: BTreeMap<(AccountId, u64), Intent>,
     /// Reported venue accounts per (account, venue id).
     pub venues: BTreeMap<(AccountId, u8), VenueAccount>,
+    // -----------------------------------------------------------------------
+    // Active triggers (unified account E4), see `trigger.rs`.
+    /// User triggers per (account, trigger id).
+    pub triggers: BTreeMap<(AccountId, u8), Trigger>,
+    /// Last account the end-of-height pass checked (round-robin cursor).
+    pub trigger_cursor: Option<AccountId>,
+    /// What the last end-of-height pass did.
+    pub trigger_stats: TriggerStats,
 }
 
 /// An open governance proposal. `deadline_seq` and the quorum denominator
@@ -253,6 +263,9 @@ impl ChainState {
             executors: BTreeMap::new(),
             intents: BTreeMap::new(),
             venues: BTreeMap::new(),
+            triggers: BTreeMap::new(),
+            trigger_cursor: None,
+            trigger_stats: TriggerStats::default(),
         }
     }
     /// General window prune (new path, activation-gated). Legacy wrappers below.
@@ -667,6 +680,9 @@ impl ChainState {
             leaves.push(sha256(w.as_bytes()));
         }
         for w in self.venue_wit_leaves() {
+            leaves.push(sha256(w.as_bytes()));
+        }
+        for w in self.trigger_wit_leaves() {
             leaves.push(sha256(w.as_bytes()));
         }
         // Permanently-consumed deposit anchors (#24): one leaf per unit so
@@ -1276,6 +1292,7 @@ pub fn wit_leaves(state: &ChainState) -> Vec<String> {
     }
     leaves.extend(state.lending_wit_leaves());
     leaves.extend(state.venue_wit_leaves());
+    leaves.extend(state.trigger_wit_leaves());
     leaves.sort();
     if leaves.is_empty() {
         leaves.push(minuend_types::WIT_EMPTY_ELEMENT.to_string());

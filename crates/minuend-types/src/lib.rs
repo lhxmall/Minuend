@@ -97,6 +97,9 @@ pub const REPAY_TAG: u8 = 28;
 pub const LIQUIDATE_TAG: u8 = 34;
 /// Per-asset CreateProposal (E3); the per-market proposal was 11.
 pub const CREATE_PROPOSAL_TAG: u8 = 35;
+/// User trigger op tags (E4).
+pub const SET_TRIGGER_TAG: u8 = 36;
+pub const CANCEL_TRIGGER_TAG: u8 = 37;
 /// Venue op tags (unified account E2).
 pub const BOND_EXECUTOR_TAG: u8 = 29;
 pub const UNBOND_EXECUTOR_TAG: u8 = 30;

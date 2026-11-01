@@ -1,10 +1,11 @@
 use ed25519_dalek::{Signature, VerifyingKey};
 use minuend_types::{
     account_id_from_pubkey, sha256, AccountId, AssetId, Price, UnitId, Usd, ASSET_DEPOSIT_TAG,
-    ASSET_WITHDRAW_TAG, BOND_EXECUTOR_TAG, BORROW_TAG, CANCEL_INTENT_TAG, CREATE_POOL_TAG,
-    CREATE_PROPOSAL_TAG, LIQUIDATE_TAG, MAX_PARENTS, POOL_DEPOSIT_TAG, POOL_WITHDRAW_TAG,
-    REPAY_TAG, REPORT_PRICE_TAG, SET_CREDIT_LIMIT_TAG, SLASH_ORACLE_TAG, SUBMIT_INTENT_TAG,
-    UNBOND_EXECUTOR_TAG, UPDATE_EXTERNAL_PRICE_TAG, VENUE_REPORT_TAG,
+    ASSET_WITHDRAW_TAG, BOND_EXECUTOR_TAG, BORROW_TAG, CANCEL_INTENT_TAG, CANCEL_TRIGGER_TAG,
+    CREATE_POOL_TAG, CREATE_PROPOSAL_TAG, LIQUIDATE_TAG, MAX_PARENTS, POOL_DEPOSIT_TAG,
+    POOL_WITHDRAW_TAG, REPAY_TAG, REPORT_PRICE_TAG, SET_CREDIT_LIMIT_TAG, SET_TRIGGER_TAG,
+    SLASH_ORACLE_TAG, SUBMIT_INTENT_TAG, UNBOND_EXECUTOR_TAG, UPDATE_EXTERNAL_PRICE_TAG,
+    VENUE_REPORT_TAG,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -152,6 +153,21 @@ pub enum Op {
         equity: Usd,
         mm: Usd,
     },
+    /// Register (or replace) the account's trigger `id`: when its health
+    /// ratio (bps) is below `below_bps` at an end-of-height pass, run the
+    /// action — kind 0: repay up to `c` of the loan in asset `a`; kind 1:
+    /// reduce venue `a`'s market `b` position by up to `c` (one-shot).
+    SetTrigger {
+        account: AccountId,
+        id: u8,
+        below_bps: u64,
+        kind: u8,
+        a: u32,
+        b: u32,
+        c: u128,
+    },
+    /// Remove trigger `id`.
+    CancelTrigger { account: AccountId, id: u8 },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -421,6 +437,29 @@ fn encode_op(b: &mut Vec<u8>, op: &Op) {
             b.extend_from_slice(&equity.to_le_bytes());
             b.extend_from_slice(&mm.to_le_bytes());
         }
+        Op::SetTrigger {
+            account,
+            id,
+            below_bps,
+            kind,
+            a,
+            b: tb,
+            c,
+        } => {
+            b.push(SET_TRIGGER_TAG);
+            b.extend_from_slice(&account.0);
+            b.push(*id);
+            b.extend_from_slice(&below_bps.to_le_bytes());
+            b.push(*kind);
+            b.extend_from_slice(&a.to_le_bytes());
+            b.extend_from_slice(&tb.to_le_bytes());
+            b.extend_from_slice(&c.to_le_bytes());
+        }
+        Op::CancelTrigger { account, id } => {
+            b.push(CANCEL_TRIGGER_TAG);
+            b.extend_from_slice(&account.0);
+            b.push(*id);
+        }
     }
 }
 
@@ -516,6 +555,7 @@ fn account_matches(unit: &Unit) -> bool {
         | Op::SubmitIntent { account, .. }
         | Op::CancelIntent { account, .. } => *account == expected,
         Op::VenueReport { executor, .. } => *executor == expected,
+        Op::SetTrigger { account, .. } | Op::CancelTrigger { account, .. } => *account == expected,
     }
 }
 
