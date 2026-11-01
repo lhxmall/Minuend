@@ -414,7 +414,21 @@ pub fn ops_element(unit_hex: &str, op: &minuend_dag::Op) -> String {
             caller,
             proposal_id,
         } => format!("fp:{}:{}", hex::encode(caller.0), proposal_id),
-        // CreateProposal, Vote, UpdateExternalPrice change no witness row.
+        // H12: the proposal row gp:{npi}:{asset}:{key}:{value} (npi from
+        // the pre tree, absent = 1).
+        CreateProposal {
+            creator,
+            asset,
+            key,
+            value,
+        } => format!(
+            "cp:{}:{}:{}:{}",
+            hex::encode(creator.0),
+            asset.0,
+            key,
+            value
+        ),
+        // Vote, UpdateExternalPrice change no witness row.
         _ => format!("x:{unit_hex}"),
     }
 }

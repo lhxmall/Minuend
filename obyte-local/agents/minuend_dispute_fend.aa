@@ -132,8 +132,8 @@
 		// a known family with its number of key fields, each followed by
 		// ':' (so exactly one leaf can start with the key). -1: unknown.
 		$nf = ($f) => ($f == 'bal' OR $f == 'loan' OR $f == 'lp' OR $f == 'cl' OR $f == 'int' OR $f == 'ven' OR $f == 'tg') ? 2
-			: ($f == 'vpos' ? 3 : (($f == 'trg' OR $f == 'nai') ? 0
-			: (($f == 'px' OR $f == 'ast' OR $f == 'pool' OR $f == 'vex' OR $f == 'sup' OR $f == 'ob') ? 1 : -1)));
+			: ($f == 'vpos' ? 3 : (($f == 'trg' OR $f == 'nai' OR $f == 'npi') ? 0
+			: (($f == 'px' OR $f == 'ast' OR $f == 'pool' OR $f == 'vex' OR $f == 'sup' OR $f == 'ob' OR $f == 'gp') ? 1 : -1)));
 		$keyok = ($k) => typeof($k) == 'string' AND $nf($f0($k)) >= 0 AND ends_with($k, ':')
 			AND length($k) - length(replace($k, ':', '')) == $nf($f0($k)) + 1;
 		// Never fraud: an absent row becoming bal:{acct}:0:0:0, the empty

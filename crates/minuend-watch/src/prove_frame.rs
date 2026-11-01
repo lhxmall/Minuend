@@ -40,10 +40,25 @@ pub fn frame_claim(
         d.insert("aux".into(), pre[i].clone().into());
         d.insert("aux_proof".into(), proof_json(pre, i));
     }
+    // H12: cp: reads npi:, fp: its gp:{id}: row (either may be absent).
+    if let Some(gk) = gov_row(op) {
+        d.insert("gov".into(), row_leaf(pre, &gk)?.1);
+    }
     Some(BuiltProof {
         pred: "frame".into(),
         data: Value::Object(d),
     })
+}
+
+/// Governance row a `cp:` / `fp:` descriptor reads from the pre tree.
+pub fn gov_row(op: &str) -> Option<String> {
+    if op.starts_with("cp:") {
+        Some("npi:".into())
+    } else if let Some(r) = op.strip_prefix("fp:") {
+        Some(format!("gp:{}:", r.split(':').nth(1)?))
+    } else {
+        None
+    }
 }
 
 /// First row unit `k` changed that its op may not change.
@@ -110,8 +125,15 @@ pub fn fend_proof(batch: &Batch) -> Option<BuiltProof> {
 
 /// Mirror of the frame AA's judgement on a claim (rows already proven by
 /// the caller's `$get` mirror): `l0`/`l1` the proven rows, `aux` the
-/// proven aux leaf (or "").
-pub fn frame_is_fraud(op: &str, key: &str, l0: &str, l1: &str, aux: &str) -> Option<bool> {
+/// proven aux leaf (or ""), `gov` the proven governance row (or "").
+pub fn frame_is_fraud(
+    op: &str,
+    key: &str,
+    l0: &str,
+    l1: &str,
+    aux: &str,
+    gov: &str,
+) -> Option<bool> {
     if !frame::key_ok(key) {
         return None;
     }
@@ -119,12 +141,12 @@ pub fn frame_is_fraud(op: &str, key: &str, l0: &str, l1: &str, aux: &str) -> Opt
         return Some(false);
     }
     // The AA reads ia:/vr: context from the aux leaf only.
-    let ctx: Vec<String> = if aux.is_empty() {
-        vec![]
-    } else {
-        vec![aux.to_string()]
-    };
-    frame::op_allows(op, key, &ctx).map(|ok| !ok)
+    let ctx: Vec<String> = [aux, gov]
+        .iter()
+        .filter(|l| !l.is_empty())
+        .map(|l| l.to_string())
+        .collect();
+    frame::op_row_ok(op, key, l0, l1, &ctx).map(|ok| !ok)
 }
 
 /// Mirror of the fend AA: `rows` = the proven pre/post rows of `key` and

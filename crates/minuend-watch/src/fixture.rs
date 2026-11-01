@@ -1876,6 +1876,121 @@ pub fn eval_scenarios() -> Vec<Scenario> {
     out
 }
 
+/// Governance (H12): height 1 al takes PERP, proposes a 25% haircut on
+/// asset 0 (proposal 1) and votes yes; the deadline is reached (state
+/// edited on both engines); the batch at height 2: k=0 deposit, k=1
+/// finalize proposal 1 (asset 0 weight 10000 → 7500, gp:1 removed), k=2
+/// al proposes a haircut on asset 1 (gp:2, npi 2 → 3).
+pub fn gov_chain() -> Chain {
+    let mut c = Chain::new();
+    let perp = minuend_types::PERP_ASSET_ID;
+    let a_al = acct_of(&al());
+    c.deposit(&al(), perp, 5_000);
+    let propose = |asset: u32| Op::CreateProposal {
+        creator: a_al,
+        asset: AssetId(asset),
+        key: 0,
+        value: 2_500,
+    };
+    assert!(c.run(propose(0), &al()));
+    assert!(c.run(
+        Op::Vote {
+            voter: a_al,
+            proposal_id: 1,
+            approve: true
+        },
+        &al()
+    ));
+    c.seal(0);
+    for e in [&mut c.eng, &mut c.base] {
+        e.state.seq = e.state.proposals[&1].deadline_seq;
+    }
+    c.deposit(&bob(), COLLATERAL_ASSET, 10);
+    assert!(c.run(
+        Op::FinalizeProposal {
+            caller: acct_of(&bob()),
+            proposal_id: 1
+        },
+        &bob()
+    ));
+    assert!(c.run(propose(1), &al()));
+    assert_eq!(c.eng.state.assets[&COLLATERAL_ASSET].haircut_bps, 2_500);
+    c
+}
+
+/// H12 scenarios (frame AA, governance rows): honest finalize rows (the
+/// asset's ast: row, the removed gp:1) and create rows (gp:2, npi:)
+/// bounce; verdicts: finalize also moving another asset's ast: row,
+/// finalize writing a weight the proposal does not set, finalize changing
+/// the decimals, create writing a proposal row for another asset.
+pub fn gov_scenarios() -> Vec<Scenario> {
+    use crate::prove_frame::frame_claim;
+    let c = gov_chain();
+    let b = c.batch();
+    assert!(b.ops[1].starts_with("fp:") && b.ops[2].starts_with("cp:"));
+    let pre = |b: &Batch, k: usize| b.leaf_trace[k - 1].clone();
+    let mut out = Vec::new();
+    for (name, k, key) in [
+        ("H12 honest finalize asset row", 1, "ast:0:"),
+        ("H12 honest finalize removes the proposal", 1, "gp:1:"),
+        ("H12 honest proposal row", 2, "gp:2:"),
+        ("H12 honest next proposal id", 2, "npi:"),
+    ] {
+        let p = frame_claim(&b, k, &b.ops[k], &pre(&b, k), key).unwrap();
+        assert_ne!(
+            minuend_settle::frame::row_of(&b.leaf_trace[k - 1], key),
+            minuend_settle::frame::row_of(&b.leaf_trace[k], key),
+            "{name}"
+        );
+        out.push(Scenario::new(name, &b, p, false));
+    }
+    let ast = |b: &Batch, k: usize, a: u32| {
+        minuend_settle::frame::row_of(&b.leaf_trace[k], &format!("ast:{a}:")).to_string()
+    };
+    assert_eq!(ast(&b, 1, 0), "ast:0:6:7500");
+    let a1 = ast(&b, 1, 1);
+    let mut lie = |name: &str, k: usize, key: &str, leaf: String| {
+        let mut liar = b.clone();
+        tamper_leaf(&mut liar, k, key, leaf);
+        let v =
+            minuend_settle::frame::op_violation(&liar.ops[k], &pre(&liar, k), &liar.leaf_trace[k]);
+        assert_eq!(v.map(|v| v.0).as_deref(), Some(key), "{name}");
+        let p = frame_claim(&liar, k, &liar.ops[k], &pre(&liar, k), key).unwrap();
+        out.push(Scenario::new(name, &liar, p, true));
+    };
+    let w1: u64 = a1.rsplit(':').next().unwrap().parse().unwrap();
+    let a1_moved = format!(
+        "{}{}",
+        a1.strip_suffix(&w1.to_string()).unwrap(),
+        if w1 == 0 { 1 } else { w1 - 1 }
+    );
+    lie(
+        "H12 finalize moves another asset's row",
+        1,
+        "ast:1:",
+        a1_moved,
+    );
+    lie(
+        "H12 finalize writes a weight the proposal does not set",
+        1,
+        "ast:0:",
+        "ast:0:6:7000".into(),
+    );
+    lie(
+        "H12 finalize changes the decimals",
+        1,
+        "ast:0:",
+        "ast:0:5:7500".into(),
+    );
+    lie(
+        "H12 proposal row for another asset",
+        2,
+        "gp:2:",
+        "gp:2:0:0:2500".into(),
+    );
+    out
+}
+
 /// Venue caps (4 venue accounts per account, 16 positions per venue
 /// account): k=0 deposit, k=1 bond; al fills 16 markets on venue 1 (one
 /// intent and report each, k=2..33) and one market on venues 2-4
@@ -2015,6 +2130,7 @@ pub fn risk_scenarios() -> Vec<Scenario> {
     // whose op-step claims on other batches move the E2E past it.
     all.extend(eval_scenarios());
     all.extend(frame_scenarios());
+    all.extend(gov_scenarios());
     all.extend(cap_scenarios());
     all.extend(lend_scenarios());
     all.extend(health_scenarios());
@@ -2388,7 +2504,11 @@ pub fn aa_verdict_at(pred: &str, d: &Value, h: u64) -> Option<bool> {
             } else {
                 String::new()
             };
-            crate::prove_frame::frame_is_fraud(op, key, &l0, &l1, &aux)
+            let gov = match crate::prove_frame::gov_row(op) {
+                Some(gk) => aa_get(&d["gov"], &gk, d["pre_wit"].as_str()?)?,
+                None => String::new(),
+            };
+            crate::prove_frame::frame_is_fraud(op, key, &l0, &l1, &aux, &gov)
         }
         "transfer" => {
             let p: Vec<&str> = d["op"].as_str()?.split(':').collect();

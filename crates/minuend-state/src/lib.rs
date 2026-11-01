@@ -1298,6 +1298,22 @@ pub fn wit_leaves(state: &ChainState) -> Vec<String> {
             info.collateral_weight_bps()
         ));
     }
+    // Governance (H12): gp:{id}:{asset}:{key}:{value} per open proposal,
+    // and npi:{next id} once it moved past 1 (absent = 1, so the genesis
+    // root is unchanged): finalize (fp:) may only change the ast: row of
+    // its proposal's asset, create (cp:) only add proposal npi.
+    for (id, p) in &state.proposals {
+        leaves.push(format!(
+            "gp:{}:{}:{}:{}",
+            id,
+            p.asset.0,
+            p.key.as_u8(),
+            p.value
+        ));
+    }
+    if state.next_proposal_id != 1 {
+        leaves.push(format!("npi:{}", state.next_proposal_id));
+    }
     // Oracle bonds (H7): ob:{acct_hex}:{bond}:{unlock} (unlock 0 = not
     // unbonding), so the end-of-height frame rule can tell a due bond
     // release (PERP back to bal:{acct}:1:) from an invented credit.

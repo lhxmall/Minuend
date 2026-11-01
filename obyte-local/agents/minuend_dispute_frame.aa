@@ -18,7 +18,14 @@
 	//   vr: ven:b:c:, int:b:e:, vpos:b:c:{market of the pre int:b:e: row}:
 	//   ia: nai:, sup:N:, ast:N:, bal:a:N: (N = the pre nai: value)
 	//   mi: sup:b:, bal:a:b:   rp: px:b:   os: bal:a:1:, ob:a:
-	//   ou: ob:a:   ox: bal:a:1:, ob:b:   fp: any ast: row
+	//   ou: ob:a:   ox: bal:a:1:, ob:b:
+	//   cp: npi:, gp:N: (N = the pre npi: value, absent = 1; the new
+	//       row must be gp:N:{asset}:{key}:{value} of cp:{creator}:{asset}:
+	//       {key}:{value}, npi: must become N + 1)
+	//   fp: gp:{id}: (removed) and ast:{asset}: of that proposal row
+	//       (decimals kept; weight unchanged, or 10000 - v for key 0, 0 for
+	//       key 1 v 0, any 0..10000 from 0 for key 1 v 1); without the row
+	//       nothing
 	//   anything else (x:, R:): none.
 	// An absent row becoming bal:{acct}:0:0:0 (the empty collateral row of
 	// a new account object) is never fraud.
@@ -135,8 +142,8 @@
 		// a known family with its number of key fields, each followed by
 		// ':' (so exactly one leaf can start with the key). -1: unknown.
 		$nf = ($f) => ($f == 'bal' OR $f == 'loan' OR $f == 'lp' OR $f == 'cl' OR $f == 'int' OR $f == 'ven' OR $f == 'tg') ? 2
-			: ($f == 'vpos' ? 3 : (($f == 'trg' OR $f == 'nai') ? 0
-			: (($f == 'px' OR $f == 'ast' OR $f == 'pool' OR $f == 'vex' OR $f == 'sup' OR $f == 'ob') ? 1 : -1)));
+			: ($f == 'vpos' ? 3 : (($f == 'trg' OR $f == 'nai' OR $f == 'npi') ? 0
+			: (($f == 'px' OR $f == 'ast' OR $f == 'pool' OR $f == 'vex' OR $f == 'sup' OR $f == 'ob' OR $f == 'gp') ? 1 : -1)));
 		$keyok = ($k) => typeof($k) == 'string' AND $nf($f0($k)) >= 0 AND ends_with($k, ':')
 			AND length($k) - length(replace($k, ':', '')) == $nf($f0($k)) + 1;
 		// Never fraud: an absent row becoming bal:{acct}:0:0:0, the empty
@@ -173,6 +180,13 @@
 					if (($ia OR $vr) AND (typeof($x) != 'string' OR !$in($x, trigger.data.aux_proof, trigger.data.pre_wit) OR !starts_with($x, $ia ? 'nai:' : $ik)))
 						bounce('bad aux');
 					$n = $ia ? substring($x, 4) : '';
+					// H12 governance rows: cp: reads npi: (absent = 1), fp:
+					// its proposal row gp:{id}:{asset}:{key}:{value}.
+					$gk = $t == 'cp' ? 'npi:' : ($t == 'fp' ? 'gp:' || $b || ':' : '');
+					$g = $gk ? $get(trigger.data.gov, $gk, trigger.data.pre_wit) : '';
+					if (typeof($g) == 'boolean') bounce('bad leaf proof');
+					$np = ($t == 'cp' AND $g != '') ? substring($g, 4) : '1';
+					$gr = ($t == 'fp' AND $g != '') ? substring($g, length($gk)) : '';
 					$m = $vr ? $f0($cut($cut(substring($x, length($ik))))) : '';
 					$ba = 'bal:' || $a || ':';
 					$S = ($t == 'd' OR $t == 'w') ? $ba || $b || ':'
@@ -194,8 +208,25 @@
 						: $t == 'os' ? $ba || '1:|ob:' || $a || ':'
 						: $t == 'ou' ? 'ob:' || $a || ':'
 						: $t == 'ox' ? $ba || '1:|ob:' || $b || ':'
+						: $t == 'cp' ? 'npi:|gp:' || $np || ':'
+						: ($t == 'fp' AND $g != '') ? $gk || '|ast:' || $f0($gr) || ':'
 						: '';
-					if (contains('|' || $S || '|', '|' || $K || '|') OR ($t == 'fp' AND starts_with($K, 'ast:')))
+					// Values of the governance rows (frame.rs gov_value_ok).
+					$s0 = $l0 == '' ? '' : substring($l0, length($K));
+					$dec = $f0($s0);
+					$w0 = $cut($s0);
+					$w1 = length($l1) > length($K) + length($dec) ? substring($l1, length($K) + length($dec) + 1) : '';
+					$gv = $cut($cut($gr));
+					$kk = $f0($cut($gr));
+					$ok = $t == 'cp' ? ($K == 'npi:' ? $l1 == ('npi:' || (0 + $np + 1))
+							: ($l0 == '' AND $l1 == ('gp:' || $np || ':' || $b || ':' || $c || ':' || $e)))
+						: $t != 'fp' ? true
+						: starts_with($K, 'gp:') ? $l1 == ''
+						: ($l0 != '' AND starts_with($l1, $K || $dec || ':') AND ($w1 == $w0
+							OR ($kk == '0' AND 0 + $gv <= 10000 AND $w1 == ('' || (10000 - $gv)))
+							OR ($kk == '1' AND $gv == '0' AND $w1 == '0')
+							OR ($kk == '1' AND $gv == '1' AND $w0 == '0' AND $dig($w1) AND length($w1) <= 5 AND 0 + $w1 <= 10000)));
+					if (contains('|' || $S || '|', '|' || $K || '|') AND $ok)
 						bounce('no fraud');
 					if (trigger.output[[asset=base]] < 30000) bounce('need fee');
 				}",

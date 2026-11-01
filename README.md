@@ -238,9 +238,11 @@ docs/PROTOCOL.md / MECHANISMS.md / ROLLUP-UPGRADE.md
    amounts are judged per account/asset (`eval`) and per pool / reduce
    intent (`eint`), but a pool's cash and lent TOTALS (a sum over every
    borrower of the asset), how much a repay trigger moved versus netting,
-   and whether a user trigger should have fired are not judged one-shot;
-   governance finalize may touch any `ast:` row (the proposal is not in the
-   witness tree).
+   and whether a user trigger should have fired are not judged one-shot.
+   Governance proposals are witness rows (`gp:{id}:{asset}:{key}:{value}`,
+   `npi:`): a finalize may only change its proposal's `ast:` row, to the
+   weight the proposal sets; whether the vote passed (tallies are not
+   leaves) is not judged.
 
 ## License
 
