@@ -10,7 +10,7 @@
 use crate::prove::{build_proof, BuiltProof};
 use crate::prove_risk::{
     self, fld, issue_is_fraud, lend_is_fraud, lp_is_fraud, mint_is_fraud, transfer_side_is_fraud,
-    venue_int_pfx, venue_is_fraud,
+    venue_int_pfx, venue_is_fraud, vpost_is_fraud, vpost_pfxs,
 };
 use ed25519_dalek::SigningKey;
 use minuend_dag::{genesis_id, sign_unit, unit_id, Op};
@@ -1105,7 +1105,80 @@ pub fn venue_scenarios() -> Vec<Scenario> {
         assert_eq!(p.data["k"], k, "{name}");
         out.push(Scenario::new(name, &liar, p, true));
     }
+    // F6 post state (minuend_dispute_vpost.aa): the honest fill and
+    // refresh bounce; a fill whose intent row keeps its old filled, a
+    // refresh whose venue row carries other equity, and a fill by an
+    // executor the posted pre state shows unbonding are verdicts.
+    let vpost = |b: &Batch, k: usize| {
+        prove_risk::vpost_claim(b, k, &b.ops[k], &b.leaf_trace[k - 1]).expect("vpost claim")
+    };
+    out.push(Scenario::new(
+        "F6 post honest fill",
+        &b,
+        vpost(&b, 3),
+        false,
+    ));
+    out.push(Scenario::new(
+        "F6 post honest refresh",
+        &b,
+        vpost(&b, 8),
+        false,
+    ));
+    let (int, vex, ven) = vpost_pfxs(&b.ops[3]).expect("vr op");
+    let row = |b: &Batch, k: usize, pfx: &str| -> String {
+        b.leaf_trace[k]
+            .iter()
+            .find(|l| l.starts_with(pfx))
+            .expect("row")[pfx.len()..]
+            .to_string()
+    };
+    {
+        // filled stays at its pre value 0.
+        let mut liar = b.clone();
+        let tail = row(&liar, 3, &int);
+        let kept = format!("{}0", &tail[..tail.rfind(':').unwrap() + 1]);
+        tamper_row(&mut liar, 3, &int, &kept);
+        let p = proven(&c, &liar);
+        assert_eq!((p.pred.as_str(), p.data["k"].as_u64()), ("vpost", Some(3)));
+        out.push(Scenario::new(
+            "F6 post fill leaves filled unchanged",
+            &liar,
+            p,
+            true,
+        ));
+    }
+    {
+        let mut liar = b.clone();
+        let tail = row(&liar, 8, &ven);
+        let f: Vec<&str> = tail.split(':').collect();
+        tamper_row(&mut liar, 8, &ven, &format!("{}:1:{}:{}", f[0], f[2], f[3]));
+        let p = proven(&c, &liar);
+        assert_eq!((p.pred.as_str(), p.data["k"].as_u64()), ("vpost", Some(8)));
+        out.push(Scenario::new(
+            "F6 post refresh rewrites venue equity",
+            &liar,
+            p,
+            true,
+        ));
+    }
+    {
+        // The posted pre state of k=3 shows the executor unbonding.
+        let mut liar = b.clone();
+        let bond = row(&liar, 2, &vex);
+        tamper_row(&mut liar, 2, &vex, &format!("{}:300", f0_of(&bond)));
+        let p = vpost(&liar, 3);
+        out.push(Scenario::new(
+            "F6 post report by an unbonding executor",
+            &liar,
+            p,
+            true,
+        ));
+    }
     out
+}
+
+fn f0_of(s: &str) -> &str {
+    s.split(':').next().unwrap_or("")
 }
 
 /// Every risk scenario in E2E order (heights of height-bound claims grow;
@@ -1326,6 +1399,20 @@ pub fn aa_verdict_at(pred: &str, d: &Value, h: u64) -> Option<bool> {
                 return Some(false);
             };
             venue_is_fraud(op, &aa_get(&d["int0"], &pfx, d["pre_wit"].as_str()?)?)
+        }
+        "vpost" => {
+            let op = d["op"].as_str()?;
+            let Some((int, vex, ven)) = vpost_pfxs(op) else {
+                return Some(false);
+            };
+            let (pre_wit, post_wit) = (d["pre_wit"].as_str()?, d["post_wit"].as_str()?);
+            vpost_is_fraud(
+                op,
+                &aa_get(&d["int0"], &int, pre_wit)?,
+                &aa_get(&d["vex0"], &vex, pre_wit)?,
+                &aa_get(&d["int1"], &int, post_wit)?,
+                &aa_get(&d["ven1"], &ven, post_wit)?,
+            )
         }
         "transfer" => {
             let p: Vec<&str> = d["op"].as_str()?.split(':').collect();

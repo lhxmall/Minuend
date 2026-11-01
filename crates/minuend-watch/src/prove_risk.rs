@@ -23,7 +23,7 @@ use serde_json::{json, Map, Value};
 
 /// Predicates the risk dispute AA judges (the poster routes these there).
 pub const RISK_PREDS: &[&str] = &[
-    "transfer", "supply", "borrow", "repay", "lpin", "lpout", "venue",
+    "transfer", "supply", "borrow", "repay", "lpin", "lpout", "venue", "vpost",
 ];
 
 /// Every risk dispute AA (the risk AA and its children).
@@ -37,6 +37,8 @@ pub const RISK_AA_FILES: &[&str] = &[
     "minuend_dispute_health.aa",
     "minuend_dispute_hbal.aa",
     "minuend_dispute_hloan.aa",
+    "minuend_dispute_venue.aa",
+    "minuend_dispute_vpost.aa",
 ];
 
 /// The AAs that also share the chunk-math getters (lending and the
@@ -694,9 +696,88 @@ pub fn venue_claim(batch: &Batch, k: usize, op: &str, pre: &[String]) -> Option<
 
 fn venue_proof(batch: &Batch, k: usize, op: &str, pre: &[String]) -> Option<BuiltProof> {
     let pfx = venue_int_pfx(op)?;
-    let fraud = venue_is_fraud(op, &row_leaf(pre, &pfx)?.0);
+    match venue_is_fraud(op, &row_leaf(pre, &pfx)?.0)? {
+        true => venue_claim(batch, k, op, pre),
+        // The report fits its intent: judge the step's post state.
+        false => vpost_proof(batch, k, op, pre),
+    }
+}
+
+/// Row prefixes `vpost` reads for a `vr:` op: the intent
+/// `int:{acct}:{intent}:` (pre and post), the executor `vex:{exec}:` (pre)
+/// and the venue account `ven:{acct}:{venue}:` (post).
+pub fn vpost_pfxs(op: &str) -> Option<(String, String, String)> {
+    let int = venue_int_pfx(op)?;
+    let t = op.get(133..)?;
+    Some((
+        int,
+        format!("vex:{}:", &op[3..67]),
+        format!("ven:{}:{}:", &op[68..132], f0(t)),
+    ))
+}
+
+/// F6 post-state rule (minuend_dispute_vpost.aa) for an applied
+/// `vr:{exec}:{acct}:{venue}:{intent}:{fill_qty}:{fill_px}:{equity}:{mm}`
+/// whose intent exists: the executor must be active in the pre state
+/// (`vex:{exec}:{bond}:0`), the post intent row must be the pre row with
+/// `filled + fill_qty`, and the post venue row must start
+/// `ven:{acct}:{venue}:{exec}:{equity}:{mm}:` (height not judged). Rows are
+/// "" when absent. `Some(false)` when the intent is missing (F6 `venue`
+/// judges that); `None` when the AA bounces 'out of range'.
+pub fn vpost_is_fraud(op: &str, int0: &str, vex0: &str, int1: &str, ven1: &str) -> Option<bool> {
+    let Some((ipfx, _, vpfx)) = vpost_pfxs(op) else {
+        return Some(false);
+    };
+    let t2 = cut(cut(&op[133..])); // fill_qty:px:equity:mm
+    let fq = f0(t2);
+    let n = aa_num(fq)?;
+    if int0.is_empty() {
+        return Some(false);
+    }
+    let r = int0.get(ipfx.len()..).unwrap_or("");
+    let fl = cut(cut(cut(cut(cut(cut(r))))));
+    let f = aa_num(fl)?;
+    let active = vex0
+        .get(4..)
+        .is_some_and(|x| !vex0.is_empty() && cut(cut(x)) == "0");
+    let filled = if fq == "0" {
+        fl.to_string()
+    } else {
+        (f + n).to_string()
+    };
+    let want_int = format!("{}{}", &int0[..int0.len() - fl.len()], filled);
+    let want_ven = format!("{vpfx}{}:{}:", &op[3..67], cut(cut(t2)));
+    let ven_ok = ven1.starts_with(&want_ven) && !ven1[want_ven.len()..].contains(':');
+    Some(!(active && int1 == want_int && ven_ok))
+}
+
+/// The `vpost` claim for a `vr:` op at `k`, fraud or not.
+pub fn vpost_claim(batch: &Batch, k: usize, op: &str, pre: &[String]) -> Option<BuiltProof> {
+    let (int, vex, ven) = vpost_pfxs(op)?;
+    let post = batch.leaf_trace.get(k)?;
+    let mut d = header(batch, k, op, pre)?;
+    d.insert("int0".into(), row_leaf(pre, &int)?.1);
+    d.insert("vex0".into(), row_leaf(pre, &vex)?.1);
+    d.insert("int1".into(), row_leaf(post, &int)?.1);
+    d.insert("ven1".into(), row_leaf(post, &ven)?.1);
+    Some(BuiltProof {
+        pred: "vpost".into(),
+        data: Value::Object(d),
+    })
+}
+
+fn vpost_proof(batch: &Batch, k: usize, op: &str, pre: &[String]) -> Option<BuiltProof> {
+    let (int, vex, ven) = vpost_pfxs(op)?;
+    let post = batch.leaf_trace.get(k)?;
+    let fraud = vpost_is_fraud(
+        op,
+        &row_leaf(pre, &int)?.0,
+        &row_leaf(pre, &vex)?.0,
+        &row_leaf(post, &int)?.0,
+        &row_leaf(post, &ven)?.0,
+    );
     (fraud == Some(true))
-        .then(|| venue_claim(batch, k, op, pre))
+        .then(|| vpost_claim(batch, k, op, pre))
         .flatten()
 }
 
@@ -846,6 +927,73 @@ mod tests {
                 "{f} chunk getters drifted"
             );
         }
+    }
+
+    #[test]
+    fn vpost_rule_edges() {
+        let (e, a) = ("e".repeat(64), "a".repeat(64));
+        let op = |fq: &str| format!("vr:{e}:{a}:1:7:{fq}:100:-5:30");
+        let int0 = format!("int:{a}:7:{e}:1:5:1:9123456789012345678:100:9123456789012345000");
+        let vex = format!("vex:{e}:1000:0");
+        let ven = format!("ven:{a}:1:{e}:-5:30:41");
+        let int_after = |f: &str| format!("int:{a}:7:{e}:1:5:1:9123456789012345678:100:{f}");
+        // Honest fill (19-digit filled + 678) and honest refresh.
+        assert_eq!(
+            vpost_is_fraud(
+                &op("678"),
+                &int0,
+                &vex,
+                &int_after("9123456789012345678"),
+                &ven
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            vpost_is_fraud(&op("0"), &int0, &vex, &int0, &ven),
+            Some(false)
+        );
+        // filled not advanced, or advanced by one too many.
+        assert_eq!(
+            vpost_is_fraud(&op("678"), &int0, &vex, &int0, &ven),
+            Some(true)
+        );
+        assert_eq!(
+            vpost_is_fraud(
+                &op("678"),
+                &int0,
+                &vex,
+                &int_after("9123456789012345679"),
+                &ven
+            ),
+            Some(true)
+        );
+        // Executor unbonding or unknown.
+        let unb = format!("vex:{e}:1000:300");
+        assert_eq!(
+            vpost_is_fraud(&op("0"), &int0, &unb, &int0, &ven),
+            Some(true)
+        );
+        assert_eq!(vpost_is_fraud(&op("0"), &int0, "", &int0, &ven), Some(true));
+        // Venue row: other equity, mm extended, missing; height is free.
+        let bad = format!("ven:{a}:1:{e}:-6:30:41");
+        assert_eq!(
+            vpost_is_fraud(&op("0"), &int0, &vex, &int0, &bad),
+            Some(true)
+        );
+        let ext = format!("ven:{a}:1:{e}:-5:30:41:9");
+        assert_eq!(
+            vpost_is_fraud(&op("0"), &int0, &vex, &int0, &ext),
+            Some(true)
+        );
+        assert_eq!(vpost_is_fraud(&op("0"), &int0, &vex, &int0, ""), Some(true));
+        let other_h = format!("ven:{a}:1:{e}:-5:30:7");
+        assert_eq!(
+            vpost_is_fraud(&op("0"), &int0, &vex, &int0, &other_h),
+            Some(false)
+        );
+        // A missing intent is F6 'venue' territory; bad numbers bounce.
+        assert_eq!(vpost_is_fraud(&op("0"), "", &vex, "", &ven), Some(false));
+        assert_eq!(vpost_is_fraud(&op("01"), &int0, &vex, &int0, &ven), None);
     }
 
     #[test]

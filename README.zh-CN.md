@@ -26,7 +26,7 @@ cd obyte-local && node aa_plan.js --check        # 解析全部 AA 地址（需�
 cd obyte-local && node test_settlement_aa.js     # rollup + dispute 生命周期（Linux）
 cd obyte-local && node test_vault_withdraw_aa.js # vault：多资产、原生资产镜像
 cd obyte-local && node test_dispute_risk_aa.js   # 风险谓词 F1–F6
-cd obyte-local && node deploy_mainnet.js         # 部署全部 12 个 AA（需要 MINUEND_DEPLOY_MNEMONIC、PERP_ASSET_ID）
+cd obyte-local && node deploy_mainnet.js         # 部署全部 14 个 AA（需要 MINUEND_DEPLOY_MNEMONIC、PERP_ASSET_ID）
 ```
 
 ## 架构
@@ -52,7 +52,8 @@ cd obyte-local && node deploy_mainnet.js         # 部署全部 12 个 AA（需�
                     │ rollup   submit / finalize / verdict / pool      │
                     │ dispute  存款、提现、reject 谓词                 │
                     │ risk     F1–F6（子 AA：supply、borrow、repay、   │
-                    │          lpin、lpout、health、hbal、hloan）      │
+                    │          lpin、lpout、venue、vpost、health、     │
+                    │          hbal、hloan）                           │
                     │ vault    托管：存款 / 证明提现 / 原生资产镜像    │
                     └──────────────────────────────────────────────────┘
 ```
@@ -135,7 +136,7 @@ Merkle 树）、vault 用来核对提现证明的 16 分片 hex 域 `aa_forest`
 
 ### 6. 结算 AA
 
-12 个 AA，全部由 `obyte-local/aa_plan.js` 解析地址并按顺序部署：
+14 个 AA，全部由 `obyte-local/aa_plan.js` 解析地址并按顺序部署：
 
 1. **rollup**——常备池（≥1000 GBYTE）；`submit` 提交 `h == last_submitted + 1`
    和它的各个根；活着的高度不能重复提交；3600 秒内没有判决，任何人都可以
@@ -160,8 +161,8 @@ crates/                         Rust 工作区（8 个 crate，见上表）
 obyte-local/
   agents/minuend_rollup.aa      断言链、常备池、finalize、判决
   agents/minuend_dispute.aa     存款 / 提现 / reject 谓词
-  agents/minuend_dispute_risk.aa  F1、F6 + 风险子 AA 的路由
-  agents/minuend_dispute_*.aa   supply、borrow、repay、lpin、lpout、health、hbal、hloan
+  agents/minuend_dispute_risk.aa  F1 + 风险子 AA 的路由
+  agents/minuend_dispute_*.aa   supply、borrow、repay、lpin、lpout、venue、vpost、health、hbal、hloan
   agents/minuend_vault.aa       托管 + 原生资产镜像
   aa_plan.js                    哪个 AA 写死哪个地址
   deploy_mainnet.js / deploy_testnet.js  部署全部 AA 并绑定两个 dispute 槽
@@ -182,9 +183,9 @@ docs/PROTOCOL.md / MECHANISMS.md / ROLLUP-UPGRADE.md
    （F6），但仓位是否真实存在 Obyte 看不到；这要交给以后的 HyperEVM 锁仓合约。
 2. **预言机价格是可信输入。** 谓词只核对用的是不是那个签名价，不核对价格
    本身；串通的质押多数可以在两次罚没之间带偏中位数。
-3. **F6 里的执行器状态。** F6 只拿一条上报对照它的意图；不检查执行器是否
-   仍在押、场所账户换执行器、上报后的仓位和已成交量（见项目任务清单的
-   已知问题）。
+3. **F6 里的执行器状态。** F6 拿上报对照它的意图（`venue`），并核对这一步
+   的后状态（`vpost`：执行器仍在押、意图 filled 增加、场所行权益和维持保证金）；
+   还不判场所账户换执行器的规则和 `vpos:` 仓位行（见项目任务清单的已知问题）。
 4. **AA 预算很紧。** 好几个风险 AA 接近 2000 ops 上限；每次改动都要重跑
    `tools/check_aa_complexity.js`。
 5. **执行序是 UnitId 字典序**，可以被刷；孤儿驱逐在 DA 重放收敛之前可能

@@ -2962,6 +2962,8 @@ mod tests {
             "minuend_dispute_health.aa",
             "minuend_dispute_hbal.aa",
             "minuend_dispute_hloan.aa",
+            "minuend_dispute_venue.aa",
+            "minuend_dispute_vpost.aa",
         ] {
             // (crates/minuend-watch RISK_AA_FILES)
             let risk = std::fs::read_to_string(format!(

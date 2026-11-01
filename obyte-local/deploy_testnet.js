@@ -3,7 +3,7 @@
 // MINUEND AA deployment — Obyte TESTNET drill (aa-testkit network).
 //
 // Deploys EVERY settlement AA in dependency order (aa_plan.js): health row
-// AAs, health AA, the five risk children, the risk AA (second dispute
+// AAs, health AA, the seven risk children, the risk AA (second dispute
 // slot), the first dispute AA, the rollup and the vault; binds both
 // dispute AAs to the rollup and checks the rollup boot state.
 //
@@ -87,7 +87,7 @@ async function main() {
     dispute_risk_aa_address: addr.risk,
     vault_aa_address: addr.vault,
     ...Object.fromEntries(
-      ["supply", "borrow", "repay", "lpin", "lpout", "health", "hbal", "hloan"].map((n) => [`dispute_${n}_aa_address`, addr[n]])
+      ["supply", "borrow", "repay", "lpin", "lpout", "venue", "vpost", "health", "hbal", "hloan"].map((n) => [`dispute_${n}_aa_address`, addr[n]])
     ),
     perp_asset_id: PERP_ASSET_ID,
     challenge_secs: 3600,

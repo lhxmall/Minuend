@@ -395,10 +395,10 @@ Oscript 的 `sha256()` 对 UTF-8 文本做哈希，字节域树在 AA 里复算�
 
 ## 10. 结算 AA 状态机（CHAIN_ID=minuend-v2）
 
-12 个 AA：`minuend_rollup.aa`（主张链）、`minuend_dispute.aa`（第一 dispute
-槽：存取款、reject）、`minuend_dispute_risk.aa`（第二 dispute 槽：F1、F6，
+14 个 AA：`minuend_rollup.aa`（主张链）、`minuend_dispute.aa`（第一 dispute
+槽：存取款、reject）、`minuend_dispute_risk.aa`（第二 dispute 槽：F1，
 并转发子 AA 的判决）和它的子 AA（supply、borrow、repay、lpin、lpout、
-health；health 又有行 AA hbal、hloan）、`minuend_vault.aa`（托管）。地址和
+venue、vpost（F6）、health；health 又有行 AA hbal、hloan）、`minuend_vault.aa`（托管）。地址和
 部署顺序由 `obyte-local/aa_plan.js` 统一算出，`deploy_mainnet.js` /
 `deploy_testnet.js` 全部部署并给两个 dispute 槽各发一次 `{bind:1, rollup}`。
 vault 没有 owner key，claim 在 rollup。
@@ -455,7 +455,8 @@ sbond_<addr>, reward_<addr>, slash_reward_<addr>（sbond 仅遗留 claim 路径�
 | F3 借贷池记账 | borrow / repay / lpin / lpout | `b:`/`r:`/`pd:`/`pw:` 对照 `pool:`、`loan:`、`lp:`、`bal:`；利息 7 位分段 56 位精确乘法 |
 | F4 健康度 / 折扣率 | health（+ hbal、hloan） | applied 的提现/借款/转账/存入池子之后健康度 < 0；多次触发逐行遍历，连续证明下标保证每行都数到，见证树末尾 `zz:end` 哨兵 |
 | F5 该清算没清算 | health | 高度结束树里 `trg:` 显示全扫且清算数 < 64，而账户不健康、又持有所欠资产的正余额 |
-| F6 场所上报 | risk | `vr:` 对照前状态 `int:`：意图不存在、执行器或场所不符、mm 为负、成交量超过 qty−filled、价格 ≤0 或越过限价 |
+| F6 场所上报 | venue | `vr:` 对照前状态 `int:`：意图不存在、执行器或场所不符、mm 为负、成交量超过 qty−filled、价格 ≤0 或越过限价 |
+| F6 上报后状态 | vpost | 前状态 `vex:` 执行器在押；后状态 `int:` 的 filled = 前 + fill_qty；后状态 `ven:` 以 `{exec}:{equity}:{mm}:` 开头 |
 
 公共门：高度活着、在窗口内、成员证明的 `.root` 等于 rollup 存的对应根。
 挑战者至少付 20000 bytes；验不过 bounce('no fraud')；验过 → 转发
@@ -614,7 +615,7 @@ ingest → Applied{status: Optimistic}     # 立即执行、立即成交
 - 外部场所仓位是否真实，Obyte 上证明不了（以后在 HyperEVM 锁仓合约一侧罚）。
 - 预言机价格本身对不对证明不了，只核对用的是不是那个签名价；质押多数
   合谋可以在两次罚没之间偏置中位数。
-- F6 不检查执行器是否仍在押、场所账户换执行器、上报后的仓位/filled。
+- F6 还不判场所账户换执行器的规则和上报后的 `vpos:` 仓位行（执行器在押、filled、场所行由 vpost 判）。
 - 存款凭证不证明 joint 已进入 Obyte DAG 或已稳定。
 - `temp_data` 正文 24 小时后被剥除——揭发必须自带那一笔与证明。
 - 没有第三方审计；好几个风险 AA 接近 2000 ops 上限。
