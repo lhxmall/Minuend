@@ -125,10 +125,12 @@ async function main() {
     network: "mainnet",
     rollup_aa_address: posted.rollup.address,
     dispute_aa_address: posted.dispute.address,
-    dispute2_aa_address: posted.risk.address,
+    // Keys post_challenge.js reads: the risk AA (second dispute slot) and
+    // every child it routes predicates to.
+    dispute_risk_aa_address: posted.risk.address,
     vault_aa_address: posted.vault.address,
-    risk_children: Object.fromEntries(
-      ["supply", "borrow", "repay", "lpin", "lpout", "health", "hbal", "hloan"].map((n) => [n, posted[n].address])
+    ...Object.fromEntries(
+      ["supply", "borrow", "repay", "lpin", "lpout", "health", "hbal", "hloan"].map((n) => [`dispute_${n}_aa_address`, posted[n].address])
     ),
     perp_asset_id: PERP_ASSET_ID,
     chain_id: CHAIN_ID,
