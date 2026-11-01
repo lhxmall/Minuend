@@ -177,24 +177,23 @@
 			{
 				if: "{trigger.data.health}",
 				init: "{
-					$d = trigger.data;
 					$c = trigger.address;
-					$hl = $d.health;
+					$hl = trigger.data.health;
 					if (typeof($hl) != 'string' OR length($hl) != 32 OR !is_valid_address($hl)) bounce('bad health');
 					$wit = var[$hl]['w_' || $c];
 					$n = var[$hl]['n_' || $c];
 					$acct = var[$hl]['a_' || $c];
 					if (!$wit OR var[$hl]['f_' || $c] != 1) bounce('no claim');
-					$L = $d.leaf;
+					$L = trigger.data.leaf;
 					$P = 'bal:' || $acct || ':';
-					if (!$in($L, $d.proof, $wit) OR $d.proof.index != $n OR !starts_with($L, $P)) bounce('bad row');
+					if (!$in($L, trigger.data.proof, $wit) OR trigger.data.proof.index != $n OR !starts_with($L, $P)) bounce('bad row');
 					// {asset}:{balance}:{W}, cut as strings (see $f0/$cut).
 					$t = substring($L, length($P));
 					$asset = $f0($t);
 					$bal = $f0($cut($t));
 					$xp = 'px:' || $asset || ':';
-					$pxl = $get($d.px, $xp, $wit);
-					$al = $get($d.ast, 'ast:' || $asset || ':', $wit);
+					$pxl = $get(trigger.data.px, $xp, $wit);
+					$al = $get(trigger.data.ast, 'ast:' || $asset || ':', $wit);
 					if (typeof($pxl) == 'boolean' OR typeof($al) == 'boolean')
 						bounce('bad leaf proof');
 					$neg = starts_with($bal, '-');

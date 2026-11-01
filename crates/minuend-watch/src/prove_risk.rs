@@ -1163,6 +1163,31 @@ mod tests {
         }
     }
 
+    /// ocore caps an object assigned to a local at 4096 characters
+    /// (isTooBigObj after the PEM-curves fix): `$d = trigger.data` makes
+    /// every claim with a few deep proofs error out, so a real fraud on a
+    /// big tree could not be proven. Claims are read in place.
+    #[test]
+    fn no_aa_copies_trigger_data_into_a_local() {
+        let dir = format!("{}/../../obyte-local/agents", env!("CARGO_MANIFEST_DIR"));
+        for e in std::fs::read_dir(&dir).unwrap() {
+            let path = e.unwrap().path();
+            if path.extension().and_then(|x| x.to_str()) != Some("aa") {
+                continue;
+            }
+            let src = std::fs::read_to_string(&path).unwrap();
+            for (i, line) in src.lines().enumerate() {
+                let t = line.trim();
+                assert!(
+                    !(t.starts_with('$') && t.ends_with("= trigger.data;")),
+                    "{}:{}: {t}",
+                    path.display(),
+                    i + 1
+                );
+            }
+        }
+    }
+
     #[test]
     fn vpost_rule_edges() {
         let (e, a) = ("e".repeat(64), "a".repeat(64));

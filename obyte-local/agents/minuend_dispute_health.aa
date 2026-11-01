@@ -185,39 +185,38 @@
 			{
 				if: "{trigger.data.pred == 'health' AND trigger.data.step == 'open'}",
 				init: "{
-					$d = trigger.data;
-					$end = $d.mode == 'end';
-					$tr = $d.mode == 'trig';
-					if (!$end AND !$tr AND $d.mode != 'op') bounce('bad mode');
+					$end = trigger.data.mode == 'end';
+					$tr = trigger.data.mode == 'trig';
+					if (!$end AND !$tr AND trigger.data.mode != 'op') bounce('bad mode');
 					if ($end OR $tr){
-						$r = $d.rollup;
+						$r = trigger.data.rollup;
 						if (typeof($r) != 'string' OR length($r) != 32 OR !is_valid_address($r))
 							bounce('bad rollup');
-						if (!$d.height OR !var[$r]['unit_count_' || $d.height]) bounce('no height');
-						if (var[$r]['frozen_' || $d.height] OR timestamp >= (var[$r]['submitted_at_' || $d.height] otherwise 0) + 3600)
+						if (!trigger.data.height OR !var[$r]['unit_count_' || trigger.data.height]) bounce('no height');
+						if (var[$r]['frozen_' || trigger.data.height] OR timestamp >= (var[$r]['submitted_at_' || trigger.data.height] otherwise 0) + 3600)
 							bounce('challenge not possible');
 					} else
-						$head($d);
+						$head(trigger.data);
 					// H14 'trig': the walk is over the last unit's post tree
 					// (trace n-1, where the user triggers run); tg is the
 					// trigger row there, tg1 its key in wit_root_h (absent =
 					// it fired).
-					if ($tr AND (!$in($d.pre_wit, $d.pre_proof, var[$d.rollup]['trace_root_' || $d.height])
-						OR $d.pre_proof.index != var[$d.rollup]['unit_count_' || $d.height] - 1))
+					if ($tr AND (!$in(trigger.data.pre_wit, trigger.data.pre_proof, var[trigger.data.rollup]['trace_root_' || trigger.data.height])
+						OR trigger.data.pre_proof.index != var[trigger.data.rollup]['unit_count_' || trigger.data.height] - 1))
 						bounce('bad pre proof');
-					$wit = $end ? var[$d.rollup]['wit_root_' || $d.height] : ($tr ? $d.pre_wit : $d.post_wit);
-					$op = $d.op;
-					$acct = ($end OR $tr) ? $d.acct
+					$wit = $end ? var[trigger.data.rollup]['wit_root_' || trigger.data.height] : ($tr ? trigger.data.pre_wit : trigger.data.post_wit);
+					$op = trigger.data.op;
+					$acct = ($end OR $tr) ? trigger.data.acct
 						: ((starts_with($op, 'w:') OR starts_with($op, 'b:') OR starts_with($op, 't:')) ? substring($op, 2, 64)
 						: ((starts_with($op, 'pd:') OR starts_with($op, 'eb:')) ? substring($op, 3, 64) : ''));
 					if (typeof($acct) != 'string' OR length($acct) != 64) bounce('no fraud');
-					if (!$in($d.left, $d.left_proof, $wit) OR $d.left >= ('bal:' || $acct || ':')) bounce('bad left');
+					if (!$in(trigger.data.left, trigger.data.left_proof, $wit) OR trigger.data.left >= ('bal:' || $acct || ':')) bounce('bad left');
 					// tg:{acct}:{id}:{below}:{kind}:{a}:{b}:{c}
-					$tg = $d.tg;
-					if ($tr AND (typeof($tg) != 'string' OR !$in($tg, $d.tg_proof, $wit) OR !starts_with($tg, 'tg:' || $acct || ':')))
+					$tg = trigger.data.tg;
+					if ($tr AND (typeof($tg) != 'string' OR !$in($tg, trigger.data.tg_proof, $wit) OR !starts_with($tg, 'tg:' || $acct || ':')))
 						bounce('bad trigger');
 					$tu = $tr ? substring($tg, 68) : '';
-					$t1 = $tr ? $get($d.tg1, 'tg:' || $acct || ':' || $f0($tu) || ':', var[$d.rollup]['wit_root_' || $d.height]) : '';
+					$t1 = $tr ? $get(trigger.data.tg1, 'tg:' || $acct || ':' || $f0($tu) || ':', var[trigger.data.rollup]['wit_root_' || trigger.data.height]) : '';
 					if (typeof($t1) == 'boolean') bounce('bad leaf proof');
 					$below = $tr ? $f0($cut($tu)) : '0';
 					if (!$num($below) OR length($below) > 6) bounce('out of range');
@@ -227,16 +226,16 @@
 						app: "state",
 						state: "{
 							$c = trigger.address;
-							var['r_' || $c] = $d.rollup;
-							var['h_' || $c] = $d.height;
+							var['r_' || $c] = trigger.data.rollup;
+							var['h_' || $c] = trigger.data.height;
 							var['m_' || $c] = $end ? 2 : ($tr ? 3 : 1);
 							var['b_' || $c] = $below;
 							var['z_' || $c] = ($tr AND $t1 == '') ? 1 : 0;
 							var['k_' || $c] = 0;
-							var['t_' || $c] = var[$d.rollup][($end ? 'wit_root_' : 'trace_root_') || $d.height];
+							var['t_' || $c] = var[trigger.data.rollup][($end ? 'wit_root_' : 'trace_root_') || trigger.data.height];
 							var['a_' || $c] = $acct;
 							var['w_' || $c] = $wit;
-							var['n_' || $c] = $d.left_proof.index + 1;
+							var['n_' || $c] = trigger.data.left_proof.index + 1;
 							var['f_' || $c] = 1;
 							var['cv_' || $c] = '0';
 							var['lv_' || $c] = '0';
@@ -250,7 +249,6 @@
 				// A ven: row, or the leaf that closes the current block.
 				if: "{trigger.data.pred == 'health' AND trigger.data.step == 'row'}",
 				init: "{
-					$d = trigger.data;
 					$c = trigger.address;
 					$rollup = var['r_' || $c];
 					if (!$rollup) bounce('no claim');
@@ -261,8 +259,8 @@
 					$acct = var['a_' || $c];
 					$wit = var['w_' || $c];
 					$ph = var['f_' || $c];
-					$L = $d.leaf;
-					if (!$in($L, $d.proof, $wit) OR $d.proof.index != var['n_' || $c]) bounce('bad row');
+					$L = trigger.data.leaf;
+					if (!$in($L, trigger.data.proof, $wit) OR trigger.data.proof.index != var['n_' || $c]) bounce('bad row');
 					$P = ($ph == 1 ? 'bal:' : ($ph == 2 ? 'loan:' : 'ven:')) || $acct || ':';
 					$inb = starts_with($L, $P);
 					if ($inb AND $ph < 3) bounce('row AA');
@@ -280,7 +278,7 @@
 					$lv = $add(var['lv_' || $c], $vt);
 					if (length($lv) > 26) bounce('out of range');
 					$last = !$inb AND $ph == 3;
-					if (!$inb AND !$last AND (!$in($d.left, $d.left_proof, $wit) OR $d.left >= (($ph == 1 ? 'loan:' : 'ven:') || $acct || ':')))
+					if (!$inb AND !$last AND (!$in(trigger.data.left, trigger.data.left_proof, $wit) OR trigger.data.left >= (($ph == 1 ? 'loan:' : 'ven:') || $acct || ':')))
 						bounce('bad left');
 					if ($last){
 						$cv = var['cv_' || $c];
@@ -305,7 +303,7 @@
 						if (!(var['m_' || $c] == 3 ? (($fire AND var['z_' || $c] == 0) OR (!$fire AND var['z_' || $c] == 1))
 							: ((var['u_' || $c] OR $lt($cv, $lv)) AND (var['m_' || $c] != 2 OR var['x_' || $c]))))
 							bounce('no fraud');
-						if (typeof($d.risk) != 'string' OR length($d.risk) != 32 OR !is_valid_address($d.risk))
+						if (typeof(trigger.data.risk) != 'string' OR length(trigger.data.risk) != 32 OR !is_valid_address(trigger.data.risk))
 							bounce('bad risk');
 						if (trigger.output[[asset=base]] < 30000) bounce('need fee');
 					}
@@ -341,7 +339,7 @@
 								var['fraud_' || $h] = $c;
 								var['r_' || $c] = false;
 							} else {
-								var['n_' || $c] = $inb ? $d.proof.index + 1 : $d.left_proof.index + 1;
+								var['n_' || $c] = $inb ? trigger.data.proof.index + 1 : trigger.data.left_proof.index + 1;
 								var['f_' || $c] = $inb ? 3 : $ph + 1;
 								var['lv_' || $c] = $lv;
 								if ($inb) var['k_' || $c] = 1;

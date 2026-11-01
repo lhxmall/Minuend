@@ -149,31 +149,30 @@
 				// Mirror: frame.rs end_allows.
 				if: "{trigger.data.pred == 'fend'}",
 				init: "{
-					$d = trigger.data;
-					$r = $d.rollup;
+					$r = trigger.data.rollup;
 					if (typeof($r) != 'string' OR length($r) != 32 OR !is_valid_address($r))
 						bounce('bad rollup');
-					$h = $d.height;
+					$h = trigger.data.height;
 					$n = var[$r]['unit_count_' || $h];
 					if (!$h OR !$n) bounce('no height');
 					if (var[$r]['frozen_' || $h] OR timestamp >= (var[$r]['submitted_at_' || $h] otherwise 0) + 3600)
 						bounce('challenge not possible');
-					if (!is_valid_address($d.risk)) bounce('bad risk');
-					$w0 = $d.pre_wit;
-					if (!$in($w0, $d.pre_proof, var[$r]['trace_root_' || $h]) OR $d.pre_proof.index != $n - 1)
+					if (!is_valid_address(trigger.data.risk)) bounce('bad risk');
+					$w0 = trigger.data.pre_wit;
+					if (!$in($w0, trigger.data.pre_proof, var[$r]['trace_root_' || $h]) OR trigger.data.pre_proof.index != $n - 1)
 						bounce('bad pre proof');
 					$w1 = var[$r]['wit_root_' || $h];
-					$K = $d.key;
+					$K = trigger.data.key;
 					if (!$keyok($K)) bounce('bad key');
-					$l0 = $get($d.pre, $K, $w0);
-					$l1 = $get($d.post, $K, $w1);
+					$l0 = $get(trigger.data.pre, $K, $w0);
+					$l1 = $get(trigger.data.post, $K, $w1);
 					if (typeof($l0) == 'boolean' OR typeof($l1) == 'boolean') bounce('bad leaf proof');
 					if ($l0 == $l1 OR $exempt($K, $l0, $l1)) bounce('no fraud');
 					$f = $f0($K);
 					$a = $f == 'bal' ? substring($K, 4, 64) : '';
 					$x = $f == 'bal' ? $f0(substring($K, 69)) : '';
-					$g1 = $f == 'bal' ? $get($d.loan, 'loan:' || $a || ':' || $x || ':', $w0) : '';
-					$g2 = ($x == '0' OR $x == '1') ? $get($d.bond, ($x == '0' ? 'vex:' : 'ob:') || $a || ':', $w0) : '';
+					$g1 = $f == 'bal' ? $get(trigger.data.loan, 'loan:' || $a || ':' || $x || ':', $w0) : '';
+					$g2 = ($x == '0' OR $x == '1') ? $get(trigger.data.bond, ($x == '0' ? 'vex:' : 'ob:') || $a || ':', $w0) : '';
 					if (typeof($g1) == 'boolean' OR typeof($g2) == 'boolean') bounce('bad leaf proof');
 					$id = $f == 'int' ? substring($K, 69, length($K) - 70) : '';
 					$B = '9223372036854775808';

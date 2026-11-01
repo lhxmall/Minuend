@@ -2202,11 +2202,9 @@ pub fn risk_scenarios() -> Vec<Scenario> {
     let mut all = transfer_scenarios();
     all.extend(supply_scenarios());
     all.extend(venue_scenarios());
-    // H11 claims are judged at FRAME_HEIGHT: before frame_scenarios,
-    // whose op-step claims on other batches move the E2E past it.
-    all.extend(eval_scenarios());
-    all.extend(trig_scenarios());
-    all.extend(frame_scenarios());
+    all.extend(at_one_height(
+        [eval_scenarios(), trig_scenarios(), frame_scenarios()].concat(),
+    ));
     all.extend(gov_scenarios());
     all.extend(cap_scenarios());
     all.extend(lend_scenarios());
@@ -2215,6 +2213,17 @@ pub fn risk_scenarios() -> Vec<Scenario> {
     all.extend(big_lend_scenarios());
     all.extend(big_health_scenarios());
     all
+}
+
+/// Scenarios judged at one fixed height (FRAME_HEIGHT) next to ones that
+/// read no height. A live honest batch at that height moves the E2E past
+/// it, while a verdict freezes it and the next batch re-submits it: so
+/// every verdict at the height goes first, then the honest claims there
+/// (one shared batch), then the rest, each group in its own order.
+fn at_one_height(v: Vec<Scenario>) -> Vec<Scenario> {
+    let (fixed, rest): (Vec<_>, Vec<_>) = v.into_iter().partition(|s| s.height.is_some());
+    let (lies, honest): (Vec<_>, Vec<_>) = fixed.into_iter().partition(|s| s.verdict);
+    [lies, honest, rest].concat()
 }
 
 // ---- Rust mirror of the AA arms --------------------------------------
@@ -2698,6 +2707,36 @@ pub fn aa_verdict_at(pred: &str, d: &Value, h: u64) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The E2E submission rule (test_dispute_risk_aa.js): claims on the
+    /// live batch share it; a height-bound claim fills placeholder heights
+    /// up to its height and fails when that height is already past; a
+    /// verdict freezes its height and the next batch re-submits it. The
+    /// rollup keeps at most 50 heights unfinalized.
+    #[test]
+    fn e2e_heights_never_pass_and_stay_under_50() {
+        let (mut h, mut live): (u64, Option<(u64, String)>) = (1, None);
+        for s in risk_scenarios() {
+            let key = s.submit.to_string();
+            let at = match &live {
+                Some((lh, k)) if *k == key => *lh,
+                _ => {
+                    if let Some(sh) = s.height {
+                        assert!(h <= sh, "{}: height {sh} already passed (h{h})", s.name);
+                        h = sh;
+                    }
+                    live = Some((h, key));
+                    h += 1;
+                    h - 1
+                }
+            };
+            assert!(at < 50, "{}: h{at}", s.name);
+            if s.verdict {
+                h = at;
+                live = None;
+            }
+        }
+    }
 
     #[test]
     fn every_risk_scenario_gets_its_expected_answer() {

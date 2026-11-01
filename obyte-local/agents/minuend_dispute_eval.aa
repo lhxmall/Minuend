@@ -163,21 +163,20 @@
 				// Mirror: endval.rs pair_is_fraud.
 				if: "{trigger.data.pred == 'eval'}",
 				init: "{
-					$d = trigger.data;
-					$r = $d.rollup;
+					$r = trigger.data.rollup;
 					if (typeof($r) != 'string' OR length($r) != 32 OR !is_valid_address($r))
 						bounce('bad rollup');
-					$h = $d.height;
+					$h = trigger.data.height;
 					$n = var[$r]['unit_count_' || $h];
 					if (!$h OR !$n) bounce('no height');
 					if (var[$r]['frozen_' || $h] OR timestamp >= (var[$r]['submitted_at_' || $h] otherwise 0) + 3600)
 						bounce('challenge not possible');
-					if (!is_valid_address($d.risk)) bounce('bad risk');
-					$w0 = $d.pre_wit;
-					if (!$in($w0, $d.pre_proof, var[$r]['trace_root_' || $h]) OR $d.pre_proof.index != $n - 1)
+					if (!is_valid_address(trigger.data.risk)) bounce('bad risk');
+					$w0 = trigger.data.pre_wit;
+					if (!$in($w0, trigger.data.pre_proof, var[$r]['trace_root_' || $h]) OR trigger.data.pre_proof.index != $n - 1)
 						bounce('bad pre proof');
 					$w1 = var[$r]['wit_root_' || $h];
-					$K = $d.key;
+					$K = trigger.data.key;
 					if (typeof($K) != 'string' OR !ends_with($K, ':')) bounce('bad key');
 					// bal:{a}:{x}: (a: 64 hex)
 					$a = substring($K, 4, 64);
@@ -186,12 +185,12 @@
 						OR $x == '' OR index_of($x, ':') >= 0)
 						bounce('bad key');
 					$lk = 'loan:' || $a || ':' || $x || ':';
-					$b0 = $get($d.bal0, $K, $w0);
-					$b1 = $get($d.bal1, $K, $w1);
-					$l0 = $get($d.loan0, $lk, $w0);
-					$l1 = $get($d.loan1, $lk, $w1);
+					$b0 = $get(trigger.data.bal0, $K, $w0);
+					$b1 = $get(trigger.data.bal1, $K, $w1);
+					$l0 = $get(trigger.data.loan0, $lk, $w0);
+					$l1 = $get(trigger.data.loan1, $lk, $w1);
 					$o = ($x == '0' OR $x == '1') ? ($x == '0' ? 69 : 68) : 0;
-					$g = $o ? $get($d.bond, ($x == '0' ? 'vex:' : 'ob:') || $a || ':', $w0) : '';
+					$g = $o ? $get(trigger.data.bond, ($x == '0' ? 'vex:' : 'ob:') || $a || ':', $w0) : '';
 					if (typeof($b0) == 'boolean' OR typeof($b1) == 'boolean' OR typeof($l0) == 'boolean'
 						OR typeof($l1) == 'boolean' OR typeof($g) == 'boolean')
 						bounce('bad leaf proof');
@@ -206,7 +205,7 @@
 					$okw = $num($B1) AND $cut($t1) == $cut($t0);
 					if ($okw AND $l0 == $l1 AND $B1 == $have) bounce('no fraud');
 					if ($okw AND $l0 != '' AND $l0 != $l1){
-						$p = $get($d.pool, 'pool:' || $x || ':', $w0);
+						$p = $get(trigger.data.pool, 'pool:' || $x || ':', $w0);
 						if (typeof($p) == 'boolean') bounce('bad leaf proof');
 						if ($p == '') bounce('out of range');
 						// pool:{x}:{cash}:{lent}:{shares}:{rate}:{manager}

@@ -131,21 +131,20 @@
 				// Mirror: endval.rs pool_is_fraud / intent_is_fraud.
 				if: "{trigger.data.pred == 'eint'}",
 				init: "{
-					$d = trigger.data;
-					$r = $d.rollup;
+					$r = trigger.data.rollup;
 					if (typeof($r) != 'string' OR length($r) != 32 OR !is_valid_address($r))
 						bounce('bad rollup');
-					$h = $d.height;
+					$h = trigger.data.height;
 					$n = var[$r]['unit_count_' || $h];
 					if (!$h OR !$n) bounce('no height');
 					if (var[$r]['frozen_' || $h] OR timestamp >= (var[$r]['submitted_at_' || $h] otherwise 0) + 3600)
 						bounce('challenge not possible');
-					if (!is_valid_address($d.risk)) bounce('bad risk');
-					$w0 = $d.pre_wit;
-					if (!$in($w0, $d.pre_proof, var[$r]['trace_root_' || $h]) OR $d.pre_proof.index != $n - 1)
+					if (!is_valid_address(trigger.data.risk)) bounce('bad risk');
+					$w0 = trigger.data.pre_wit;
+					if (!$in($w0, trigger.data.pre_proof, var[$r]['trace_root_' || $h]) OR trigger.data.pre_proof.index != $n - 1)
 						bounce('bad pre proof');
 					$w1 = var[$r]['wit_root_' || $h];
-					$K = $d.key;
+					$K = trigger.data.key;
 					if (typeof($K) != 'string' OR !ends_with($K, ':')) bounce('bad key');
 					$f = $f0($K);
 					// int:{a}:{id}: (a: 64 hex) / pool:{x}:
@@ -155,8 +154,8 @@
 						OR ($f != 'pool' AND $f != 'int'))
 						bounce('bad key');
 					if ($f == 'pool'){
-						$p0 = $get($d.pool0, $K, $w0);
-						$p1 = $get($d.pool1, $K, $w1);
+						$p0 = $get(trigger.data.pool0, $K, $w0);
+						$p1 = $get(trigger.data.pool1, $K, $w1);
 						if (typeof($p0) == 'boolean' OR typeof($p1) == 'boolean') bounce('bad leaf proof');
 						if ($p0 == $p1) bounce('no fraud');
 						if ($p0 != '' AND $p1 != ''){
@@ -171,16 +170,16 @@
 						}
 					}
 					if ($f == 'int'){
-						$i0 = $get($d.int0, $K, $w0);
-						$i1 = $get($d.int1, $K, $w1);
+						$i0 = $get(trigger.data.int0, $K, $w0);
+						$i1 = $get(trigger.data.int1, $K, $w1);
 						if (typeof($i0) == 'boolean' OR typeof($i1) == 'boolean') bounce('bad leaf proof');
 						if ($i0 != '' OR $i1 == '') bounce('no fraud');
 						$B = '9223372036854775808';
 						$t = ($num($x) AND !$lt($x, $B) AND length($sub($x, $B)) <= 15) ? (0 + $sub($x, $B)) - $h * 256 : -1;
 						if ($t >= 0 AND $t < 256){
 							$tk = 'tg:' || $a || ':' || $t || ':';
-							$g0 = $get($d.tg0, $tk, $w0);
-							$g1 = $get($d.tg1, $tk, $w1);
+							$g0 = $get(trigger.data.tg0, $tk, $w0);
+							$g1 = $get(trigger.data.tg1, $tk, $w1);
 							if (typeof($g0) == 'boolean' OR typeof($g1) == 'boolean') bounce('bad leaf proof');
 							// tg:{a}:{t}:{below}:{kind}:{venue}:{market}:{qty}
 							$u = $cut(substring($g0, length($tk)));
@@ -190,8 +189,8 @@
 								$q = $cut($cut($cut($u)));
 								$vk = 'ven:' || $a || ':' || $ve || ':';
 								$pk = 'vpos:' || $a || ':' || $ve || ':' || $mk || ':';
-								$v = $get($d.ven, $vk, $w0);
-								$s = $get($d.pos, $pk, $w0);
+								$v = $get(trigger.data.ven, $vk, $w0);
+								$s = $get(trigger.data.pos, $pk, $w0);
 								if (typeof($v) == 'boolean' OR typeof($s) == 'boolean') bounce('bad leaf proof');
 								if ($v != '' AND $s != ''){
 									$pos = substring($s, length($pk));
