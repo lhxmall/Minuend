@@ -14,8 +14,7 @@ use minuend_dag::{genesis_id, sign_unit, unit_id, Op};
 use minuend_exec::{Engine, ExecEvent, RejectReason};
 use minuend_state::{ChainState, Withdrawal};
 use minuend_types::{
-    account_id_from_pubkey, genesis_params, AccountId, Height, BTC_USD, REPLAY_ACTIVATION_HEIGHT,
-    REPLAY_WINDOW, USD_SCALE,
+    account_id_from_pubkey, AccountId, Height, REPLAY_ACTIVATION_HEIGHT, REPLAY_WINDOW, USD_SCALE,
 };
 
 fn sk(n: u8) -> [u8; 32] {
@@ -38,7 +37,6 @@ fn allow_all(eng: &mut Engine) {
             ]
         })
         .collect();
-    eng.state.markets.insert(BTC_USD, genesis_params());
 }
 
 /// 32-char uppercase [A-Z2-7] Obyte-style test address.

@@ -443,13 +443,10 @@ mod tests {
     use ed25519_dalek::SigningKey;
     use minuend_dag::{genesis_id, sign_unit, unit_id, Op};
     use minuend_settle::Batch;
-    use minuend_types::{account_id_from_pubkey, BTC_USD, USD_SCALE};
+    use minuend_types::{account_id_from_pubkey, USD_SCALE};
 
     fn setup_engine() -> Engine {
         let mut eng = Engine::new();
-        eng.state
-            .markets
-            .insert(BTC_USD, minuend_types::genesis_params());
         // Pre-fund the two accounts so a deposit-free withdrawal batch passes intake.
         let mut a = minuend_state::Account::new(account_id_from_pubkey(
             &SigningKey::from_bytes(&[1u8; 32])

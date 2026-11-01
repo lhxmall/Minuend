@@ -223,18 +223,21 @@ pub fn ops_element(unit_hex: &str, op: &minuend_dag::Op) -> String {
                 nonce
             )
         }
+        // E3: F5/F4 read the target and assets from here.
         Liquidate {
             caller,
             target,
-            market,
-        } => {
-            format!(
-                "L:{}:{}:{}",
-                hex::encode(caller.0),
-                hex::encode(target.0),
-                market.0
-            )
-        }
+            debt_asset,
+            seize_asset,
+            max_repay,
+        } => format!(
+            "L:{}:{}:{}:{}:{}",
+            hex::encode(caller.0),
+            hex::encode(target.0),
+            debt_asset.0,
+            seize_asset.0,
+            max_repay
+        ),
         // Lending (E1): the F3 pool-books predicate parses these.
         CreatePool {
             creator,
@@ -1123,22 +1126,6 @@ pub fn check_withdraw(claim: &WithdrawClaim, finalized_root: [u8; 32]) -> Result
         .iter()
         .map(|(a, (bal, _))| (*a, *bal))
         .collect();
-    acct.realized_pnl = claim.proof.realized_pnl;
-    acct.positions = claim
-        .proof
-        .positions
-        .iter()
-        .map(|(m, (qty, entry))| {
-            (
-                *m,
-                minuend_account::Position {
-                    market: *m,
-                    qty: *qty,
-                    entry_price: *entry,
-                },
-            )
-        })
-        .collect();
     let leaf = minuend_state::account_leaf(&acct, &claim.proof.balances);
     if leaf != claim.proof.leaf {
         return Err(SettleError::BadMerkle);
@@ -1161,7 +1148,7 @@ mod tests {
     use super::*;
     use ed25519_dalek::SigningKey;
     use minuend_dag::{genesis_id, sign_unit, unit_id, Op};
-    use minuend_types::{account_id_from_pubkey, ExecStatus, BTC_USD, COLLATERAL_ASSET, USD_SCALE};
+    use minuend_types::{account_id_from_pubkey, ExecStatus, COLLATERAL_ASSET, USD_SCALE};
     use std::collections::HashSet;
 
     fn sk(n: u8) -> [u8; 32] {
@@ -1242,9 +1229,6 @@ mod tests {
                 ]
             })
             .collect();
-        eng.state
-            .markets
-            .insert(BTC_USD, minuend_types::genesis_params());
         let prev_root = eng.state.state_root();
         let pre = eng.clone();
         let g = genesis_id();
@@ -1548,9 +1532,6 @@ mod tests {
                 ]
             })
             .collect();
-        eng.state
-            .markets
-            .insert(BTC_USD, minuend_types::genesis_params());
         let g = genesis_id();
         let alice = acct_of(&sk(1));
         let d = sign_unit(
@@ -1732,9 +1713,6 @@ mod tests {
     /// pre-ingest snapshot (replay seed), the unit, its id and evidence.
     fn one_deposit_fixture() -> (Engine, Engine, Unit, UnitId, DepositEvidence) {
         let mut eng = Engine::new();
-        eng.state
-            .markets
-            .insert(BTC_USD, minuend_types::genesis_params());
         let j = payment_joint(9, 5_000_000_000, None, &test_addr(4));
         let a: [u8; 32] = obyte_hash::get_unit_hash(&j).unwrap();
         eng.state
@@ -1815,9 +1793,6 @@ mod tests {
     fn perp_asset_mismatch_is_rejected() {
         // PERP-class evidence whose joint pays some OTHER asset id.
         let mut eng = Engine::new();
-        eng.state
-            .markets
-            .insert(BTC_USD, minuend_types::genesis_params());
         let wrong_asset = hex::encode([7u8; 32]); // != PERP_ASSET ([0u8;32])
         let j = payment_joint(8, 5_000, Some(&wrong_asset), &test_addr(5));
         let a: [u8; 32] = obyte_hash::get_unit_hash(&j).unwrap();
@@ -1870,6 +1845,17 @@ mod tests {
             nonce: 9,
         };
         assert_eq!(ops_element("ff", &w), format!("w:{hexa}:0:7:9"));
+        let l = Op::Liquidate {
+            caller: a,
+            target: AccountId([0xcd; 32]),
+            debt_asset: COLLATERAL_ASSET,
+            seize_asset: minuend_types::AssetId(2),
+            max_repay: 5,
+        };
+        assert_eq!(
+            ops_element("ff", &l),
+            format!("L:{hexa}:{}:0:2:5", hex::encode([0xcdu8; 32]))
+        );
         // Rejected: the op's fields are never committed, only the unit.
         assert_eq!(ops_element_for("ff", &w, false), "R:ff");
         assert_eq!(ops_element_for("ff", &w, true), ops_element("ff", &w));
@@ -2180,7 +2166,6 @@ mod tests {
         // deposits_allowed exactly like from_applied does, else a watcher's
         // replayed state diverges from the operator's committed state once
         // the batch crosses the dedup window.
-        use minuend_types::BTC_USD as MKT;
 
         let build = || -> (Engine, Engine, Vec<UnitId>, Vec<DepositEvidence>) {
             let mut eng = Engine::new();
@@ -2192,9 +2177,6 @@ mod tests {
                     ]
                 })
                 .collect();
-            eng.state
-                .markets
-                .insert(MKT, minuend_types::genesis_params());
             let g = genesis_id();
             let secret = sk(6);
             let acct = acct_of(&secret);
@@ -2265,7 +2247,9 @@ mod tests {
             Op::Liquidate {
                 caller: acct_of(&sk(6)),
                 target: acct_of(&sk(1)),
-                market: MKT,
+                debt_asset: minuend_types::COLLATERAL_ASSET,
+                seize_asset: minuend_types::COLLATERAL_ASSET,
+                max_repay: 1,
             },
             &sk(6),
         );
@@ -2309,12 +2293,9 @@ mod tests {
     /// and the producer/replay agreement.
     #[test]
     fn oracle_unbonding_release_is_wired_on_both_paths() {
-        use minuend_types::{BTC_USD as MKT, PRICE_SCALE};
+        use minuend_types::PRICE_SCALE;
         let build = || -> (Engine, Engine, Vec<UnitId>) {
             let mut eng = Engine::new();
-            eng.state
-                .markets
-                .insert(MKT, minuend_types::genesis_params());
             let g = genesis_id();
             let secret = sk(6);
             let acct = acct_of(&secret);
@@ -2369,7 +2350,9 @@ mod tests {
             Op::Liquidate {
                 caller: acct_of(&sk(6)),
                 target: acct_of(&sk(1)),
-                market: MKT,
+                debt_asset: minuend_types::COLLATERAL_ASSET,
+                seize_asset: minuend_types::COLLATERAL_ASSET,
+                max_repay: 1,
             },
             &sk(6),
         );

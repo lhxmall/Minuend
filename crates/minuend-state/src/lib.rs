@@ -1,13 +1,14 @@
 pub use minuend_account::Account;
 use minuend_types::{
-    genesis_assets, genesis_params, sha256, AccountId, AssetId, AssetInfo, AssetOrigin,
-    ExternalSample, FundingSourceKind, Height, MarketId, MarketParams, OracleConfig, Price,
-    ReportSample, Seq, TwapSample, UnitId, Usd, BTC_USD, FUNDING_EXTERNAL_MAX_STALENESS,
-    FUNDING_TWAP_MIN_SAMPLES, FUNDING_TWAP_WINDOW, INSURANCE_ACCOUNT, INSURANCE_SEED,
+    genesis_assets, sha256, AccountId, AssetId, AssetInfo, AssetOrigin, ExternalSample,
+    FundingSourceKind, Height, OracleConfig, Price, ReportSample, Seq, TwapSample, UnitId, Usd,
+    FUNDING_EXTERNAL_MAX_STALENESS, FUNDING_TWAP_MIN_SAMPLES, FUNDING_TWAP_WINDOW,
+    INSURANCE_ACCOUNT, INSURANCE_SEED,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 pub mod journal;
 pub mod lending;
+pub mod liquidation;
 pub mod obyte_merkle;
 pub mod persist;
 mod risk;
@@ -29,9 +30,6 @@ pub struct ChainState {
     pub last_unit: UnitId,
     pub seq: Seq,
     pub accounts: BTreeMap<AccountId, Account>,
-    /// Per-market parameters. Only BTC_USD, seeded at genesis; kept for
-    /// governance proposals and the legacy position structure.
-    pub markets: BTreeMap<MarketId, MarketParams>,
     /// Effective oracle price per asset (USD per whole token, scaled by
     /// `PRICE_SCALE`). Empty at genesis: an asset is unpriced until a
     /// bonded reporter quotes it.
@@ -134,7 +132,8 @@ pub struct ChainState {
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Proposal {
     pub creator: AccountId,
-    pub market: MarketId,
+    /// Asset whose risk parameter the proposal changes (E3).
+    pub asset: AssetId,
     pub key: minuend_types::ParamKey,
     pub value: u64,
     pub created_seq: Seq,
@@ -152,8 +151,6 @@ pub struct Proposal {
 pub enum StateError {
     #[error("insufficient PERP balance")]
     InsufficientPerp,
-    #[error("unknown market")]
-    UnknownMarket,
     #[error("already bonded")]
     AlreadyBonded,
     #[error("not bonded")]
@@ -180,6 +177,8 @@ pub enum StateError {
     Overflow,
     #[error("invalid")]
     Invalid,
+    #[error("account is healthy")]
+    Healthy,
 }
 
 impl From<minuend_account::AccountError> for StateError {
@@ -187,7 +186,7 @@ impl From<minuend_account::AccountError> for StateError {
         use minuend_account::AccountError as A;
         match e {
             A::Insufficient | A::NonPositive => StateError::Insufficient,
-            A::Overflow | A::QtyTooLarge => StateError::Overflow,
+            A::Overflow => StateError::Overflow,
             A::TooManyAssets => StateError::TooMany,
         }
     }
@@ -201,12 +200,6 @@ pub struct MerkleProof {
     pub account: AccountId,
     /// Per-asset `(balance, cumulative withdrawn W)` committed by the leaf.
     pub balances: BTreeMap<AssetId, (Usd, i128)>,
-    /// Realized PnL committed by the leaf; carried so `check_withdraw` can
-    /// recompute the exact leaf preimage from the proof alone.
-    pub realized_pnl: Usd,
-    /// Open positions committed by the leaf (qty, entry_price per market);
-    /// carried for the same leaf-preimage recomputation.
-    pub positions: BTreeMap<MarketId, (i64, Price)>,
 }
 
 impl Default for ChainState {
@@ -221,15 +214,12 @@ impl ChainState {
         let mut insurance = Account::new(INSURANCE_ACCOUNT);
         *insurance.collateral_mut() = INSURANCE_SEED;
         accounts.insert(INSURANCE_ACCOUNT, insurance);
-        let mut markets = BTreeMap::new();
-        markets.insert(BTC_USD, genesis_params());
         Self {
             withdrawals: BTreeMap::new(),
             height: 0,
             last_unit: genesis_unit(),
             seq: 0,
             accounts,
-            markets,
             prices: BTreeMap::new(),
             price_base: BTreeMap::new(),
             oracle_reports: BTreeMap::new(),
@@ -667,9 +657,6 @@ impl ChainState {
         for acct in self.accounts.values() {
             leaves.push(account_leaf(acct, &self.balance_rows(acct)));
         }
-        for (m, p) in &self.markets {
-            leaves.push(market_leaf(*m, p));
-        }
         leaves.push(meta_leaf(self));
         for (id, info) in &self.assets {
             leaves.push(asset_leaf(*id, info));
@@ -718,12 +705,6 @@ impl ChainState {
             root,
             account: id,
             balances,
-            realized_pnl: acct.realized_pnl,
-            positions: acct
-                .positions
-                .values()
-                .map(|p| (p.market, (p.qty, p.entry_price)))
-                .collect(),
         }
     }
 
@@ -788,13 +769,6 @@ impl ChainState {
         }
         rows
     }
-
-    /// Params snapshot for `m`; panics on unknown markets, which cannot
-    /// exist (only the genesis market exists), which exec
-    /// guarantees before reaching any state path that needs params.
-    pub fn market_params(&self, m: MarketId) -> MarketParams {
-        self.markets[&m]
-    }
 }
 
 pub fn account_leaf(acct: &Account, balances: &BTreeMap<AssetId, (Usd, i128)>) -> [u8; 32] {
@@ -809,38 +783,6 @@ pub fn account_leaf(acct: &Account, balances: &BTreeMap<AssetId, (Usd, i128)>) -
         b.extend_from_slice(&bal.to_le_bytes());
         b.extend_from_slice(&w.to_le_bytes());
     }
-    b.extend_from_slice(&acct.realized_pnl.to_le_bytes());
-    b.extend_from_slice(&(acct.positions.len() as u32).to_le_bytes());
-    for (m, p) in &acct.positions {
-        b.extend_from_slice(&m.0.to_le_bytes());
-        b.extend_from_slice(&p.qty.to_le_bytes());
-        b.extend_from_slice(&p.entry_price.to_le_bytes());
-    }
-    sha256(&b)
-}
-
-/// Fixed-width per-market params encoding committed by the market leaf:
-/// symbol[16] || tick le8 || im le8 || mm le8 || taker_fee le8 ||
-/// keeper_reward le8 || delisted byte — 57 bytes total.
-fn market_params_bytes(p: &MarketParams) -> [u8; 57] {
-    let mut b = [0u8; 57];
-    b[..16].copy_from_slice(&p.symbol);
-    b[16..24].copy_from_slice(&p.tick_size.to_le_bytes());
-    b[24..32].copy_from_slice(&p.im_bps.to_le_bytes());
-    b[32..40].copy_from_slice(&p.mm_bps.to_le_bytes());
-    b[40..48].copy_from_slice(&p.taker_fee_bps.to_le_bytes());
-    b[48..56].copy_from_slice(&p.keeper_reward_bps.to_le_bytes());
-    b[56] = p.delisted as u8;
-    b
-}
-
-fn market_leaf(market: MarketId, p: &MarketParams) -> [u8; 32] {
-    // Per-market params commitment (the order book that used to ride in
-    // this leaf is gone): governance state stays covered by state_root.
-    let mut b = Vec::with_capacity(3 + 4 + 57);
-    b.extend_from_slice(b"mkt");
-    b.extend_from_slice(&market.0.to_le_bytes());
-    b.extend_from_slice(&market_params_bytes(p));
     sha256(&b)
 }
 
@@ -972,7 +914,7 @@ fn meta_leaf(state: &ChainState) -> [u8; 32] {
     for (id, p) in &state.proposals {
         b.extend_from_slice(&id.to_le_bytes());
         b.extend_from_slice(&p.creator.0);
-        b.extend_from_slice(&p.market.0.to_le_bytes());
+        b.extend_from_slice(&p.asset.0.to_le_bytes());
         b.push(p.key as u8);
         b.extend_from_slice(&p.value.to_le_bytes());
         b.extend_from_slice(&p.created_seq.to_le_bytes());
@@ -1314,27 +1256,6 @@ pub fn wit_leaves(state: &ChainState) -> Vec<String> {
                 w
             ));
         }
-        for (market, pos) in &acct.positions {
-            leaves.push(format!(
-                "pos:{}:{}:{}:{}",
-                hex::encode(id.0),
-                market.0,
-                pos.qty,
-                pos.entry_price
-            ));
-        }
-    }
-    for (market, params) in &state.markets {
-        leaves.push(format!(
-            "meta:{}:{}:{}:{}:{}:{}:{}",
-            market.0,
-            params.tick_size,
-            params.im_bps,
-            params.mm_bps,
-            params.taker_fee_bps,
-            params.keeper_reward_bps,
-            if params.delisted { 1 } else { 0 },
-        ));
     }
     // Effective oracle price per asset: px:{asset}:{price}. Risk
     // predicates (health, haircut) read these instead of trusting the

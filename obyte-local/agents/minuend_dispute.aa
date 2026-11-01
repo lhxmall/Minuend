@@ -19,10 +19,11 @@
 	// of its own definition).
 	// Witness leaves (crates/minuend-state/src/lib.rs wit_leaves):
 	//   bal:{acct_hex_64}:{asset}:{balance}:{W}   (one per asset row)
-	//   pos:{acct_hex_64}:{market}:{qty_signed}:{entry}
-	//   meta:{market}:{tick}:{im}:{mm}:{taker_fee}:{keeper}:{delisted}:{mark}
+	//   px:{asset}:{price}   ast:{asset}:{decimals}:{weight_bps}
+	//   pool:/loan:/lp:/cl: (lending), vex:/int:/ven:/vpos: (venues)
 	// Op descriptors (crates/minuend-settle/src/lib.rs ops_element):
 	//   d:{acct}:{asset}:{amount}   w:{acct}:{asset}:{amount}:{nonce}
+	//   L:{caller}:{target}:{debt_asset}:{seize_asset}:{max_repay}
 	//   x:{unit_hex} (every other applied op)
 	//   R:{unit_hex} (any REJECTED op: it must leave the wit tree as it was,
 	//   and the per-op arms above never judge it)

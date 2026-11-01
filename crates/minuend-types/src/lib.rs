@@ -3,7 +3,7 @@ mod asset;
 mod ids;
 mod order;
 
-pub use amount::{bps, i128_to_le16, notional_usd, sha256, signed_notional_usd};
+pub use amount::{i128_to_le16, sha256};
 pub use asset::{
     genesis_assets, symbol16, AssetId, AssetInfo, AssetOrigin, COLLATERAL_ASSET, FULL_HAIRCUT_BPS,
     PERP_ASSET_ID, SYSTEM_ISSUER,
@@ -23,17 +23,13 @@ pub const CHAIN_ID: &str = "minuend-v2";
 pub const ASSERTION_VERSION: u32 = 1;
 pub const OBYTE_MERKLE_ROOT_LEN: usize = 44;
 pub const WIT_EMPTY_ELEMENT: &str = "empty";
-pub const IM_RATE_BPS: u64 = 1000;
-pub const MM_RATE_BPS: u64 = 500;
-pub const LIQ_RATIO_BPS: u64 = 10_500;
-pub const REDUCE_ONLY_RATIO_BPS: u64 = 12_000;
-/// Taker fee (bps of notional), routed to the insurance fund so it has
-/// income to offset bad-debt absorption and keeper payouts.
-pub const TAKER_FEE_BPS: u64 = 5;
-/// Per-tick funding cap (bps): longs pay shorts when mark > oracle index,
-/// shorts pay longs when mark < oracle. Payment per position =
-/// signed_notional(qty, oracle) * clamp(diff_bps, ±FUNDING_CAP_BPS)/10000.
-pub const FUNDING_CAP_BPS: i64 = 50;
+/// Liquidation (E3): bonus on top of the repaid debt's value that a
+/// liquidator buying collateral receives (bps).
+pub const LIQ_BONUS_BPS: u64 = 500;
+/// Liquidation (E3): reward to the caller when a loan is repaid straight
+/// from the target's own balance of the loan asset (bps of the repaid
+/// amount, paid by the target).
+pub const LIQ_REWARD_BPS: u64 = 100;
 pub const CHALLENGE_SECS: u64 = 3600;
 pub const OBYTE_STABILITY_SECS: u64 = 600;
 pub const BATCH_INTERVAL_MS: u64 = 2000;
@@ -97,6 +93,10 @@ pub const POOL_DEPOSIT_TAG: u8 = 25;
 pub const POOL_WITHDRAW_TAG: u8 = 26;
 pub const BORROW_TAG: u8 = 27;
 pub const REPAY_TAG: u8 = 28;
+/// Health-factor Liquidate (E3); the per-market liquidation was 7.
+pub const LIQUIDATE_TAG: u8 = 34;
+/// Per-asset CreateProposal (E3); the per-market proposal was 11.
+pub const CREATE_PROPOSAL_TAG: u8 = 35;
 /// Venue op tags (unified account E2).
 pub const BOND_EXECUTOR_TAG: u8 = 29;
 pub const UNBOND_EXECUTOR_TAG: u8 = 30;
@@ -182,39 +182,8 @@ pub type Seq = u64;
 pub type Height = u64;
 pub type Bps = u64;
 
-/// Single param-update gate for the four market risk parameters.
-pub fn risk_params_ok(
-    im_bps: Bps,
-    mm_bps: Bps,
-    taker_fee_bps: Bps,
-    keeper_reward_bps: Bps,
-) -> bool {
-    im_bps != 0
-        && mm_bps != 0
-        && taker_fee_bps != 0
-        && keeper_reward_bps != 0
-        && im_bps <= 10_000
-        && mm_bps <= 10_000
-        && taker_fee_bps <= 10_000
-        && keeper_reward_bps <= 10_000
-        && im_bps > mm_bps
-        && im_bps <= 5000
-        && taker_fee_bps <= 200
-        && mm_bps >= 500
-        && keeper_reward_bps <= 500
-        && im_bps >= 10 * (FUNDING_CAP_BPS as u64)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct MarketId(pub u32);
-
-pub const BTC_USD: MarketId = MarketId(1);
 /// Insurance fund vault account (sidechain-internal). Seeded at genesis.
 pub const INSURANCE_ACCOUNT: AccountId = AccountId([0u8; 32]);
-/// Keeper reward paid on successful liquidation fill, seized from the
-/// liquidatee's collateral (capped at its positive balance); the insurance
-/// fund only absorbs negative equity.
-pub const KEEPER_REWARD_BPS: u64 = 100;
 /// Genesis seed collateral of the insurance fund: 10_000 USD.
 pub const INSURANCE_SEED: Usd = 10_000 * USD_SCALE as Usd;
 
@@ -243,64 +212,46 @@ pub const PROPOSAL_QUORUM_DEN: u128 = 100;
 /// Minimum PERP balance to open a proposal (threshold check only, not locked).
 pub const PROPOSAL_MIN_STAKE_PERP: u128 = 1_000;
 
-/// Which per-market parameter a proposal mutates.
+/// Which per-asset risk parameter a proposal mutates (E3: governance
+/// moved from market params to the asset registry).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ParamKey {
-    ImBps,
-    MmBps,
-    TakerFeeBps,
-    KeeperRewardBps,
-    Delist,
+    /// `AssetInfo::haircut_bps` (0..=10_000).
+    HaircutBps,
+    /// `AssetInfo::collateral` (value 0 or 1).
+    Collateral,
 }
 
 impl ParamKey {
     pub fn as_u8(self) -> u8 {
         match self {
-            ParamKey::ImBps => 0,
-            ParamKey::MmBps => 1,
-            ParamKey::TakerFeeBps => 2,
-            ParamKey::KeeperRewardBps => 3,
-            ParamKey::Delist => 4,
+            ParamKey::HaircutBps => 0,
+            ParamKey::Collateral => 1,
         }
     }
 
     pub fn from_u8(v: u8) -> Option<Self> {
         match v {
-            0 => Some(ParamKey::ImBps),
-            1 => Some(ParamKey::MmBps),
-            2 => Some(ParamKey::TakerFeeBps),
-            3 => Some(ParamKey::KeeperRewardBps),
-            4 => Some(ParamKey::Delist),
+            0 => Some(ParamKey::HaircutBps),
+            1 => Some(ParamKey::Collateral),
             _ => None,
         }
     }
-}
 
-/// Per-market risk/fee parameters, mutable via governance proposals.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct MarketParams {
-    /// Right-zero-padded ASCII symbol.
-    pub symbol: [u8; 16],
-    pub tick_size: Price,
-    pub im_bps: Bps,
-    pub mm_bps: Bps,
-    pub taker_fee_bps: Bps,
-    pub keeper_reward_bps: Bps,
-    pub delisted: bool,
-}
+    /// Whether `value` is legal for this key.
+    pub fn value_ok(self, value: u64) -> bool {
+        match self {
+            ParamKey::HaircutBps => value <= FULL_HAIRCUT_BPS,
+            ParamKey::Collateral => value <= 1,
+        }
+    }
 
-/// Genesis market BTC_USD: same values as the pre-governance globals.
-pub fn genesis_params() -> MarketParams {
-    let mut symbol = [0u8; 16];
-    symbol[..7].copy_from_slice(b"BTC_USD");
-    MarketParams {
-        symbol,
-        tick_size: 1,
-        im_bps: IM_RATE_BPS,
-        mm_bps: MM_RATE_BPS,
-        taker_fee_bps: TAKER_FEE_BPS,
-        keeper_reward_bps: KEEPER_REWARD_BPS,
-        delisted: false,
+    /// Write `value` into a registry entry (caller checked `value_ok`).
+    pub fn apply(self, info: &mut AssetInfo, value: u64) {
+        match self {
+            ParamKey::HaircutBps => info.haircut_bps = value,
+            ParamKey::Collateral => info.collateral = value == 1,
+        }
     }
 }
 

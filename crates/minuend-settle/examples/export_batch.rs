@@ -3,7 +3,7 @@ use minuend_dag::{genesis_id, sign_unit, unit_id, Op};
 use minuend_exec::Engine;
 use minuend_settle::Batch;
 use minuend_types::{
-    account_id_from_pubkey, AccountId, BTC_USD, COLLATERAL_ASSET, PERP_ASSET_ID, USD_SCALE,
+    account_id_from_pubkey, AccountId, COLLATERAL_ASSET, PERP_ASSET_ID, USD_SCALE,
 };
 use std::path::PathBuf;
 
@@ -26,9 +26,6 @@ fn main() {
     eng.state.deposits_allowed = (1u8..=255)
         .flat_map(|b| [([b; 32], COLLATERAL_ASSET), ([b; 32], PERP_ASSET_ID)])
         .collect();
-    eng.state
-        .markets
-        .insert(BTC_USD, minuend_types::genesis_params());
     let prev = eng.state.clone();
     let g = genesis_id();
     let alice = sk(1);

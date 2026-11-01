@@ -1,10 +1,10 @@
 use ed25519_dalek::{Signature, VerifyingKey};
 use minuend_types::{
-    account_id_from_pubkey, sha256, AccountId, AssetId, MarketId, Price, UnitId, Usd,
-    ASSET_DEPOSIT_TAG, ASSET_WITHDRAW_TAG, BOND_EXECUTOR_TAG, BORROW_TAG, CANCEL_INTENT_TAG,
-    CREATE_POOL_TAG, MAX_PARENTS, POOL_DEPOSIT_TAG, POOL_WITHDRAW_TAG, REPAY_TAG, REPORT_PRICE_TAG,
-    SET_CREDIT_LIMIT_TAG, SLASH_ORACLE_TAG, SUBMIT_INTENT_TAG, UNBOND_EXECUTOR_TAG,
-    UPDATE_EXTERNAL_PRICE_TAG, VENUE_REPORT_TAG,
+    account_id_from_pubkey, sha256, AccountId, AssetId, Price, UnitId, Usd, ASSET_DEPOSIT_TAG,
+    ASSET_WITHDRAW_TAG, BOND_EXECUTOR_TAG, BORROW_TAG, CANCEL_INTENT_TAG, CREATE_POOL_TAG,
+    CREATE_PROPOSAL_TAG, LIQUIDATE_TAG, MAX_PARENTS, POOL_DEPOSIT_TAG, POOL_WITHDRAW_TAG,
+    REPAY_TAG, REPORT_PRICE_TAG, SET_CREDIT_LIMIT_TAG, SLASH_ORACLE_TAG, SUBMIT_INTENT_TAG,
+    UNBOND_EXECUTOR_TAG, UPDATE_EXTERNAL_PRICE_TAG, VENUE_REPORT_TAG,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -38,10 +38,11 @@ pub enum Op {
         asset: AssetId,
         price: Price,
     },
-    /// On-chain parameter proposal for `market`; `key` is a `ParamKey` u8.
+    /// On-chain proposal to change a risk parameter of `asset`; `key` is
+    /// a `ParamKey` u8 (0 haircut bps, 1 collateral flag).
     CreateProposal {
         creator: AccountId,
-        market: MarketId,
+        asset: AssetId,
         key: u8,
         value: u64,
     },
@@ -53,12 +54,15 @@ pub enum Op {
     },
     /// Finalize a proposal once past its deadline; anyone may call.
     FinalizeProposal { caller: AccountId, proposal_id: u64 },
-    /// Keeper-initiated liquidation. `caller` is the keeper requesting it and
-    /// receives the keeper reward; signature must belong to `caller`.
+    /// Liquidation of an unhealthy `target`: repay up to `max_repay` of its
+    /// `debt_asset` loan from its `seize_asset` collateral (netting when
+    /// the two are equal, else `caller` buys the collateral at a bonus).
     Liquidate {
         caller: AccountId,
         target: AccountId,
-        market: MarketId,
+        debt_asset: AssetId,
+        seize_asset: AssetId,
+        max_repay: u128,
     },
     /// Stake PERP bond to become a price reporter.
     StakeOracle { account: AccountId },
@@ -244,13 +248,13 @@ fn encode_op(b: &mut Vec<u8>, op: &Op) {
         }
         Op::CreateProposal {
             creator,
-            market,
+            asset,
             key,
             value,
         } => {
-            b.push(11);
+            b.push(CREATE_PROPOSAL_TAG);
             b.extend_from_slice(&creator.0);
-            b.extend_from_slice(&market.0.to_le_bytes());
+            b.extend_from_slice(&asset.0.to_le_bytes());
             b.push(*key);
             b.extend_from_slice(&value.to_le_bytes());
         }
@@ -275,12 +279,16 @@ fn encode_op(b: &mut Vec<u8>, op: &Op) {
         Op::Liquidate {
             caller,
             target,
-            market,
+            debt_asset,
+            seize_asset,
+            max_repay,
         } => {
-            b.push(7);
+            b.push(LIQUIDATE_TAG);
             b.extend_from_slice(&caller.0);
             b.extend_from_slice(&target.0);
-            b.extend_from_slice(&market.0.to_le_bytes());
+            b.extend_from_slice(&debt_asset.0.to_le_bytes());
+            b.extend_from_slice(&seize_asset.0.to_le_bytes());
+            b.extend_from_slice(&max_repay.to_le_bytes());
         }
         Op::StakeOracle { account } => {
             b.push(14);

@@ -164,21 +164,23 @@ pub fn decode_unit(bytes: &[u8]) -> Result<Unit, GossipError> {
 /// external-price tag (ODX2 domain).
 fn decode_op(r: &mut Reader) -> Result<minuend_dag::Op, GossipError> {
     use minuend_dag::Op;
-    use minuend_types::{AccountId, AssetId, MarketId};
+    use minuend_types::{AccountId, AssetId};
     Ok(match r.u8()? {
         minuend_types::REPORT_PRICE_TAG => Op::ReportPrice {
             oracle: AccountId(r.arr32()?),
             asset: AssetId(r.u32()?),
             price: r.i64()?,
         },
-        7 => Op::Liquidate {
+        minuend_types::LIQUIDATE_TAG => Op::Liquidate {
             caller: AccountId(r.arr32()?),
             target: AccountId(r.arr32()?),
-            market: MarketId(r.u32()?),
+            debt_asset: AssetId(r.u32()?),
+            seize_asset: AssetId(r.u32()?),
+            max_repay: r.u128()?,
         },
-        11 => Op::CreateProposal {
+        minuend_types::CREATE_PROPOSAL_TAG => Op::CreateProposal {
             creator: AccountId(r.arr32()?),
-            market: MarketId(r.u32()?),
+            asset: AssetId(r.u32()?),
             key: r.u8()?,
             value: r.u64()?,
         },
@@ -547,7 +549,7 @@ mod tests {
     use super::*;
     use ed25519_dalek::SigningKey;
     use minuend_dag::{genesis_id, Op};
-    use minuend_types::{account_id_from_pubkey, AccountId, MarketId};
+    use minuend_types::{account_id_from_pubkey, AccountId};
 
     fn sk(n: u8) -> SigningKey {
         SigningKey::from_bytes(&[n; 32])
@@ -607,7 +609,9 @@ mod tests {
             Op::Liquidate {
                 caller: acct,
                 target: AccountId([3; 32]),
-                market: MarketId(2),
+                debt_asset: minuend_types::AssetId(2),
+                seize_asset: minuend_types::AssetId(5),
+                max_repay: u128::MAX,
             },
             Op::AssetDeposit {
                 asset: minuend_types::PERP_ASSET_ID,
@@ -624,7 +628,7 @@ mod tests {
             },
             Op::CreateProposal {
                 creator: acct,
-                market: MarketId(1),
+                asset: minuend_types::AssetId(1),
                 key: 7,
                 value: u64::MAX,
             },

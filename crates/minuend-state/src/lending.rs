@@ -326,6 +326,28 @@ impl ChainState {
         Ok(())
     }
 
+    /// Settle `(who, asset)` interest, then take `pay` (≤ owed) off the
+    /// loan into pool cash. The caller has already moved the units
+    /// (liquidation, triggers). Validates before writing anything.
+    pub(crate) fn reduce_loan(
+        &mut self,
+        who: AccountId,
+        asset: AssetId,
+        pay: u128,
+    ) -> Result<(), StateError> {
+        let (mut loan, mut pool) = self.settled(who, asset)?;
+        if pay > loan.debt {
+            return Err(StateError::Invalid);
+        }
+        let cash = pool.cash.checked_add(pay).ok_or(StateError::Overflow)?;
+        loan.debt -= pay;
+        pool.lent = pool.lent.saturating_sub(pay);
+        pool.cash = cash;
+        self.pools.insert(asset, pool);
+        self.write_loan(who, asset, loan);
+        Ok(())
+    }
+
     /// Witness strings for the lending books (also hashed into the
     /// state root):
     /// * `pool:{asset}:{cash}:{lent}:{shares}:{rate}:{manager_hex}`

@@ -4,9 +4,9 @@ use minuend_state::journal::{GovNonceJournal, GovNonceRecord};
 use minuend_state::persist;
 use minuend_state::{ChainState, Proposal};
 use minuend_types::{
-    risk_params_ok, valid_obyte_addr, AccountId, AssetId, ExecStatus, MarketId, MarketParams,
-    ParamKey, Price, Seq, UnitId, Usd, COLLATERAL_ASSET, PERP_ASSET_ID, PROPOSAL_DURATION_SEQS,
-    PROPOSAL_MIN_STAKE_PERP, PROPOSAL_QUORUM_DEN, PROPOSAL_QUORUM_NUM,
+    valid_obyte_addr, AccountId, AssetId, ExecStatus, ParamKey, Price, Seq, UnitId, Usd,
+    PERP_ASSET_ID, PROPOSAL_DURATION_SEQS, PROPOSAL_MIN_STAKE_PERP, PROPOSAL_QUORUM_DEN,
+    PROPOSAL_QUORUM_NUM,
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -397,10 +397,23 @@ impl Engine {
                 amount,
                 nonce,
             } => self.asset_withdraw(*account, *asset, *amount, *nonce),
-            // The order-book liquidation engine is gone (unified account
-            // phase 1). The op stays in the wire format and is rejected
-            // until the health-factor liquidation (E3) replaces it.
-            Op::Liquidate { .. } => Err(RejectReason::NotLiquidatable),
+            Op::Liquidate {
+                caller,
+                target,
+                debt_asset,
+                seize_asset,
+                max_repay,
+            } => self
+                .state
+                .apply_liquidate(
+                    Some(*caller),
+                    *target,
+                    *debt_asset,
+                    *seize_asset,
+                    *max_repay,
+                )
+                .map(|_| ())
+                .map_err(map_state),
             Op::ReportPrice {
                 oracle,
                 asset,
@@ -424,10 +437,10 @@ impl Engine {
             }
             Op::CreateProposal {
                 creator,
-                market,
+                asset,
                 key,
                 value,
-            } => self.create_proposal(*creator, *market, *key, *value, seq),
+            } => self.create_proposal(*creator, *asset, *key, *value, seq),
             Op::Vote {
                 voter,
                 proposal_id,
@@ -625,7 +638,7 @@ impl Engine {
         // Credit a copy first: a rejected deposit (overflow, asset cap)
         // must leave no trace — before D2 the address was bound even when
         // the credit then failed.
-        let mut acct = self.account_copy(account);
+        let mut acct = self.state.account_copy(account);
         acct.credit_asset(asset, amount).map_err(map_acct)?;
         self.state.accounts.insert(account, acct);
         if bind {
@@ -637,15 +650,6 @@ impl Engine {
         self.state.seen_aa_units.insert(aa_unit, self.state.height);
         self.state.consumed_deposits.insert(aa_unit);
         Ok(())
-    }
-
-    /// The account as stored, or a fresh one (not inserted).
-    fn account_copy(&self, account: AccountId) -> minuend_account::Account {
-        self.state
-            .accounts
-            .get(&account)
-            .cloned()
-            .unwrap_or_else(|| minuend_account::Account::new(account))
     }
 
     fn asset_withdraw(
@@ -688,18 +692,8 @@ impl Engine {
         // Debit a copy, then require the account to stay healthy (D2):
         // a withdrawal may never leave health below zero or an unpriced
         // debt behind. Nothing is written unless both checks pass.
-        let mut acct = self.account_copy(account);
-        if asset == COLLATERAL_ASSET {
-            // Collateral also passes the legacy margin check. Positions are
-            // priced per market and no market mark exists any more (the
-            // oracle prices assets), so any legacy position is unmarked and
-            // blocks the withdrawal (reduce-only).
-            let marks = std::collections::BTreeMap::new();
-            acct.debit(amount, &marks, &self.state.markets)
-                .map_err(map_acct)?;
-        } else {
-            acct.debit_asset(asset, amount).map_err(map_acct)?;
-        }
+        let mut acct = self.state.account_copy(account);
+        acct.debit_asset(asset, amount).map_err(map_acct)?;
         // Lending debt (E1) and venue liabilities (E2) count too.
         if !self.state.health_of(&acct).is_healthy() {
             return Err(RejectReason::Risk);
@@ -746,34 +740,19 @@ impl Engine {
     fn create_proposal(
         &mut self,
         creator: AccountId,
-        market: MarketId,
+        asset: AssetId,
         key: u8,
         value: u64,
         seq: Seq,
     ) -> Result<(), RejectReason> {
         let key = ParamKey::from_u8(key).ok_or(RejectReason::Risk)?;
-        if key == ParamKey::Delist {
-            // Delist carries no value.
-            if value != 0 {
-                return Err(RejectReason::Risk);
-            }
-        }
-        if !self.state.markets.contains_key(&market) {
+        if !self.state.assets.contains_key(&asset) {
             return Err(RejectReason::NotFound);
         }
-        // Bps updates must produce a still-legal parameter set; an illegal
-        // one would be silently dropped at finalize anyway.
-        if key != ParamKey::Delist {
-            let mut params = self.state.markets[&market];
-            apply_param(&mut params, key, value);
-            if !risk_params_ok(
-                params.im_bps,
-                params.mm_bps,
-                params.taker_fee_bps,
-                params.keeper_reward_bps,
-            ) {
-                return Err(RejectReason::Risk);
-            }
+        // The value must be legal for the key; an illegal one could never
+        // be applied at finalize.
+        if !key.value_ok(value) {
+            return Err(RejectReason::Risk);
         }
         // Threshold check only — the stake is not locked or escrowed.
         let bal = self.state.perp_balance(creator);
@@ -791,7 +770,7 @@ impl Engine {
             id,
             Proposal {
                 creator,
-                market,
+                asset,
                 key,
                 value,
                 created_seq: seq,
@@ -849,7 +828,7 @@ impl Engine {
     ) -> Result<(), RejectReason> {
         // Permissionless finalization: `caller` only signs the unit.
         let _ = caller;
-        let (pass, market, key, value) = {
+        let (pass, asset, key, value) = {
             let p = self
                 .state
                 .proposals
@@ -860,24 +839,11 @@ impl Engine {
             }
             let pass = p.yes > p.no
                 && p.yes * PROPOSAL_QUORUM_DEN >= p.supply_at_create * PROPOSAL_QUORUM_NUM;
-            (pass, p.market, p.key, p.value)
+            (pass, p.asset, p.key, p.value)
         };
-        if pass {
-            if let Some(params) = self.state.markets.get(&market) {
-                let mut updated = *params;
-                apply_param(&mut updated, key, value);
-                // A passed-but-illegal proposal is a no-op: never write an
-                // out-of-policy field, but still consume the proposal.
-                let legal = key == ParamKey::Delist
-                    || risk_params_ok(
-                        updated.im_bps,
-                        updated.mm_bps,
-                        updated.taker_fee_bps,
-                        updated.keeper_reward_bps,
-                    );
-                if legal {
-                    self.state.markets.insert(market, updated);
-                }
+        if pass && key.value_ok(value) {
+            if let Some(info) = self.state.assets.get_mut(&asset) {
+                key.apply(info, value);
             }
         }
         // Remove the proposal either way — it can no longer be voted on or
@@ -935,31 +901,16 @@ impl Engine {
     }
 }
 
-/// Apply a governance parameter key to a copy of `MarketParams`. Shared by
-/// proposal creation (validation) and finalization (write).
-fn apply_param(params: &mut MarketParams, key: ParamKey, value: u64) {
-    match key {
-        ParamKey::ImBps => params.im_bps = value,
-        ParamKey::MmBps => params.mm_bps = value,
-        ParamKey::TakerFeeBps => params.taker_fee_bps = value,
-        ParamKey::KeeperRewardBps => params.keeper_reward_bps = value,
-        ParamKey::Delist => params.delisted = true,
-    }
-}
-
 fn map_acct(e: AccountError) -> RejectReason {
     match e {
         AccountError::Insufficient | AccountError::NonPositive => RejectReason::Insufficient,
-        AccountError::Overflow | AccountError::QtyTooLarge | AccountError::TooManyAssets => {
-            RejectReason::Risk
-        }
+        AccountError::Overflow | AccountError::TooManyAssets => RejectReason::Risk,
     }
 }
 
 fn map_state(e: minuend_state::StateError) -> RejectReason {
     match e {
         minuend_state::StateError::InsufficientPerp => RejectReason::Insufficient,
-        minuend_state::StateError::UnknownMarket => RejectReason::NotFound,
         minuend_state::StateError::AlreadyBonded => RejectReason::AlreadyBonded,
         minuend_state::StateError::NotBonded => RejectReason::NotBonded,
         minuend_state::StateError::Unbonding => RejectReason::Unbonding,
@@ -973,6 +924,7 @@ fn map_state(e: minuend_state::StateError) -> RejectReason {
         | minuend_state::StateError::Unhealthy
         | minuend_state::StateError::Overflow
         | minuend_state::StateError::Invalid => RejectReason::Risk,
+        minuend_state::StateError::Healthy => RejectReason::NotLiquidatable,
     }
 }
 
@@ -982,7 +934,7 @@ mod tests {
     use ed25519_dalek::SigningKey;
     use minuend_dag::{genesis_id, sign_unit, unit_id, Op};
     use minuend_types::{
-        account_id_from_pubkey, BTC_USD, ORACLE_BOND_PERP, PRICE_SCALE, USD_SCALE,
+        account_id_from_pubkey, COLLATERAL_ASSET, ORACLE_BOND_PERP, PRICE_SCALE, USD_SCALE,
     };
 
     /// Tests/examples run standalone (no AA feed): admit every deposit of
@@ -998,9 +950,6 @@ mod tests {
                 ]
             })
             .collect();
-        eng.state
-            .markets
-            .insert(BTC_USD, minuend_types::genesis_params());
     }
 
     fn sk(n: u8) -> [u8; 32] {
@@ -1059,42 +1008,6 @@ mod tests {
         assert_eq!(
             eng.state.accounts.get(&account).unwrap().collateral(),
             9_000 * USD_SCALE as i128
-        );
-    }
-
-    #[test]
-    fn liquidate_always_rejected() {
-        let mut eng = Engine::new();
-        allow_all(&mut eng);
-        let g = genesis_id();
-        let alice = sk(1);
-        let d1 = deposit(vec![g], &alice, 15_000 * USD_SCALE as i128, 1);
-        let id1 = unit_id(&d1);
-        eng.ingest(d1).unwrap();
-        let a = acct_of(&alice);
-        // The order-book liquidation engine is gone: every Liquidate op is
-        // rejected (self or not) until health-factor liquidation lands.
-        let bob = sk(2);
-        let liq = sign_unit(
-            vec![id1],
-            Op::Liquidate {
-                caller: acct_of(&bob),
-                target: a,
-                market: BTC_USD,
-            },
-            &bob,
-        );
-        let evs = eng.ingest(liq).unwrap();
-        assert!(evs.iter().any(|e| matches!(
-            e,
-            ExecEvent::Rejected {
-                reason: RejectReason::NotLiquidatable,
-                ..
-            }
-        )));
-        assert_eq!(
-            eng.state.accounts[&a].collateral(),
-            15_000 * USD_SCALE as i128
         );
     }
 
@@ -1245,7 +1158,7 @@ mod tests {
             parents,
             Op::CreateProposal {
                 creator: acct_of(secret),
-                market: BTC_USD,
+                asset: COLLATERAL_ASSET,
                 key,
                 value,
             },
@@ -1516,7 +1429,7 @@ mod tests {
         let d = gov_dep(vec![g], &sk(1), 2_000, 7);
         let tip = unit_id(&d);
         eng.ingest(d).unwrap();
-        let p = propose(vec![tip], &sk(1), 2, 10);
+        let p = propose(vec![tip], &sk(1), 0, 10);
         let tip = unit_id(&p);
         eng.ingest(p).unwrap();
         let v1 = cast_vote(vec![tip], &sk(1), 1, true);
@@ -1546,7 +1459,7 @@ mod tests {
         let d = gov_dep(vec![g], &sk(1), 2_000, 7);
         let tip = unit_id(&d);
         eng.ingest(d).unwrap();
-        let p = propose(vec![tip], &sk(1), 2, 10);
+        let p = propose(vec![tip], &sk(1), 0, 10);
         eng.ingest(p).unwrap();
         // Finalizing before the voting window closes bounces.
         let early = finalize(vec![g], &sk(2), 1);
@@ -1591,20 +1504,25 @@ mod tests {
         let _evs = eng.ingest(fin).unwrap();
         // The failed proposal is removed at finalize; params stay intact.
         assert!(!eng.state.proposals.contains_key(&1));
-        // Genesis im_bps untouched.
-        assert_eq!(eng.state.markets[&BTC_USD].im_bps, 1000);
+        // Genesis haircut untouched.
+        assert_eq!(eng.state.assets[&COLLATERAL_ASSET].haircut_bps, 0);
     }
 
     #[test]
-    fn proposal_keeper_reward_respects_listing_cap() {
+    fn illegal_asset_param_proposal_rejected() {
         let mut eng = Engine::new();
         allow_all(&mut eng);
         let g = genesis_id();
         let da = gov_dep(vec![g], &sk(1), 1_000, 7);
         eng.ingest(da).unwrap();
-        // 1000 bps keeper reward is above the 500 bps listing cap: the
+        // A haircut above 100% (and an unknown key) is illegal: the
         // proposal itself must be rejected, not merely dropped at finalize.
-        let p = propose(vec![g], &sk(1), 3, 1_000);
+        let bad_key = propose(vec![g], &sk(1), 2, 0);
+        assert!(rejected_with(
+            &eng.ingest(bad_key).unwrap(),
+            RejectReason::Risk
+        ));
+        let p = propose(vec![g], &sk(1), 0, 10_001);
         let evs = eng.ingest(p).unwrap();
         assert!(evs.iter().any(|e| matches!(
             e,
@@ -1614,7 +1532,7 @@ mod tests {
             }
         )));
         assert!(eng.state.proposals.is_empty());
-        assert_eq!(eng.state.markets[&BTC_USD].keeper_reward_bps, 100);
+        assert_eq!(eng.state.assets[&COLLATERAL_ASSET].haircut_bps, 0);
     }
 
     #[test]
@@ -1666,7 +1584,7 @@ mod tests {
         let d = gov_dep(vec![g], &sk(1), 2_000, 7);
         let tip = unit_id(&d);
         eng.ingest(d).unwrap();
-        let p = propose(vec![tip], &sk(1), 2, 10);
+        let p = propose(vec![tip], &sk(1), 0, 10);
         let tip = unit_id(&p);
         eng.ingest(p).unwrap();
         // The creator burns her whole balance AFTER proposal creation.
@@ -1705,9 +1623,6 @@ mod tests {
         eng.state.deposits_allowed = [([5u8; 32], minuend_types::COLLATERAL_ASSET)]
             .into_iter()
             .collect();
-        eng.state
-            .markets
-            .insert(BTC_USD, minuend_types::genesis_params());
         let g = genesis_id();
         eng.ingest(deposit(vec![g], &sk(1), 1_000 * USD_SCALE as i128, 5))
             .unwrap();
@@ -2432,5 +2347,129 @@ mod tests {
         )));
         assert_eq!(eng.state.accounts[&a_lp].collateral(), 1_000);
         assert_eq!(eng.state.accounts[&a_bob].collateral(), 80);
+    }
+    /// Governance moves an asset's haircut, which tips a borrower under
+    /// the line; a keeper then liquidates it by netting through the op.
+    #[test]
+    fn haircut_proposal_then_liquidate_op() {
+        use minuend_types::{COLLATERAL_ASSET as A0, PRICE_SCALE};
+        let mut eng = Engine::new();
+        allow_all(&mut eng);
+        eng.state.prices.insert(A0, PRICE_SCALE as i64);
+        let (lp, bob, carol) = (sk(1), sk(2), sk(3));
+        let (a_lp, a_bob, a_carol) = (acct_of(&lp), acct_of(&bob), acct_of(&carol));
+        let g = genesis_id();
+        for u in [
+            deposit(vec![g], &lp, 1_000, 1),
+            deposit(vec![g], &bob, 100, 2),
+            gov_dep(vec![g], &carol, 2_000, 3),
+        ] {
+            eng.ingest(u).unwrap();
+        }
+        let mut parent = g;
+        let mut run = |eng: &mut Engine, op: Op, who: &[u8; 32]| -> ExecEvent {
+            let u = sign_unit(vec![parent], op, who);
+            parent = unit_id(&u);
+            eng.ingest(u).unwrap().pop().unwrap()
+        };
+        let ok = |e: &ExecEvent| matches!(e, ExecEvent::Applied { .. });
+        let liq = |max| Op::Liquidate {
+            caller: a_carol,
+            target: a_bob,
+            debt_asset: A0,
+            seize_asset: A0,
+            max_repay: max,
+        };
+        for (op, who) in [
+            (
+                Op::CreatePool {
+                    creator: a_lp,
+                    asset: A0,
+                    rate: 0,
+                },
+                lp,
+            ),
+            (
+                Op::PoolDeposit {
+                    account: a_lp,
+                    asset: A0,
+                    amount: 1_000,
+                },
+                lp,
+            ),
+            (
+                Op::SetCreditLimit {
+                    manager: a_lp,
+                    asset: A0,
+                    borrower: a_bob,
+                    limit: 1_000,
+                },
+                lp,
+            ),
+            (
+                Op::Borrow {
+                    account: a_bob,
+                    asset: A0,
+                    amount: 400,
+                },
+                bob,
+            ),
+            (
+                Op::AssetWithdraw {
+                    account: a_bob,
+                    asset: A0,
+                    amount: 100,
+                    nonce: 1,
+                },
+                bob,
+            ),
+        ] {
+            assert!(ok(&run(&mut eng, op, &who)));
+        }
+        // 400 held against 400 owed: healthy, so no liquidation.
+        let e = run(&mut eng, liq(1_000), &carol);
+        assert!(matches!(
+            e,
+            ExecEvent::Rejected {
+                reason: RejectReason::NotLiquidatable,
+                ..
+            }
+        ));
+        // Governance: 10% haircut on asset 0 → 360 − 400 < 0.
+        assert!(ok(&run(
+            &mut eng,
+            Op::CreateProposal {
+                creator: a_carol,
+                asset: A0,
+                key: 0,
+                value: 1_000
+            },
+            &carol
+        )));
+        assert!(ok(&run(
+            &mut eng,
+            Op::Vote {
+                voter: a_carol,
+                proposal_id: 1,
+                approve: true
+            },
+            &carol
+        )));
+        eng.state.seq = eng.state.proposals[&1].deadline_seq;
+        assert!(ok(&run(
+            &mut eng,
+            Op::FinalizeProposal {
+                caller: a_lp,
+                proposal_id: 1
+            },
+            &lp
+        )));
+        assert_eq!(eng.state.assets[&A0].haircut_bps, 1_000);
+        assert!(eng.state.liquidatable(a_bob));
+        // Netting: 400 × 100/101 = 396 repaid, 3 to the keeper.
+        assert!(ok(&run(&mut eng, liq(10_000), &carol)));
+        assert_eq!(eng.state.loans[&(a_bob, A0)].debt, 4);
+        assert_eq!(eng.state.accounts[&a_bob].collateral(), 1);
+        assert_eq!(eng.state.accounts[&a_carol].collateral(), 3);
     }
 }
