@@ -1033,6 +1033,50 @@ mod tests {
         assert!(js.contains(&line), "{line}");
     }
 
+    /// split() turns a numeric-looking element into a 15-digit number: an
+    /// account hex of all digits (or digits-e-digits, ~2^43 key grinds)
+    /// comes back as "1.23456789012346e+63", so a prefix built from it
+    /// misses its row and every claim on that account bounces. Only small
+    /// fields (op kind, asset id, mintable flag, decimals, weight, rate)
+    /// and 'q'-prefixed fields may be read from a split() array.
+    #[test]
+    fn risk_aas_read_no_hex_or_big_field_from_split() {
+        let allowed: &[(&str, &str)] = &[
+            ("$p", "0"),
+            ("$p", "2"),
+            ("$p", "4"),
+            ("$ag", "2"),
+            ("$ag", "3"),
+            ("$pg", "5"),
+            ("$f", "0"),
+            ("$f", "1"),
+            ("$f", "2"),
+            ("$f", "3"),
+            ("$f", "4"),
+        ];
+        let mut bad = Vec::new();
+        for f in RISK_AA_FILES {
+            let src = std::fs::read_to_string(format!(
+                "{}/../../obyte-local/agents/{f}",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .unwrap();
+            let vars: Vec<&str> = src
+                .match_indices(" = split(")
+                .filter_map(|(i, _)| src[..i].rsplit(|c: char| c.is_whitespace()).next())
+                .collect();
+            for v in vars {
+                for (i, _) in src.match_indices(&format!("{v}[")) {
+                    let idx = src[i + v.len() + 1..].split(']').next().unwrap_or("");
+                    if !allowed.contains(&(v, idx)) {
+                        bad.push(format!("{f}: {v}[{idx}]"));
+                    }
+                }
+            }
+        }
+        assert!(bad.is_empty(), "split() fields read raw: {bad:?}");
+    }
+
     /// Every risk AA carries the same header, row and math getters.
     #[test]
     fn risk_aas_share_their_getters() {

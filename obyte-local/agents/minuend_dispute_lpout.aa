@@ -181,7 +181,9 @@
 					$p = split(trigger.data.op, ':');
 					if (array_length($p) != 4 OR $p[0] != 'pw') bounce('no fraud');
 					$pp = 'pool:' || $p[2] || ':';
-					$lq = 'lp:' || $p[1] || ':' || $p[2] || ':';
+					// The account is cut out as a string: split() turns an
+					// all-digit (or digits-e-digits) hex into a rounded number.
+					$lq = 'lp:' || substring(trigger.data.op, 3, 64) || ':' || $p[2] || ':';
 					$P0 = $get(trigger.data.pool0, $pp, trigger.data.pre_wit);
 					$Q0 = $get(trigger.data.lp0, $lq, trigger.data.pre_wit);
 					$P1 = $get(trigger.data.pool1, $pp, trigger.data.post_wit);

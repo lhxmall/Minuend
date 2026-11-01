@@ -135,6 +135,9 @@
 					// big fields as strings: {max} and {initial} of ia:, {amount}
 					// of mi: (after the 64-hex issuer at 3..66).
 					$t = substring(trigger.data.op, 68);
+					// The issuer too: split() turns an all-digit (or
+					// digits-e-digits) hex into a rounded number.
+					$is = substring(trigger.data.op, 3, 64);
 					$m3 = $ia ? $f0($cut($t)) : $cut($t);
 					$m5 = $cut($cut($cut($t)));
 					if ($ia){
@@ -145,7 +148,7 @@
 						if (typeof($l1) == 'boolean') bounce('bad leaf proof');
 						if (!$dig($m3) OR !$dig($m5)) bounce('out of range');
 						if (length($m3) <= 26 AND $m3 != '0' AND !$lt($m3, $m5)
-							AND $l1 == ($pfx || $m5 || ':' || $m3 || ':' || $p[4] || ':' || $p[1]))
+							AND $l1 == ($pfx || $m5 || ':' || $m3 || ':' || $p[4] || ':' || $is))
 							bounce('no fraud');
 					} else {
 						$pfx = 'sup:' || $p[2] || ':';
@@ -154,14 +157,14 @@
 						if (typeof($l0) == 'boolean' OR typeof($l1) == 'boolean') bounce('bad leaf proof');
 						if (!$dig($m3)) bounce('out of range');
 						if ($l0 != ''){
-							$s = split($l0, ':');
 							// sup:{asset}:{supply}:{max}:{mintable}:{issuer}
 							$st = substring($l0, length($pfx));
+							$mi = $cut($cut($st));
 							$sup = $f0($st);
 							$max = $f0($cut($st));
 							if (!$num($sup) OR !$num($max) OR $lt($max, $sup)) bounce('out of range');
-							if ($s[4] == '1' AND $s[5] == $p[1] AND $m3 != '0' AND !$lt($sub($max, $sup), $m3)
-								AND $l1 == ($pfx || $add($sup, $m3) || ':' || $max || ':1:' || $s[5]))
+							if ($mi == ('1:' || $is) AND $m3 != '0' AND !$lt($sub($max, $sup), $m3)
+								AND $l1 == ($pfx || $add($sup, $m3) || ':' || $max || ':' || $mi))
 								bounce('no fraud');
 						}
 					}

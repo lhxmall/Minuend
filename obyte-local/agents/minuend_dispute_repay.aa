@@ -184,7 +184,9 @@
 					if (array_length($p) != 4 OR $p[0] != 'r') bounce('no fraud');
 					$h = trigger.data.height;
 					$pp = 'pool:' || $p[2] || ':';
-					$lp = 'loan:' || $p[1] || ':' || $p[2] || ':';
+					// The account is cut out as a string: split() turns an
+					// all-digit (or digits-e-digits) hex into a rounded number.
+					$lp = 'loan:' || substring(trigger.data.op, 2, 64) || ':' || $p[2] || ':';
 					$C0 = '';
 					$P0 = $get(trigger.data.pool0, $pp, trigger.data.pre_wit);
 					$L0 = $get(trigger.data.loan0, $lp, trigger.data.pre_wit);
