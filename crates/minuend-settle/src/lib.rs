@@ -183,8 +183,21 @@ pub enum SettleError {
     WalFlush,
 }
 
-/// Op-descriptor string committed by `ops_root` (dispute predicates parse
-/// these; `unit_hex` covers non-financial ops verbatim).
+/// Op descriptor of a unit as committed by `ops_root`: the op's own
+/// descriptor when it applied, `R:{unit_hex}` when it was rejected. A
+/// rejected op changes nothing, so the per-op predicates (which check op
+/// math between pre and post leaves) must never judge it; the dispute AA's
+/// `reject` arm instead proves an `R:` unit left the witness tree as it was.
+pub fn ops_element_for(unit_hex: &str, op: &minuend_dag::Op, applied: bool) -> String {
+    if applied {
+        ops_element(unit_hex, op)
+    } else {
+        format!("R:{unit_hex}")
+    }
+}
+
+/// Op-descriptor string of an APPLIED op (dispute predicates parse these;
+/// `unit_hex` covers non-financial ops verbatim).
 pub fn ops_element(unit_hex: &str, op: &minuend_dag::Op) -> String {
     use minuend_dag::Op::*;
     match op {
@@ -247,7 +260,6 @@ impl Batch {
         }
         let trace: Vec<String> =
             engine.wit_trace[engine.wit_trace.len() - applied.len()..].to_vec();
-        let wit_root = trace.last().cloned().ok_or(SettleError::Replay)?;
         let counts: Vec<String> = engine.wit_count_trace
             [engine.wit_count_trace.len() - applied.len()..]
             .iter()
@@ -256,15 +268,11 @@ impl Batch {
         let unit_hexes: Vec<String> = applied.iter().map(|id| hex::encode(id.0)).collect();
         let mut units_set_sorted = unit_hexes.clone();
         units_set_sorted.sort();
-        let ops: Vec<String> = units
-            .iter()
-            .zip(unit_hexes.iter())
-            .map(|(u, h)| ops_element(h, &u.op))
-            .collect();
-        // Leaf count of `wit_root` (the tree after the last unit, before the
-        // batch-commit prunes below): non-membership proofs against
-        // wit_root_<h> need exactly that tree's size.
-        let wit_count = *engine.wit_count_trace.last().ok_or(SettleError::Replay)?;
+        let mut ops = Vec::with_capacity(units.len());
+        for ((u, h), id) in units.iter().zip(unit_hexes.iter()).zip(applied) {
+            let ok = engine.unit_applied(id).ok_or(SettleError::Replay)?;
+            ops.push(ops_element_for(h, &u.op, ok));
+        }
         let trace_root = obyte_merkle::root(&trace);
         let units_root = obyte_merkle::root(&unit_hexes);
         let units_set_root = obyte_merkle::root(&units_set_sorted);
@@ -273,21 +281,18 @@ impl Batch {
         // Height binding: adopt the next height BEFORE hashing state, so
         // meta_leaf commits the batch height and the checkpoint root is only
         // reproducible by a replay that lands on that same height
-        // (validate_against enforces exactly that).
-        engine.state.height = prev.height + 1;
+        // (validate_against enforces exactly that). `commit_height` also runs
+        // every end-of-height hook (window prunes, bond releases).
+        engine.commit_height(prev.height + 1);
         let height = engine.state.height;
-        // Batch-commit ledger hygiene: withdrawal entries and AA-unit dedup
-        // marks only need to block replay across the challenge window
-        // (256 legacy, 2048 post-activation); older entries are dropped.
-        engine.state.prune_withdrawals(height);
-        engine.state.prune_aa_units(height);
-        engine.state.prune_deposits_allowed(height);
-        // #37-15: an oracle bond that finished unbonding is returned to the
-        // reporter's PERP balance here (and removed from the bond/report
-        // maps), so the lock cannot outlive its unlock height. Batches are
-        // the only height clock, so this is the one point where the release
-        // can happen deterministically.
-        engine.state.prune_oracle_unbonding(height);
+        // The committed wit_root is the witness root AFTER the hooks: it is
+        // the pre-state of the next height's first unit (the dispute AA
+        // anchors k == 0 at wit_root_<h-1>). Committing the last trace entry
+        // instead let a hook that moves a balance (bond release) make an
+        // honest k == 0 op look fraudulent.
+        let post_leaves = minuend_state::wit_leaves(&engine.state);
+        let wit_root = obyte_merkle::root(&post_leaves);
+        let wit_count = post_leaves.len() as u32;
         // H2: gov-nonce WAL hits disk exactly here, at batch commit — not at
         // ingest. If the batch is abandoned, the buffered nonces are dropped
         // with it (nothing burned on uncommitted batches).
@@ -567,21 +572,22 @@ impl Batch {
             .collect();
         let mut units_set_sorted = unit_hexes.clone();
         units_set_sorted.sort();
-        let replay_ops: Vec<String> = self
+        let mut replay_ops = Vec::with_capacity(self.units.len());
+        for ((u, h), id) in self
             .units
             .iter()
             .zip(unit_hexes.iter())
-            .map(|(u, h)| ops_element(h, &u.op))
-            .collect();
+            .zip(&self.checkpoint.unit_ids)
+        {
+            let ok = replay.unit_applied(id).ok_or(SettleError::Replay)?;
+            replay_ops.push(ops_element_for(h, &u.op, ok));
+        }
         if obyte_merkle::root(&replay_trace) != self.checkpoint.trace_root
             || obyte_merkle::root(&unit_hexes) != self.checkpoint.units_root
             || obyte_merkle::root(&units_set_sorted) != self.checkpoint.units_set_root
             || obyte_merkle::root(&replay_ops) != self.checkpoint.ops_root
             || obyte_merkle::root(&replay_counts) != self.checkpoint.counts_root
         {
-            return Err(SettleError::RootMismatch);
-        }
-        if replay_trace.last().cloned().unwrap_or_default() != self.checkpoint.wit_root {
             return Err(SettleError::RootMismatch);
         }
         if self.checkpoint.unit_count as usize != self.units.len()
@@ -596,17 +602,17 @@ impl Batch {
         if self.checkpoint.height != replay.state.height + 1 {
             return Err(SettleError::RootMismatch);
         }
-        replay.state.height = self.checkpoint.height;
-        // M3: prune the replay state exactly like `from_applied` does before
-        // hashing (same window, same min_height = adopted height), so a
-        // replayed state and a produced state carry identical withdrawals /
-        // seen_aa_units / deposits_allowed windows.
-        replay.state.prune_withdrawals(replay.state.height);
-        replay.state.prune_aa_units(replay.state.height);
-        replay.state.prune_deposits_allowed(replay.state.height);
-        // #37-15: same bond release as `from_applied` (same height), or the
-        // replay would hash a state that still holds an expired bond.
-        replay.state.prune_oracle_unbonding(replay.state.height);
+        // M3/#37-15: the same end-of-height hooks as `from_applied` (same
+        // height, same windows), so a replayed state and a produced state
+        // carry identical pruned ledgers and released bonds.
+        replay.commit_height(self.checkpoint.height);
+        // wit_root commits the post-hook witness tree (see from_applied).
+        let post_leaves = minuend_state::wit_leaves(&replay.state);
+        if obyte_merkle::root(&post_leaves) != self.checkpoint.wit_root
+            || post_leaves.len() as u32 != self.checkpoint.wit_count
+        {
+            return Err(SettleError::RootMismatch);
+        }
         if self.checkpoint.last_unit != replay.state.last_unit {
             return Err(SettleError::RootMismatch);
         }
@@ -625,8 +631,7 @@ impl Batch {
         }
         // Witness arbor: leaf count matches, and the DA arrays carried for
         // watchers hash back to the committed roots.
-        if replay.wit_count_trace.last().copied() != Some(self.checkpoint.wit_count)
-            || obyte_merkle::root(&self.trace) != self.checkpoint.trace_root
+        if obyte_merkle::root(&self.trace) != self.checkpoint.trace_root
             || obyte_merkle::root(&self.ops) != self.checkpoint.ops_root
             || obyte_merkle::root(&self.counts) != self.checkpoint.counts_root
         {
@@ -1273,6 +1278,8 @@ mod tests {
             cp.wit_count as usize,
             minuend_state::wit_leaves(&eng.state).len()
         );
+        // No end-of-height hook moved anything here, so the post-hook
+        // root equals the last trace entry.
         assert_eq!(cp.wit_root, *batch.trace.last().unwrap());
         let payload = batch.temp_data_payload();
         for k in [
@@ -1778,6 +1785,9 @@ mod tests {
             nonce: 9,
         };
         assert_eq!(ops_element("ff", &w), format!("w:{hexa}:0:7:9"));
+        // Rejected: the op's fields are never committed, only the unit.
+        assert_eq!(ops_element_for("ff", &w, false), "R:ff");
+        assert_eq!(ops_element_for("ff", &w, true), ops_element("ff", &w));
     }
 
     /// The vault AA's fixed asset table (C4) must mirror every vault-held
@@ -2304,6 +2314,15 @@ mod tests {
         assert_eq!(rp.state.state_root(), eng.state.state_root());
         assert!(rp.state.oracle_bonds.is_empty());
         assert_eq!(rp.state.perp_balance(acct_of(&sk(9))), 5_000);
+        // The committed wit_root is the post-release tree (the next
+        // height's k == 0 pre-state), NOT the last trace entry: the trace
+        // still shows the reporter without its returned PERP row.
+        let post = minuend_state::wit_leaves(&eng.state);
+        assert_eq!(batch_b.checkpoint.wit_root, obyte_merkle::root(&post));
+        assert_eq!(batch_b.checkpoint.wit_count as usize, post.len());
+        assert_ne!(batch_b.checkpoint.wit_root, *batch_b.trace.last().unwrap());
+        let row = format!("bal:{}:1:5000:0", hex::encode(acct_of(&sk(9)).0));
+        assert!(post.contains(&row), "released bond missing from wit leaves");
         let _ = batch_a;
     }
 

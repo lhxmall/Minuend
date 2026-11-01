@@ -233,6 +233,32 @@ impl Engine {
         Ok(())
     }
 
+    /// End-of-height transition, shared by the producer
+    /// (`Batch::from_applied`) and every replay (`Batch::validate_against`):
+    /// adopt `height`, then run the hooks in a fixed order. Batches are the
+    /// only height clock, so this is the one deterministic place for work
+    /// that is due "at a height" rather than triggered by a unit.
+    pub fn commit_height(&mut self, height: minuend_types::Height) {
+        self.state.height = height;
+        // Ledger hygiene: withdrawal entries and AA-unit dedup marks only
+        // need to block replay across the window.
+        self.state.prune_withdrawals(height);
+        self.state.prune_aa_units(height);
+        self.state.prune_deposits_allowed(height);
+        // #37-15: oracle bonds whose unbonding finished go back to PERP.
+        self.state.prune_oracle_unbonding(height);
+    }
+
+    /// Whether `id` applied (`Some(true)`) or was rejected (`Some(false)`),
+    /// from the event log; `None` when the log no longer holds it.
+    pub fn unit_applied(&self, id: &UnitId) -> Option<bool> {
+        self.log.iter().rev().find_map(|e| match e {
+            ExecEvent::Applied { unit, .. } if unit == id => Some(true),
+            ExecEvent::Rejected { unit, .. } if unit == id => Some(false),
+            _ => None,
+        })
+    }
+
     pub fn ingest(&mut self, unit: Unit) -> Result<Vec<ExecEvent>, ExecError> {
         // Hash exactly once: the signature is verified against this id and
         // the same id is handed to the DAG, skipping its recomputation.
@@ -321,6 +347,12 @@ impl Engine {
         // counter and it advances solely on success, so a rejected unit never
         // consumes a sequence number (deterministic across replays — every
         // validator rejects identically). last_unit updates either way.
+        // A rejected op must leave the witness tree untouched: the ops tree
+        // labels it `R:` and the dispute AA's `reject` arm slashes any
+        // rejected unit whose post wit differs from its pre wit. Every
+        // dispatch path validates on copies before writing; this pins it.
+        #[cfg(debug_assertions)]
+        let pre_wit = minuend_state::wit_root(&self.state);
         let event = match self.dispatch(self.state.seq, &unit.op) {
             Ok(()) => {
                 let seq = self.state.seq;
@@ -336,7 +368,12 @@ impl Engine {
         self.dag.mark_executed(id);
         self.state.last_unit = id;
         self.note_recent_unit(id);
-        self.wit_trace.push(minuend_state::wit_root(&self.state));
+        let wit = minuend_state::wit_root(&self.state);
+        #[cfg(debug_assertions)]
+        if matches!(event, ExecEvent::Rejected { .. }) {
+            debug_assert_eq!(wit, pre_wit, "rejected op changed the witness tree");
+        }
+        self.wit_trace.push(wit);
         let leaves = minuend_state::wit_leaves(&self.state);
         self.wit_count_trace.push(leaves.len() as u32);
         self.wit_leaf_trace.push(leaves);

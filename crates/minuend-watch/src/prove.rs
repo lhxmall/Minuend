@@ -8,7 +8,7 @@
 //! rollup's `submitted_at` for staleness comparison.
 
 use minuend_exec::Engine;
-use minuend_settle::{ops_element, Batch};
+use minuend_settle::Batch;
 use minuend_state::obyte_merkle;
 
 /// A fraud proof ready for `post_challenge.js --pred PRED --proof PATH`.
@@ -57,22 +57,19 @@ pub fn build_proof(
         }
     }
     // 2+. Walk units: ingest one at a time, compare wit root + ops string.
-    for (k, unit_hex) in unit_hexes.iter().enumerate() {
+    for k in 0..n {
         let pre_leaves = minuend_state::wit_leaves(&replay.state);
-        let pre_wit = obyte_merkle::root(&pre_leaves);
-        let expected_op = ops_element(unit_hex, &batch.units[k].op);
-        let op_ok = batch.ops.get(k).map(|o| o == &expected_op).unwrap_or(false);
-        let wit_ok = batch.trace.get(k).map(|t| t == &pre_wit).unwrap_or(false);
-        if !op_ok || !wit_ok {
-            // Poster committed something unreplayable at k; the pre-state
-            // leaves are still honest replay output — fall through to the
-            // per-op proofs against the POSTED commitments below.
-        }
         if replay.ingest(batch.units[k].clone()).is_err() {
             return None;
         }
+        // The predicates run against the POSTED descriptor and trace; the
+        // honest pre-state comes from this replay.
         let op = batch.ops.get(k)?.clone();
-        if op.starts_with("d:") {
+        if op.starts_with("R:") {
+            if let Some(p) = reject_proof(batch, k, &op, &pre_leaves) {
+                return Some(p);
+            }
+        } else if op.starts_with("d:") {
             if let Some(p) = deposit_proof(batch, k, &op, &pre_leaves, true) {
                 return Some(p);
             }
@@ -83,6 +80,28 @@ pub fn build_proof(
         }
     }
     None
+}
+
+/// P-reject: the posted trace shows a different witness root after a unit
+/// the posted ops tree labels rejected (`R:`).
+fn reject_proof(batch: &Batch, k: usize, op: &str, pre_leaves: &[String]) -> Option<BuiltProof> {
+    let pre_wit = obyte_merkle::root(pre_leaves);
+    let post_wit = batch.trace.get(k)?.clone();
+    if post_wit == pre_wit {
+        return None; // honest: a rejected unit changed nothing
+    }
+    let mut data = trace_roots(batch);
+    let obj = data.as_object_mut()?;
+    obj.extend(pre_wit_fields(batch, k, pre_leaves).as_object()?.clone());
+    obj.insert("k".into(), k.into());
+    obj.insert("op".into(), op.into());
+    obj.insert("ops_proof".into(), proof_json(&batch.ops, k));
+    obj.insert("post_wit".into(), post_wit.into());
+    obj.insert("post_proof".into(), proof_json(&batch.trace, k));
+    Some(BuiltProof {
+        pred: "reject".into(),
+        data,
+    })
 }
 
 fn trace_roots(batch: &Batch) -> serde_json::Value {
@@ -378,5 +397,39 @@ mod tests {
             .deposits_allowed
             .insert((aa, minuend_types::COLLATERAL_ASSET));
         assert!(build_proof(&batch, &mut replay, &[], 0).is_none());
+    }
+    /// A rejected op is labelled `R:` and never judged by the deposit arm:
+    /// before the label an honest batch carrying an unbacked deposit
+    /// (rejected, balance unchanged) looked like deposit fraud. A posted
+    /// trace that moves the wit root after an `R:` unit is reject fraud.
+    #[test]
+    fn rejected_unit_is_labelled_and_only_reject_fraud_proves() {
+        let secret = sk(7);
+        let acct = acct_of(&secret);
+        let u = sign_unit(
+            vec![genesis_id()],
+            Op::AssetDeposit {
+                asset: minuend_types::COLLATERAL_ASSET,
+                account: acct,
+                addr: test_addr(),
+                amount: 100,
+                aa_unit: [9u8; 32],
+            },
+            &secret,
+        );
+        let id = unit_id(&u);
+        let mut eng = Engine::new(); // no deposit endorsement: rejected
+        eng.ingest(u).unwrap();
+        assert_eq!(eng.unit_applied(&id), Some(false));
+        let prev = minuend_state::ChainState::new();
+        let batch = Batch::from_applied(&prev, &mut eng, &[id]).expect("batch");
+        assert_eq!(batch.ops[0], format!("R:{}", hex::encode(id.0)));
+        assert!(build_proof(&batch, &mut Engine::new(), &[], 0).is_none());
+        let mut liar = batch.clone();
+        liar.trace[0] = liar.checkpoint.ops_root.clone();
+        let proof = build_proof(&liar, &mut Engine::new(), &[], 0).expect("proof");
+        assert_eq!(proof.pred, "reject");
+        assert_eq!(proof.data["op"], batch.ops[0].as_str());
+        assert!(proof.data.get("pre_wit").is_some() && proof.data.get("post_proof").is_some());
     }
 }

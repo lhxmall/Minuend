@@ -1010,6 +1010,49 @@ async function main() {
   st = await vars(rollup);
   if (Number(st.last_finalized) !== 24) throw new Error("post-recovery finalize stalled at " + st.last_finalized);
   console.log("32. resubmit bottom-up + finalize in order — chain recovers");
+  // ---- 33. P-reject: a rejected ('R:') unit must leave the wit tree as is --
+  // h25 honest: post wit == pre wit (wit_root_24 = WIT_ROOT) → 'no fraud'.
+  // h26 liar: the R: unit's trace entry differs from wit_root_25 → verdict.
+  const R_OP = "R:" + sha256Hex("rejected-unit");
+  const R_OPS = pad2([R_OP], "rops");
+  async function submitRejectAt(hh, traceArr) {
+    const sd = submitData(hh, STATE_ROOT, STATE_ROOT);
+    sd.ops_root = merkle.getMerkleRoot(R_OPS);
+    sd.trace_root = merkle.getMerkleRoot(traceArr);
+    const header = headerFromSubmit(sd, R_OP);
+    const r = await operator.sendMulti({
+      messages: [tempDataMsg(header), { app: "data", payload: sd }],
+      base_outputs: [{ address: rollup, amount: SUBMIT_FEE }],
+    });
+    if (r.error) throw new Error(`h${hh} reject submit failed: ` + r.error);
+    await network.witnessUntilStable(r.unit);
+    const res = await network.getAaResponseToUnit(r.unit).catch(() => null);
+    if (res && res.response && res.response.bounced)
+      throw new Error(`h${hh} reject submit bounced: ` + bounceDetail(res));
+  }
+  const rejectProof = (traceArr) => ({
+    rollup: ROLLUP_ADDR,
+    k: 0,
+    op: R_OP,
+    ops_proof: merkle.getMerkleProof(R_OPS, 0),
+    trace_root: merkle.getMerkleRoot(traceArr),
+    ops_root: merkle.getMerkleRoot(R_OPS),
+    pre_wit: WIT_ROOT,
+    post_wit: traceArr[0],
+    post_proof: merkle.getMerkleProof(traceArr, 0),
+  });
+  const R_HONEST = pad2([WIT_ROOT], "rtrace");
+  await submitRejectAt(25, R_HONEST);
+  await triggerBounce(challenger, dispute, Object.assign({ pred: "reject", height: 25 }, rejectProof(R_HONEST)), 20000, "no fraud");
+  st = await vars(rollup);
+  if (Number(st.frozen_25 || 0) !== 0) throw new Error("honest rejected unit froze h25!");
+  console.log("33. honest R: unit (wit unchanged) bounces 'no fraud'");
+  const R_LIAR = pad2([b6444("moved-by-rejected-unit")], "rtrace");
+  await submitRejectAt(26, R_LIAR);
+  await triggerVerdict(challenger, dispute, Object.assign({ pred: "reject", height: 26 }, rejectProof(R_LIAR)), 20000, "reject fraud predicate");
+  st = await vars(rollup);
+  if (Number(st.frozen_26) !== 2) throw new Error("reject verdict did not freeze h26: " + st.frozen_26);
+  console.log("34. R: unit that moved the wit tree → reject verdict, h26 frozen");
   // Scenario 23 (vault W-watermark drill, #37-11) lives in the standalone
   // test_vault_withdraw_aa.js: its own short chain (h1..h3 with REAL
   // forests) keeps this suite inside the 20-minute CI job.

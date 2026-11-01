@@ -23,7 +23,9 @@
 	//   meta:{market}:{tick}:{im}:{mm}:{taker_fee}:{keeper}:{delisted}:{mark}
 	// Op descriptors (crates/minuend-settle/src/lib.rs ops_element):
 	//   d:{acct}:{asset}:{amount}   w:{acct}:{asset}:{amount}:{nonce}
-	//   L:{caller}:{target}:{market}   x:{unit_hex} (everything else)
+	//   x:{unit_hex} (every other applied op)
+	//   R:{unit_hex} (any REJECTED op: it must leave the wit tree as it was,
+	//   and the per-op arms above never judge it)
 	// Empty-sentinel wit root (obyte_merkle::root(["empty"]), pinned by the
 	// Rust unit test): Lhz6grA1wmy7va5jLOoHBRTri3c/YWqur2aOLwvo8Q0=
 	bounce_fees: { base: 10000 },
@@ -189,6 +191,83 @@
 						if ($deposit ? ($bal0 + $amount == $bal1) : ($bal0 - $amount == $bal1))
 							bounce('no fraud');
 					}
+					if (trigger.output[[asset=base]] < 20000) bounce('need fee');
+				}",
+				messages: [
+					{
+						app: "payment",
+						payload: {
+							asset: "base",
+							outputs: [
+								{
+									address: "{trigger.data.rollup}",
+									amount: 10000
+								}
+							]
+						}
+					},
+					{
+						app: "data",
+						payload: {
+							verdict: "fraud",
+							height: "{trigger.data.height}",
+							challenger: "{trigger.address}"
+						}
+					},
+					{
+						app: "state",
+						state: "{
+							var['fraud_' || trigger.data.height] = trigger.address;
+						}"
+					}
+				]
+			},
+			{
+				// P-reject: an op the operator labels REJECTED ('R:' in the
+				// ops tree) must leave the witness tree untouched, so a
+				// rejected unit whose post wit differs from its pre wit hid
+				// a state change behind the label. (Rejected ops get their
+				// own label so the per-op arms never judge an op that
+				// honestly did nothing, e.g. an unbacked deposit.)
+				if: "{trigger.data.pred == 'reject'}",
+				init: "{
+					$h = trigger.data.height;
+					if (typeof(trigger.data.rollup) == 'boolean' OR length(trigger.data.rollup) != 32 OR !is_valid_address(trigger.data.rollup))
+						bounce('bad rollup');
+					$rollup = trigger.data.rollup;
+					$n = var[$rollup]['unit_count_' || $h];
+					if (!$h OR !$n) bounce('no height');
+					if (var[$rollup]['frozen_' || $h] OR timestamp >= (var[$rollup]['submitted_at_' || $h] otherwise 0) + 3600)
+						bounce('challenge not possible');
+					if (trigger.data.trace_root != var[$rollup]['trace_root_' || $h]
+						OR trigger.data.ops_root != var[$rollup]['ops_root_' || $h])
+						bounce('stale roots');
+					$k = trigger.data.k;
+					if (!is_integer($k) OR $k < 0 OR $k >= $n)
+						bounce('bad k');
+					$op = trigger.data.op;
+					if (!trigger.data.ops_proof OR trigger.data.ops_proof.index != $k OR trigger.data.ops_proof.root != trigger.data.ops_root
+						OR !is_valid_merkle_proof($op, trigger.data.ops_proof))
+						bounce('bad ops proof');
+					if (!starts_with($op, 'R:')) bounce('no fraud');
+					// Same pre-wit anchor as the deposit arm.
+					$pre_wit = trigger.data.pre_wit;
+					if ($k == 0){
+						if ($h == 1){
+							if ($pre_wit != 'Lhz6grA1wmy7va5jLOoHBRTri3c/YWqur2aOLwvo8Q0=') bounce('bad pre wit');
+						} else {
+							if ($pre_wit != var[$rollup]['wit_root_' || ($h - 1)]) bounce('bad pre wit');
+						}
+					} else {
+						if (!trigger.data.pre_proof OR trigger.data.pre_proof.index != $k - 1 OR trigger.data.pre_proof.root != trigger.data.trace_root
+							OR !is_valid_merkle_proof($pre_wit, trigger.data.pre_proof))
+							bounce('bad pre proof');
+					}
+					$post_wit = trigger.data.post_wit;
+					if (!trigger.data.post_proof OR trigger.data.post_proof.index != $k OR trigger.data.post_proof.root != trigger.data.trace_root
+						OR !is_valid_merkle_proof($post_wit, trigger.data.post_proof))
+						bounce('bad post proof');
+					if (typeof($pre_wit) == 'boolean' OR $pre_wit == $post_wit) bounce('no fraud');
 					if (trigger.output[[asset=base]] < 20000) bounce('need fee');
 				}",
 				messages: [
