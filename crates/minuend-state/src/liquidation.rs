@@ -10,19 +10,17 @@
 //!   [`LIQ_REWARD_BPS`] of the repaid amount, also paid by the target;
 //! * **purchase** (`seize_asset != debt_asset`): the caller pays the debt
 //!   asset from its own balance and receives the target's `seize_asset`
-//!   worth the repaid value plus [`LIQ_BONUS_BPS`] at oracle prices (both
+//!   worth the repaid value plus `LIQ_BONUS_BPS` at oracle prices (both
 //!   assets must be priced). When the target holds less, the repayment
-//!   shrinks to what its balance covers.
+//!   shrinks to what its balance covers. The amounts are exact floors
+//!   (H20, [`crate::wide::purchase_amounts`]).
 //!
 //! Venue shortfalls (E2) are NOT repaid here: the money is at the venue,
 //! so reducing it is the executor's job (E4 reduce triggers); they still
 //! count toward whether the account is liquidatable.
 
 use crate::{ChainState, StateError};
-use minuend_account::asset_value_usd;
-use minuend_types::{
-    AccountId, AssetId, Usd, LIQ_BONUS_BPS, LIQ_REWARD_BPS, PRICE_SCALE, USD_SCALE,
-};
+use minuend_types::{AccountId, AssetId, Usd, LIQ_REWARD_BPS};
 
 /// What one liquidation moved (for callers and tests).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,18 +32,6 @@ pub struct Liquidation {
     pub seized: u128,
     /// Units the caller received (netting: the reward; purchase: seized).
     pub to_caller: u128,
-}
-
-/// Units of an asset with `decimals` worth `usd` at `price` (floor).
-fn units_for_usd(usd: Usd, price: i64, decimals: u8) -> Option<u128> {
-    if usd <= 0 || price <= 0 {
-        return Some(0);
-    }
-    let unit = 10u128.checked_pow(u32::from(decimals))?;
-    let num = (usd as u128)
-        .checked_mul(unit)?
-        .checked_mul(u128::from(PRICE_SCALE))?;
-    num.checked_div((price as u128).checked_mul(u128::from(USD_SCALE))?)
 }
 
 impl ChainState {
@@ -111,20 +97,18 @@ impl ChainState {
                 return Err(StateError::NotFound);
             };
             let dec = |a: AssetId| self.assets.get(&a).map(|i| i.decimals).unwrap_or(0);
-            let bonus = |v: Usd| v.saturating_mul(i128::from(10_000 + LIQ_BONUS_BPS)) / 10_000;
-            let value = bonus(asset_value_usd(to_i(want)?, pd, dec(debt_asset)));
-            let mut seized =
-                units_for_usd(value, ps, dec(seize_asset)).ok_or(StateError::Overflow)?;
-            let mut repaid = want;
+            // H20: exact floors the dispute AA recomputes (crate::wide).
             let have = held(seize_asset, &tgt);
-            if seized > have {
-                // Shrink the repayment to what the collateral covers.
-                repaid = repaid.saturating_mul(have) / seized.max(1);
-                seized = have;
-            }
-            if repaid == 0 || seized == 0 {
-                return Err(StateError::Insufficient);
-            }
+            let p = crate::wide::purchase_amounts(
+                want,
+                pd,
+                dec(debt_asset),
+                ps,
+                dec(seize_asset),
+                have,
+            )
+            .ok_or(StateError::Insufficient)?;
+            let (repaid, seized) = (p.repaid, p.seized);
             tgt.debit_asset(seize_asset, to_i(seized)?)?;
             Liquidation {
                 repaid,
@@ -170,7 +154,7 @@ fn to_i(v: u128) -> Result<Usd, StateError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use minuend_types::{AssetInfo, COLLATERAL_ASSET as A0};
+    use minuend_types::{AssetInfo, COLLATERAL_ASSET as A0, PRICE_SCALE, USD_SCALE};
 
     const BTC: AssetId = AssetId(2);
     fn lp() -> AccountId {

@@ -16,6 +16,7 @@ pub mod trigger;
 pub use trigger::{Trigger, TriggerAction, TriggerStats};
 mod risk;
 pub mod venue;
+pub mod wide;
 pub use lending::{Loan, Pool};
 pub use venue::{Executor, Intent, Report, VenueAccount};
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]

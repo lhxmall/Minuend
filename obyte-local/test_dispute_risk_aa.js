@@ -87,21 +87,26 @@ const CHILDREN = {
   liqp: "RISK_LIQP_AA_HERE",
   liqs: "RISK_LIQS_AA_HERE",
   bond: "RISK_BOND_AA_HERE",
+  liqm: "RISK_LIQM_AA_HERE",
 };
-// The health AA (F4/F5 walk) hardcodes its two row AAs, which hash first.
+// The health AA (F4/F5 walk) hardcodes its two row AAs, and liqm (H20
+// step 2) the liqv row AA: those hash first.
 const ROW_SRC = {
   hbal: writeResolved("minuend_dispute_hbal.aa", {}, ".e2e_risk_hbal.aa"),
   hloan: writeResolved("minuend_dispute_hloan.aa", {}, ".e2e_risk_hloan.aa"),
+  liqv: writeResolved("minuend_dispute_liqv.aa", {}, ".e2e_risk_liqv.aa"),
 };
 const ROW_ADDR = {
   hbal: chashOf(fs.readFileSync(ROW_SRC.hbal, "utf8")),
   hloan: chashOf(fs.readFileSync(ROW_SRC.hloan, "utf8")),
+  liqv: chashOf(fs.readFileSync(ROW_SRC.liqv, "utf8")),
 };
 const CHILD_SRC = {};
 for (const pred of Object.keys(CHILDREN))
   CHILD_SRC[pred] = writeResolved(
     `minuend_dispute_${pred}.aa`,
-    pred === "health" ? { HEALTH_BAL_AA_HERE: ROW_ADDR.hbal, HEALTH_LOAN_AA_HERE: ROW_ADDR.hloan } : {},
+    pred === "health" ? { HEALTH_BAL_AA_HERE: ROW_ADDR.hbal, HEALTH_LOAN_AA_HERE: ROW_ADDR.hloan }
+      : pred === "liqm" ? { LIQV_AA_HERE: ROW_ADDR.liqv } : {},
     `.e2e_risk_${pred}.aa`,
   );
 const childSubs = {};
@@ -314,9 +319,20 @@ async function main() {
       live = null;
       continue;
     }
-    const [aa, data, fee] = target(s.pred, Object.assign({ pred: s.pred, height: at, rollup }, s.data));
+    let [aa, data, fee] = target(s.pred, Object.assign({ pred: s.pred, height: at, rollup }, s.data));
+    if (s.pred === "liqv") {
+      // H20: the rows go to liqv (stored under the challenger), then the
+      // hints to liqm, which judges and sends the verdict.
+      const r1 = await send(challenger, network.agent.liqv, Object.assign({ pred: "liqv", height: at, rollup }, s.data), 10000);
+      if (r1.error || r1.resp.bounced) {
+        fail(`${s.name}: liqv rows did not land: ${(r1.error || r1.log).slice(0, 1500)}`);
+        continue;
+      }
+      const d = s.data;
+      [aa, data, fee] = [childAa.liqm, { pred: "liqm", risk, astd: d.astd, fq: d.fq, m1: d.m1, q2: d.q2, m2: d.m2 }, CHILD_FEE];
+    }
     if (!s.verdict) {
-      if (!firstHonest) {
+      if (!firstHonest && s.pred !== "liqv") {
         firstHonest = { h: at, aa, data, fee };
         // Header negatives against this live height.
         await expectBounce(challenger, aa, Object.assign({}, data, { trace_root: s.data.ops_root }), fee, "stale roots", "wrong trace root");

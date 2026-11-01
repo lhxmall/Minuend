@@ -43,7 +43,9 @@
 	// (H15: a pool's cash and lent totals at the end of a height),
 	// minuend_dispute_liq.aa, _liqx.aa, _liqp.aa and _liqs.aa (H16:
 	// liquidation amounts), minuend_dispute_bond.aa (H19: executor and
-	// oracle bond amounts). This AA
+	// oracle bond amounts), minuend_dispute_liqm.aa (H20: the seized units
+	// of a purchase liquidation at oracle prices; step 2 after the rows
+	// minuend_dispute_liqv.aa stored). This AA
 	// itself judges F1.
 	//
 	// The getters between the 'shared risk getters' markers are identical
@@ -194,7 +196,8 @@
 						AND $a != 'RISK_EVAL_AA_HERE' AND $a != 'RISK_EINT_AA_HERE'
 						AND $a != 'RISK_PFLOW_AA_HERE' AND $a != 'RISK_PFCHAIN_AA_HERE' AND $a != 'RISK_PFSUM_AA_HERE'
 						AND $a != 'RISK_LIQ_AA_HERE' AND $a != 'RISK_LIQX_AA_HERE'
-						AND $a != 'RISK_LIQP_AA_HERE' AND $a != 'RISK_LIQS_AA_HERE' AND $a != 'RISK_BOND_AA_HERE')
+						AND $a != 'RISK_LIQP_AA_HERE' AND $a != 'RISK_LIQS_AA_HERE' AND $a != 'RISK_BOND_AA_HERE'
+						AND $a != 'RISK_LIQM_AA_HERE')
 						bounce('not a risk child');
 					if (trigger.data.verdict != 'fraud' OR typeof(trigger.data.rollup) != 'string' OR length(trigger.data.rollup) != 32)
 						bounce('bad verdict');

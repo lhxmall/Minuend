@@ -42,7 +42,7 @@ async function main() {
   // live in minuend_dispute_risk.aa, bound to the rollup's second slot.
   // Predicates of a child risk AA go to that child, which passes the
   // verdict through the risk AA (named in the claim as `risk`).
-  const RISK_PREDS = ["transfer", "supply", "borrow", "repay", "lpin", "lpout", "venue", "vpost", "vpos", "frame", "fend", "eval", "eint", "pflow", "pfchain", "pfsum", "liq", "liqx", "liqp", "liqs", "bond"];
+  const RISK_PREDS = ["transfer", "supply", "borrow", "repay", "lpin", "lpout", "venue", "vpost", "vpos", "frame", "fend", "eval", "eint", "pflow", "pfchain", "pfsum", "liq", "liqx", "liqp", "liqs", "bond", "liqv"];
   const RISK_CHILD_KEYS = {
     supply: "dispute_supply_aa_address",
     borrow: "dispute_borrow_aa_address",
@@ -64,6 +64,7 @@ async function main() {
     liqp: "dispute_liqp_aa_address",
     liqs: "dispute_liqs_aa_address",
     bond: "dispute_bond_aa_address",
+    liqv: "dispute_liqv_aa_address",
   };
   // F4/F5 'health' is a walk ({open, steps}, crates/minuend-watch/src/
   // prove_health.rs): open and the ven:/closing rows go to the health AA,
@@ -151,6 +152,19 @@ async function main() {
         r = await send(dispute, Object.assign({ pred, step: "row", risk: riskAa }, s.data), last ? 30000 : 10000);
       else r = await send(deploy[HEALTH_KEYS[s.aa]], Object.assign({ health: dispute }, s.data), 20000);
     }
+  } else if (pred === "liqv") {
+    // H20 is two triggers from the same address: the rows to liqv (it
+    // stores them), then the hints to liqm, which does the arithmetic and
+    // sends the verdict through the risk AA.
+    const liqm = deploy.dispute_liqm_aa_address;
+    if (!liqm) throw new Error("deployment.json dispute_liqm_aa_address missing");
+    const t = await challenger.triggerAaWithData({ toAddress: dispute, amount: 10000, data: Object.assign({ height, pred, rollup }, proof) });
+    if (t.error) throw new Error("liqv rows failed: " + t.error);
+    await network.witnessUntilStable(t.unit);
+    const d2 = { pred: "liqm", risk: riskAa, astd: proof.astd, fq: proof.fq, m1: proof.m1, q2: proof.q2, m2: proof.m2 };
+    r = await challenger.triggerAaWithData({ toAddress: liqm, amount: 30000, data: d2 });
+    if (r.error) throw new Error("challenge failed: " + r.error);
+    await network.witnessUntilStable(r.unit);
   } else {
     const data = Object.assign({ height, pred, rollup }, childKey ? { risk: riskAa } : {}, proof);
     r = await challenger.triggerAaWithData({

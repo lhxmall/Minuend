@@ -18,8 +18,9 @@
 //!   Purchase (D ≠ S): the caller pays exactly r of D (it had r); s =
 //!   target S before − after > 0 arrives 1:1 at the caller's S; and r =
 //!   max, or the loan is gone, or the target's S is now 0 (the repayment
-//!   shrank to the collateral). How MANY units s the oracle prices give,
-//!   and whether the target was liquidatable, are not judged here.
+//!   shrank to the collateral). How MANY units s the oracle prices give
+//!   is `liqv` (H20, below); whether the target was liquidatable is the
+//!   health walk (H18).
 //!
 //! Post values the operator wrote must be canonical decimals (≤ 26
 //! digits); out-of-range pre values make the AA bounce (`None`).
@@ -136,6 +137,11 @@ pub struct LiqRows {
     pub ts1: String,
     pub cs0: String,
     pub cs1: String,
+    /// H20 (`liqv`): the pre `px:` and `ast:` rows of D and S.
+    pub pxd: String,
+    pub pxs: String,
+    pub astd: String,
+    pub asts: String,
 }
 
 /// Shared start of the balance rules: (caller, target, D, S, max, r).
@@ -240,12 +246,129 @@ pub fn liq_seize_is_fraud(op: &str, w: &LiqRows) -> Option<bool> {
     Some(cs1 != cs + (ts - ts1) || !(max_is_r || w.loan1.is_empty() || ts1 == 0))
 }
 
+/// The hints step 2 of a `liqv` claim (minuend_dispute_liqm.aa) carries,
+/// each checked there by one multiplication with its remainder:
+/// v × 10^(ds+2) = f × ps + m1 (m1 < ps), and, when F > have,
+/// want × have = q2 × F + m2 (m2 < F; "0" otherwise).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiqHints {
+    pub f: String,
+    pub m1: String,
+    pub q2: String,
+    pub m2: String,
+}
+
+/// H20 purchase value (`liqv`): the seized units and the repayment must
+/// be the exact oracle-price amounts of `minuend_state::wide`:
+/// want = min(max, d1 + r) (d1 = the post loan, r = the pool cash
+/// gained, both pinned by `liq`); s = target S before − after. Fraud when
+/// a price row is missing or not positive, a decimals value is above 18
+/// (the engine refuses those purchases), or (s, r) ≠ the computed
+/// (seized, repaid). `None` (bounce) when an input is out of range.
+/// Returns the verdict and the hints the AA needs.
+pub fn liq_value(op: &str, w: &LiqRows) -> Option<(bool, Option<LiqHints>)> {
+    let (_, t, d, s, max, r) = liq_r(op, w)?;
+    if d == s {
+        return None;
+    }
+    let lk = format!("loan:{t}:{d}:");
+    let d1 = if w.loan1.is_empty() {
+        0
+    } else {
+        let rest = w.loan1.strip_prefix(&lk)?;
+        aa_num(rest.split(':').next()?)?
+    };
+    let sum = d1 + r;
+    let want: u128 = if lt(max, &sum.to_string()) {
+        max.parse().ok()?
+    } else {
+        sum
+    };
+    if want.to_string().len() > 26 {
+        return None;
+    }
+    let sk = format!("bal:{t}:{s}:");
+    let first = |l: &str, k: &str, empty: &'static str| -> Option<String> {
+        if l.is_empty() {
+            return Some(empty.to_string());
+        }
+        Some(l.strip_prefix(k)?.split(':').next()?.to_string())
+    };
+    let ts = aa_num(&first(&w.ts0, &sk, "0")?)?;
+    let ts1 = aa_num(&first(&w.ts1, &sk, "0")?)?;
+    if ts1 >= ts {
+        return None;
+    }
+    let pd = first(&w.pxd, &format!("px:{d}:"), "")?;
+    let ps = first(&w.pxs, &format!("px:{s}:"), "")?;
+    let dd = first(&w.astd, &format!("ast:{d}:"), "0")?;
+    let ds = first(&w.asts, &format!("ast:{s}:"), "0")?;
+    if !dig(&dd) || !dig(&ds) || pd.len() > 19 || ps.len() > 19 {
+        return None;
+    }
+    let bad_px = |p: &str| !dig(p) || p == "0";
+    let bad_dec = |x: &str| x.len() > 2 || x.parse::<u32>().unwrap_or(99) > 18;
+    if bad_px(&pd) || bad_px(&ps) || bad_dec(&dd) || bad_dec(&ds) {
+        return Some((true, None));
+    }
+    let hints = purchase_hints(want, &pd, &dd, &ps, &ds, ts);
+    // None: the engine refuses a purchase that repays or seizes nothing.
+    let fraud = minuend_state::wide::purchase_amounts_wide(
+        want,
+        pd.parse().ok()?,
+        dd.parse().ok()?,
+        ps.parse().ok()?,
+        ds.parse().ok()?,
+        ts,
+    )
+    .is_none_or(|p| ts - ts1 != p.seized || r != p.repaid);
+    Some((fraud, hints))
+}
+
+/// The AA's hints: F with v × 10^(ds+2) mod ps, and (when F > have) the
+/// shrunk repayment floor(want × have / F) with its remainder.
+fn purchase_hints(
+    want: u128,
+    pd: &str,
+    dd: &str,
+    ps: &str,
+    ds: &str,
+    have: u128,
+) -> Option<LiqHints> {
+    use minuend_state::wide::U256;
+    let u = U256::from_u128;
+    let v0 = u(want)
+        .checked_mul(u(pd.parse().ok()?))?
+        .checked_div(U256::pow10(dd.parse::<u32>().ok()? + 2)?)?;
+    let v = v0.checked_mul(u(21))?.checked_div(u(20))?;
+    let (f, m1) = v
+        .checked_mul(U256::pow10(ds.parse::<u32>().ok()? + 2)?)?
+        .checked_div_rem(u(ps.parse().ok()?))?;
+    let (q2, m2) = if f > u(have) {
+        u(want).checked_mul(u(have))?.checked_div_rem(f)?
+    } else {
+        (U256::ZERO, U256::ZERO)
+    };
+    Some(LiqHints {
+        f: f.to_string(),
+        m1: m1.to_string(),
+        q2: q2.to_string(),
+        m2: m2.to_string(),
+    })
+}
+
+/// `liqv` as a fraud verdict.
+pub fn liq_value_is_fraud(op: &str, w: &LiqRows) -> Option<bool> {
+    liq_value(op, w).map(|(f, _)| f)
+}
+
 /// The balance rule a `liqx` / `liqp` / `liqs` claim applies.
 pub fn liq_bal_is_fraud(pred: &str, op: &str, w: &LiqRows) -> Option<bool> {
     match pred {
         "liqx" => liq_net_is_fraud(op, w),
         "liqp" => liq_pay_is_fraud(op, w),
         "liqs" => liq_seize_is_fraud(op, w),
+        "liqv" => liq_value_is_fraud(op, w),
         _ => None,
     }
 }
@@ -276,6 +399,15 @@ fn claim_rows(op: &str, pred: &str) -> Option<Vec<(&'static str, bool, String)>>
             ("cs0", true, b(c, s)),
             ("cs1", false, b(c, s)),
         ],
+        "liqv" => vec![
+            ("loan1", false, lk),
+            ("ts0", true, b(t, s)),
+            ("ts1", false, b(t, s)),
+            ("pxd", true, format!("px:{d}:")),
+            ("pxs", true, format!("px:{s}:")),
+            ("astd", true, format!("ast:{d}:")),
+            ("asts", true, format!("ast:{s}:")),
+        ],
         _ => return None,
     };
     v.extend(pool);
@@ -296,6 +428,20 @@ pub fn liq_claim(
     for (name, before, pfx) in claim_rows(op, pred)? {
         let leaves = if before { pre } else { post.as_slice() };
         data.insert(name.into(), row_leaf(leaves, &pfx)?.1);
+    }
+    if pred == "liqv" {
+        // Step 2 hints, 'q'-prefixed so trigger.data keeps them strings.
+        // A claim the AA would bounce still gets placeholders.
+        let w = liq_rows(op, pre, post)?;
+        let hs = liq_value(op, &w).and_then(|(_, h)| h).unwrap_or(LiqHints {
+            f: "0".into(),
+            m1: "0".into(),
+            q2: "0".into(),
+            m2: "0".into(),
+        });
+        for (k, v) in [("fq", hs.f), ("m1", hs.m1), ("q2", hs.q2), ("m2", hs.m2)] {
+            data.insert(k.into(), Value::String(format!("q{v}")));
+        }
     }
     Some(BuiltProof {
         pred: pred.into(),
@@ -320,6 +466,10 @@ pub fn liq_rows(op: &str, pre: &[String], post: &[String]) -> Option<LiqRows> {
         ts1: g(post, b(t, s))?,
         cs0: g(pre, b(c, s))?,
         cs1: g(post, b(c, s))?,
+        pxd: g(pre, format!("px:{d}:"))?,
+        pxs: g(pre, format!("px:{s}:"))?,
+        astd: g(pre, format!("ast:{d}:"))?,
+        asts: g(pre, format!("ast:{s}:"))?,
     })
 }
 
@@ -340,7 +490,7 @@ pub fn liq_proof(batch: &Batch, k: usize, op: &str, pre: &[String]) -> Option<Bu
         return liq_claim(batch, k, op, pre, "liq");
     }
     let w = liq_rows(op, pre, post)?;
-    ["liqx", "liqp", "liqs"]
+    ["liqx", "liqp", "liqs", "liqv"]
         .into_iter()
         .find(|p| liq_bal_is_fraud(p, op, &w) == Some(true))
         .and_then(|p| liq_claim(batch, k, op, pre, p))
@@ -448,5 +598,80 @@ mod tests {
         let mut x = w.clone();
         x.cd1 = format!("bal:{c}:0:101:0");
         assert_eq!(liq_pay_is_fraud(&op, &x), Some(true), "caller underpaid");
+    }
+
+    #[test]
+    fn purchase_value_follows_the_oracle_prices() {
+        let (c, t, m) = (a('1'), a('2'), a('9'));
+        // D = 0 (6 decimals, $1), S = 2 (8 decimals, $80): 350 of debt
+        // buys 367.5 USD = 4.59375 BTC.
+        let rows = |r: u128, d1: u128, have: u128, left: u128| LiqRows {
+            pool0: format!("pool:0:5:100000:1:1000000:{m}"),
+            pool1: format!("pool:0:{}:100000:1:1000000:{m}", 5 + r),
+            loan1: format!("loan:{t}:0:{d1}:12"),
+            ts0: format!("bal:{t}:2:{have}:0"),
+            ts1: format!("bal:{t}:2:{left}:0"),
+            pxd: "px:0:100000000".into(),
+            pxs: "px:2:8000000000".into(),
+            astd: "ast:0:6:10000".into(),
+            asts: "ast:2:8:8000".into(),
+            ..Default::default()
+        };
+        let op = format!("L:{c}:{t}:0:2:350000000");
+        let w = rows(350_000_000, 350_000_000, 1_000_000_000, 540_625_000);
+        let (f, h) = liq_value(&op, &w).unwrap();
+        assert!(!f);
+        let h = h.unwrap();
+        // v = 367500000; v × 10^10 / 8e9 = 459375000 exactly.
+        assert_eq!((h.f.as_str(), h.m1.as_str()), ("459375000", "0"));
+        assert_eq!((h.q2.as_str(), h.m2.as_str()), ("0", "0"));
+        // One more unit seized, or one less repaid: fraud.
+        assert_eq!(
+            liq_value_is_fraud(
+                &op,
+                &rows(350_000_000, 350_000_000, 1_000_000_000, 540_624_999)
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            liq_value_is_fraud(
+                &op,
+                &rows(349_999_999, 350_000_001, 1_000_000_000, 540_625_000)
+            ),
+            Some(true)
+        );
+        // Shrink: 1 BTC left covers floor(350e6 × 1e8 / 459375000) of debt.
+        let r = 350_000_000u128 * 100_000_000 / 459_375_000;
+        let w = rows(r, 700_000_000 - r, 100_000_000, 0);
+        let opm = format!("L:{c}:{t}:0:2:{}", u128::MAX);
+        let (f, h) = liq_value(&opm, &w).unwrap();
+        assert!(!f, "max above owed: want = d1 + r = 700e6");
+        assert_eq!(h.unwrap().f, "918750000");
+        let w = rows(r, 350_000_000 - r, 100_000_000, 0);
+        let (f, h) = liq_value(&op, &w).unwrap();
+        assert!(!f);
+        let h = h.unwrap();
+        assert_eq!(h.q2, r.to_string());
+        assert_eq!(
+            h.m2,
+            (350_000_000u128 * 100_000_000 % 459_375_000).to_string()
+        );
+        assert_eq!(
+            liq_value_is_fraud(&op, &rows(r + 1, 350_000_000 - r - 1, 100_000_000, 0)),
+            Some(true)
+        );
+        // No price, a zero price, 19 decimals: the engine refuses.
+        let mut x = rows(350_000_000, 350_000_000, 1_000_000_000, 540_625_000);
+        x.pxs = String::new();
+        assert_eq!(liq_value_is_fraud(&op, &x), Some(true));
+        x.pxs = "px:2:0".into();
+        assert_eq!(liq_value_is_fraud(&op, &x), Some(true));
+        x.pxs = "px:2:8000000000".into();
+        x.astd = "ast:0:19:10000".into();
+        assert_eq!(liq_value_is_fraud(&op, &x), Some(true));
+        // Out of range: bounce.
+        x.astd = "ast:0:6:10000".into();
+        x.pxs = format!("px:2:{}", "9".repeat(20));
+        assert_eq!(liq_value_is_fraud(&op, &x), None);
     }
 }

@@ -18,6 +18,7 @@ const constants = require(path.join(ocoreRoot, 'constants.js'));
 const SUBSTITUTIONS = {
 	PERP_ASSET_ID_HERE: 'n9y3VghJdrwhU4nWem6P78yNc2NVFywqMdFcaXGBTeE=',
 	ROLLUP_AA_HERE: 'MXMEKGN37H5QO2AWHT7XRG6LHJVVTAWU',
+	LIQV_AA_HERE: 'MXMEKGN37H5QO2AWHT7XRG6LHJVVTAWU',
 };
 
 // ocore logs every function it validates; keep the report readable.

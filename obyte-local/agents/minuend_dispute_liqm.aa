@@ -1,0 +1,347 @@
+{
+	// MINUEND purchase-value AA (minuend-v2) — step 2 of the H20 claim,
+	// child of minuend_dispute_risk.aa. Step 1 (minuend_dispute_liqv.aa,
+	// hardcoded here as LIQV_AA_HERE) proved the rows of an applied purchase
+	// L:{caller}:{target}:{D}:{S}:{max} and stored, under the challenger's
+	// address, want, r (repaid), have (the target's pre S), the post S
+	// (seized s = pre - post S), the prices pd/ps of D and S (or b_ = 1: a
+	// missing or zero price), the decimals ds of S, and the pre wit root
+	// with D. This AA proves the pre ast:{D}: row there (decimals dd; absent
+	// = 0); a price problem or decimals above 18 are refused by the engine,
+	// so an applied purchase with them is fraud without arithmetic.
+	//
+	// The engine (crates/minuend-state/src/wide.rs):
+	//   v0 = floor(want x pd / 10^(dd+2)), v = floor(v0 x 21 / 20),
+	//   F = floor(v x 10^(ds+2) / ps);
+	//   F <= have: seized F, repaid want; else seized have, repaid
+	//   floor(want x have / F); a purchase that seizes or repays 0 is
+	//   refused.
+	// v is computed here exactly (7-digit chunks, straight-line). F and the
+	// shrunk repayment come as hints checked by multiplication with their
+	// remainders: v x 10^(ds+2) == fq x ps + m1 with m1 < ps, and (when F >
+	// have) want x have == q2 x F + m2 with m2 < F. Fraud when (s, r) !=
+	// (seized, repaid) or either is 0; a wrong hint bounces.
+	//
+	// A proven predicate sends {verdict:'fraud', rollup, height, challenger}
+	// with 20000 bytes to the risk AA named in the trigger
+	// (trigger.data.risk), which hardcodes THIS address (RISK_LIQM_AA_HERE)
+	// and forwards the verdict to the rollup.
+	//
+	// Challenge step 2: {pred:'liqm', risk, astd (pre ast:{D}: row), fq, m1,
+	// q2, m2 ('q'-prefixed decimals)} payment 30000, from the address that
+	// sent step 1, while the height is still challengeable with the same
+	// trace root. Mirror and claims: crates/minuend-watch/src/prove_liq.rs
+	// (liq_value).
+	//
+	// The getters between the 'shared risk getters' markers are identical in
+	// every risk AA (see minuend_dispute_risk.aa for the number and row
+	// conventions).
+	bounce_fees: { base: 10000 },
+	getters: "{
+		// ---- shared risk getters (identical in every minuend_dispute_* risk AA) ----
+		// A non-object proof fails is_valid_merkle_proof (a serialized
+		// string proof errors on .root): either way the trigger bounces.
+		$in = ($l, $p, $root) => is_valid_merkle_proof($l, $p) AND $p.root == $root;
+		// Shared challenge header: rollup, live height, committed roots,
+		// the op at k, the pre wit anchor and the post wit at k.
+		$head = ($d) => {
+			$rollup = $d.rollup;
+			if (!is_valid_address($rollup))
+				bounce('bad rollup');
+			$h = $d.height;
+			$n = var[$rollup]['unit_count_' || $h];
+			if (!$h OR !$n) bounce('no height');
+			if (var[$rollup]['frozen_' || $h] OR timestamp >= (var[$rollup]['submitted_at_' || $h] otherwise 0) + 3600)
+				bounce('challenge not possible');
+			if ($d.trace_root != var[$rollup]['trace_root_' || $h] OR $d.ops_root != var[$rollup]['ops_root_' || $h])
+				bounce('stale roots');
+			$k = $d.k;
+			if (!is_integer($k) OR $k < 0 OR $k >= $n) bounce('bad k');
+			if (!$in($d.op, $d.ops_proof, $d.ops_root) OR $d.ops_proof.index != $k) bounce('bad ops proof');
+			$pre_wit = $d.pre_wit;
+			if ($k == 0){
+				if ($h == 1){
+					if ($pre_wit != 'Po7aI+x/a1DSeFdfbfqqhk2gBLAMUsPTajl5UCxj7bU=') bounce('bad pre wit');
+				} else {
+					if ($pre_wit != var[$rollup]['wit_root_' || ($h - 1)]) bounce('bad pre wit');
+				}
+			} else {
+				if (!$in($pre_wit, $d.pre_proof, $d.trace_root) OR $d.pre_proof.index != $k - 1) bounce('bad pre proof');
+			}
+			if (!$in($d.post_wit, $d.post_proof, $d.trace_root) OR $d.post_proof.index != $k) bounce('bad post proof');
+		};
+		// Row $pfx in tree $root: the proven member leaf, '' for a proven
+		// absence (adjacent pair around the prefix), false otherwise.
+		$get = ($o, $pfx, $root) => {
+			if (typeof($o) != 'object') return false;
+			$m = $o.leaf;
+			$r = $m ? $m : $o.right;
+			$rp = $m ? $o.proof : $o.right_proof;
+			if (!$in($r, $rp, $root)) return false;
+			if ($m) return starts_with($m, $pfx) ? $m : false;
+			return ($in($o.left, $o.left_proof, $root) AND $rp.index == $o.left_proof.index + 1
+				AND $o.left < $pfx AND $pfx < $r AND !starts_with($r, $pfx)) ? '' : false;
+		};
+		// First field after the prefix ('0' for an absent row).
+		$fld = ($l, $pfx) => {
+			if ($l == '') return '0';
+			$t = substring($l, length($pfx));
+			$i = index_of($t, ':');
+			return $i < 0 ? $t : substring($t, 0, $i);
+		};
+		// Exact decimal-string math (non-negative integers, <= 26 digits).
+		// $dig: canonical decimal of any length ($lt compares those);
+		// $num: one $add/$sub may take (<= 26 digits).
+		$dig = ($s) => typeof($s) == 'string' AND length($s) >= 1
+			AND ($s == '0' OR !starts_with($s, '0')) AND has_only($s, '0-9');
+		$num = ($s) => $dig($s) AND length($s) <= 26;
+		$hi = ($a) => length($a) > 13 ? 0 + substring($a, 0, length($a) - 13) : 0;
+		$lo = ($a) => 0 + substring($a, length($a) > 13 ? length($a) - 13 : 0);
+		$fmt = ($x, $y) => {
+			$p = '0000000000000' || $y;
+			return $x > 0 ? $x || substring($p, length($p) - 13) : $y || '';
+		};
+		$add = ($a, $b) => {
+			$l = $lo($a) + $lo($b);
+			$c = $l >= 10000000000000 ? 1 : 0;
+			return $fmt($hi($a) + $hi($b) + $c, $l - $c * 10000000000000);
+		};
+		// $a >= $b required ($lt first).
+		$sub = ($a, $b) => {
+			$l = $lo($a) - $lo($b);
+			$c = $l < 0 ? 1 : 0;
+			return $fmt($hi($a) - $hi($b) - $c, $l + $c * 10000000000000);
+		};
+		$lt = ($a, $b) => length($a) < length($b) OR (length($a) == length($b) AND $a < $b);
+		// Fields as strings: split(), array elements and trigger.data turn
+		// numeric-looking text into 15-digit numbers (a 20-digit balance
+		// comes back rounded), so big values are cut out of leaves and
+		// descriptors with index_of/substring. $f0: the first field;
+		// $cut: everything after the first ':'.
+		$f0 = ($s) => {
+			$i = index_of($s, ':');
+			return $i < 0 ? $s : substring($s, 0, $i);
+		};
+		$cut = ($s) => {
+			$i = index_of($s, ':');
+			return $i < 0 ? '' : substring($s, $i + 1);
+		};
+		// ---- end shared risk getters ----
+		// A 'q'-prefixed hint of at most $n digits ('' when malformed).
+		$hint = ($v, $n) => {
+			if (typeof($v) != 'string' OR !starts_with($v, 'q')) return '';
+			$s = substring($v, 1);
+			return ($dig($s) AND length($s) <= $n) ? $s : '';
+		};
+	}",
+	messages: {
+		cases: [
+			{
+				// Mirror: prove_liq.rs liq_value.
+				if: "{trigger.data.pred == 'liqm'}",
+				init: "{
+					if (!is_valid_address(trigger.data.risk)) bounce('bad risk');
+					$c = trigger.address;
+					$V = 'LIQV_AA_HERE';
+					$rollup = var[$V]['r_' || $c];
+					$h = var[$V]['h_' || $c];
+					if (!$rollup) bounce('no claim');
+					if (var[$rollup]['frozen_' || $h] OR timestamp >= (var[$rollup]['submitted_at_' || $h] otherwise 0) + 3600)
+						bounce('challenge not possible');
+					if (var[$rollup]['trace_root_' || $h] != var[$V]['t_' || $c]) bounce('stale roots');
+					$want = var[$V]['w_' || $c];
+					$r = var[$V]['p_' || $c];
+					$ts = var[$V]['ts_' || $c];
+					$s = $sub($ts, var[$V]['s_' || $c]);
+					$pd = var[$V]['pd_' || $c];
+					$ps = var[$V]['ps_' || $c];
+					// The pre ast:{D}: row (absent: 0 decimals).
+					$ad = 'ast:' || var[$V]['d_' || $c] || ':';
+					$A0 = $get(trigger.data.astd, $ad, var[$V]['wp_' || $c]);
+					if (typeof($A0) == 'boolean') bounce('bad leaf proof');
+					$dd = $fld($A0, $ad);
+					$ds = var[$V]['ds_' || $c];
+					if (!$dig($dd)) bounce('out of range');
+					// More than 18 decimals: the engine refuses the purchase.
+					if (var[$V]['b_' || $c] != 1 AND length($dd) <= 2 AND length($ds) <= 2 AND 0 + $dd <= 18 AND 0 + $ds <= 18){
+						$fq = $hint(trigger.data.fq, 70);
+						$m1 = $hint(trigger.data.m1, 21);
+						$q2 = $hint(trigger.data.q2, 28);
+						$m2 = $hint(trigger.data.m2, 56);
+						// Numbers as zero-padded strings cut into 7-digit chunks
+						// (low first); every column sum stays below 1e15. P = want x
+						// pd (49 digits); v0 = P without dd+2 digits; v = v0 +
+						// floor(v0 / 20) by long division; N = v x 10^(ds+2) (91);
+						// M = fq x ps + m1 must equal N; Y = want x have (56) must
+						// equal X = q2 x F + m2 (84; F's low 8 chunks, so q2 > 0
+						// needs F < 10^56).
+						$Z = '0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000';
+						$wp = substring($Z, 0, 28 - length($want)) || $want;
+						$wa0 = 0 + substring($wp, 21, 7);
+						$wa1 = 0 + substring($wp, 14, 7);
+						$wa2 = 0 + substring($wp, 7, 7);
+						$wa3 = 0 + substring($wp, 0, 7);
+						$pp = substring($Z, 0, 21 - length($pd)) || $pd;
+						$pa0 = 0 + substring($pp, 14, 7);
+						$pa1 = 0 + substring($pp, 7, 7);
+						$pa2 = 0 + substring($pp, 0, 7);
+						$Pu0 = $wa0 * $pa0;
+						$Pu1 = $wa0 * $pa1 + $wa1 * $pa0 + floor($Pu0 / 10000000);
+						$Pu2 = $wa0 * $pa2 + $wa1 * $pa1 + $wa2 * $pa0 + floor($Pu1 / 10000000);
+						$Pu3 = $wa1 * $pa2 + $wa2 * $pa1 + $wa3 * $pa0 + floor($Pu2 / 10000000);
+						$Pu4 = $wa2 * $pa2 + $wa3 * $pa1 + floor($Pu3 / 10000000);
+						$Pu5 = $wa3 * $pa2 + floor($Pu4 / 10000000);
+						$Pu6 = floor($Pu5 / 10000000);
+						$P = substring(($Pu6 + 10000000) || '', 1) || substring((($Pu5 % 10000000) + 10000000) || '', 1) || substring((($Pu4 % 10000000) + 10000000) || '', 1) || substring((($Pu3 % 10000000) + 10000000) || '', 1) || substring((($Pu2 % 10000000) + 10000000) || '', 1) || substring((($Pu1 % 10000000) + 10000000) || '', 1) || substring((($Pu0 % 10000000) + 10000000) || '', 1);
+						$cn = 0 + $dd + 2;
+						$v0 = substring($Z, 0, $cn) || substring($P, 0, 49 - $cn);
+						$va0 = 0 + substring($v0, 42, 7);
+						$va1 = 0 + substring($v0, 35, 7);
+						$va2 = 0 + substring($v0, 28, 7);
+						$va3 = 0 + substring($v0, 21, 7);
+						$va4 = 0 + substring($v0, 14, 7);
+						$va5 = 0 + substring($v0, 7, 7);
+						$va6 = 0 + substring($v0, 0, 7);
+						$e6 = $va6;
+						$d6 = floor($e6 / 20);
+						$e5 = ($e6 % 20) * 10000000 + $va5;
+						$d5 = floor($e5 / 20);
+						$e4 = ($e5 % 20) * 10000000 + $va4;
+						$d4 = floor($e4 / 20);
+						$e3 = ($e4 % 20) * 10000000 + $va3;
+						$d3 = floor($e3 / 20);
+						$e2 = ($e3 % 20) * 10000000 + $va2;
+						$d2 = floor($e2 / 20);
+						$e1 = ($e2 % 20) * 10000000 + $va1;
+						$d1 = floor($e1 / 20);
+						$e0 = ($e1 % 20) * 10000000 + $va0;
+						$d0 = floor($e0 / 20);
+						$s0 = $va0 + $d0;
+						$s1 = $va1 + $d1 + floor($s0 / 10000000);
+						$s2 = $va2 + $d2 + floor($s1 / 10000000);
+						$s3 = $va3 + $d3 + floor($s2 / 10000000);
+						$s4 = $va4 + $d4 + floor($s3 / 10000000);
+						$s5 = $va5 + $d5 + floor($s4 / 10000000);
+						$s6 = $va6 + $d6 + floor($s5 / 10000000);
+						$v = substring((($s6 % 10000000) + 10000000) || '', 1) || substring((($s5 % 10000000) + 10000000) || '', 1) || substring((($s4 % 10000000) + 10000000) || '', 1) || substring((($s3 % 10000000) + 10000000) || '', 1) || substring((($s2 % 10000000) + 10000000) || '', 1) || substring((($s1 % 10000000) + 10000000) || '', 1) || substring((($s0 % 10000000) + 10000000) || '', 1);
+						$c2 = 0 + $ds + 2;
+						$N = substring($Z, 0, 42 - $c2) || $v || substring($Z, 0, $c2);
+						$fp = substring($Z, 0, 70 - length($fq)) || $fq;
+						$fa0 = 0 + substring($fp, 63, 7);
+						$fa1 = 0 + substring($fp, 56, 7);
+						$fa2 = 0 + substring($fp, 49, 7);
+						$fa3 = 0 + substring($fp, 42, 7);
+						$fa4 = 0 + substring($fp, 35, 7);
+						$fa5 = 0 + substring($fp, 28, 7);
+						$fa6 = 0 + substring($fp, 21, 7);
+						$fa7 = 0 + substring($fp, 14, 7);
+						$fa8 = 0 + substring($fp, 7, 7);
+						$fa9 = 0 + substring($fp, 0, 7);
+						$psp = substring($Z, 0, 21 - length($ps)) || $ps;
+						$sb0 = 0 + substring($psp, 14, 7);
+						$sb1 = 0 + substring($psp, 7, 7);
+						$sb2 = 0 + substring($psp, 0, 7);
+						$mp = substring($Z, 0, 21 - length($m1)) || $m1;
+						$ma0 = 0 + substring($mp, 14, 7);
+						$ma1 = 0 + substring($mp, 7, 7);
+						$ma2 = 0 + substring($mp, 0, 7);
+						$Mu0 = $fa0 * $sb0 + $ma0;
+						$Mu1 = $fa0 * $sb1 + $fa1 * $sb0 + floor($Mu0 / 10000000) + $ma1;
+						$Mu2 = $fa0 * $sb2 + $fa1 * $sb1 + $fa2 * $sb0 + floor($Mu1 / 10000000) + $ma2;
+						$Mu3 = $fa1 * $sb2 + $fa2 * $sb1 + $fa3 * $sb0 + floor($Mu2 / 10000000);
+						$Mu4 = $fa2 * $sb2 + $fa3 * $sb1 + $fa4 * $sb0 + floor($Mu3 / 10000000);
+						$Mu5 = $fa3 * $sb2 + $fa4 * $sb1 + $fa5 * $sb0 + floor($Mu4 / 10000000);
+						$Mu6 = $fa4 * $sb2 + $fa5 * $sb1 + $fa6 * $sb0 + floor($Mu5 / 10000000);
+						$Mu7 = $fa5 * $sb2 + $fa6 * $sb1 + $fa7 * $sb0 + floor($Mu6 / 10000000);
+						$Mu8 = $fa6 * $sb2 + $fa7 * $sb1 + $fa8 * $sb0 + floor($Mu7 / 10000000);
+						$Mu9 = $fa7 * $sb2 + $fa8 * $sb1 + $fa9 * $sb0 + floor($Mu8 / 10000000);
+						$Mu10 = $fa8 * $sb2 + $fa9 * $sb1 + floor($Mu9 / 10000000);
+						$Mu11 = $fa9 * $sb2 + floor($Mu10 / 10000000);
+						$Mu12 = floor($Mu11 / 10000000);
+						$M = substring(($Mu12 + 10000000) || '', 1) || substring((($Mu11 % 10000000) + 10000000) || '', 1) || substring((($Mu10 % 10000000) + 10000000) || '', 1) || substring((($Mu9 % 10000000) + 10000000) || '', 1) || substring((($Mu8 % 10000000) + 10000000) || '', 1) || substring((($Mu7 % 10000000) + 10000000) || '', 1) || substring((($Mu6 % 10000000) + 10000000) || '', 1) || substring((($Mu5 % 10000000) + 10000000) || '', 1) || substring((($Mu4 % 10000000) + 10000000) || '', 1) || substring((($Mu3 % 10000000) + 10000000) || '', 1) || substring((($Mu2 % 10000000) + 10000000) || '', 1) || substring((($Mu1 % 10000000) + 10000000) || '', 1) || substring((($Mu0 % 10000000) + 10000000) || '', 1);
+						$fok = $M == $N AND $mp < $psp;
+						$tp = substring($Z, 0, 28 - length($ts)) || $ts;
+						$ta0 = 0 + substring($tp, 21, 7);
+						$ta1 = 0 + substring($tp, 14, 7);
+						$ta2 = 0 + substring($tp, 7, 7);
+						$ta3 = 0 + substring($tp, 0, 7);
+						$Yu0 = $wa0 * $ta0;
+						$Yu1 = $wa0 * $ta1 + $wa1 * $ta0 + floor($Yu0 / 10000000);
+						$Yu2 = $wa0 * $ta2 + $wa1 * $ta1 + $wa2 * $ta0 + floor($Yu1 / 10000000);
+						$Yu3 = $wa0 * $ta3 + $wa1 * $ta2 + $wa2 * $ta1 + $wa3 * $ta0 + floor($Yu2 / 10000000);
+						$Yu4 = $wa1 * $ta3 + $wa2 * $ta2 + $wa3 * $ta1 + floor($Yu3 / 10000000);
+						$Yu5 = $wa2 * $ta3 + $wa3 * $ta2 + floor($Yu4 / 10000000);
+						$Yu6 = $wa3 * $ta3 + floor($Yu5 / 10000000);
+						$Yu7 = floor($Yu6 / 10000000);
+						$Y = substring(($Yu7 + 10000000) || '', 1) || substring((($Yu6 % 10000000) + 10000000) || '', 1) || substring((($Yu5 % 10000000) + 10000000) || '', 1) || substring((($Yu4 % 10000000) + 10000000) || '', 1) || substring((($Yu3 % 10000000) + 10000000) || '', 1) || substring((($Yu2 % 10000000) + 10000000) || '', 1) || substring((($Yu1 % 10000000) + 10000000) || '', 1) || substring((($Yu0 % 10000000) + 10000000) || '', 1);
+						$qp = substring($Z, 0, 28 - length($q2)) || $q2;
+						$qa0 = 0 + substring($qp, 21, 7);
+						$qa1 = 0 + substring($qp, 14, 7);
+						$qa2 = 0 + substring($qp, 7, 7);
+						$qa3 = 0 + substring($qp, 0, 7);
+						$np = substring($Z, 0, 56 - length($m2)) || $m2;
+						$na0 = 0 + substring($np, 49, 7);
+						$na1 = 0 + substring($np, 42, 7);
+						$na2 = 0 + substring($np, 35, 7);
+						$na3 = 0 + substring($np, 28, 7);
+						$na4 = 0 + substring($np, 21, 7);
+						$na5 = 0 + substring($np, 14, 7);
+						$na6 = 0 + substring($np, 7, 7);
+						$na7 = 0 + substring($np, 0, 7);
+						$Xu0 = $qa0 * $fa0 + $na0;
+						$Xu1 = $qa0 * $fa1 + $qa1 * $fa0 + floor($Xu0 / 10000000) + $na1;
+						$Xu2 = $qa0 * $fa2 + $qa1 * $fa1 + $qa2 * $fa0 + floor($Xu1 / 10000000) + $na2;
+						$Xu3 = $qa0 * $fa3 + $qa1 * $fa2 + $qa2 * $fa1 + $qa3 * $fa0 + floor($Xu2 / 10000000) + $na3;
+						$Xu4 = $qa0 * $fa4 + $qa1 * $fa3 + $qa2 * $fa2 + $qa3 * $fa1 + floor($Xu3 / 10000000) + $na4;
+						$Xu5 = $qa0 * $fa5 + $qa1 * $fa4 + $qa2 * $fa3 + $qa3 * $fa2 + floor($Xu4 / 10000000) + $na5;
+						$Xu6 = $qa0 * $fa6 + $qa1 * $fa5 + $qa2 * $fa4 + $qa3 * $fa3 + floor($Xu5 / 10000000) + $na6;
+						$Xu7 = $qa0 * $fa7 + $qa1 * $fa6 + $qa2 * $fa5 + $qa3 * $fa4 + floor($Xu6 / 10000000) + $na7;
+						$Xu8 = $qa1 * $fa7 + $qa2 * $fa6 + $qa3 * $fa5 + floor($Xu7 / 10000000);
+						$Xu9 = $qa2 * $fa7 + $qa3 * $fa6 + floor($Xu8 / 10000000);
+						$Xu10 = $qa3 * $fa7 + floor($Xu9 / 10000000);
+						$Xu11 = floor($Xu10 / 10000000);
+						$X = substring(($Xu11 + 10000000) || '', 1) || substring((($Xu10 % 10000000) + 10000000) || '', 1) || substring((($Xu9 % 10000000) + 10000000) || '', 1) || substring((($Xu8 % 10000000) + 10000000) || '', 1) || substring((($Xu7 % 10000000) + 10000000) || '', 1) || substring((($Xu6 % 10000000) + 10000000) || '', 1) || substring((($Xu5 % 10000000) + 10000000) || '', 1) || substring((($Xu4 % 10000000) + 10000000) || '', 1) || substring((($Xu3 % 10000000) + 10000000) || '', 1) || substring((($Xu2 % 10000000) + 10000000) || '', 1) || substring((($Xu1 % 10000000) + 10000000) || '', 1) || substring((($Xu0 % 10000000) + 10000000) || '', 1);
+						$rok = ('0000000000000000000000000000' || $Y) == $X AND ('00000000000000' || $np) < $fp AND ($q2 == '0' OR substring($fp, 0, 14) == '00000000000000');
+						if ($fq == '' OR $m1 == '' OR !$fok) bounce('bad hint F');
+						// F <= have: seized F, repaid want; else seized have,
+						// repaid q2 (checked against its remainder).
+						$shr = $lt($ts, $fq);
+						if ($shr AND ($q2 == '' OR $m2 == '' OR !$rok)) bounce('bad hint r');
+						if ($fq != '0' AND ($shr ? ($q2 != '0' AND $s == $ts AND $r == $q2) : ($s == $fq AND $r == $want)))
+							bounce('no fraud');
+					}
+					if (trigger.output[[asset=base]] < 30000) bounce('need fee');
+				}",
+				messages: [
+					{
+						app: "payment",
+						payload: {
+							asset: "base",
+							outputs: [
+								{
+									address: "{trigger.data.risk}",
+									amount: 20000
+								}
+							]
+						}
+					},
+					{
+						app: "data",
+						payload: {
+							verdict: "fraud",
+							rollup: "{$rollup}",
+							height: "{$h}",
+							challenger: "{trigger.address}"
+						}
+					},
+					{
+						app: "state",
+						state: "{
+							var['fraud_' || $h] = trigger.address;
+						}"
+					}
+				]
+			}
+		]
+	}
+}

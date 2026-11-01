@@ -10,7 +10,8 @@
 	// grow by exactly what the target's S lost, or r != max with the loan
 	// still open and the target's S not emptied (the repayment only shrinks
 	// to what the collateral covers). How many S units the oracle prices
-	// give, and whether the target was liquidatable, are not judged here.
+	// give is minuend_dispute_liqv.aa (H20); whether the target was
+	// liquidatable is the health walk (H18).
 	//
 	// A proven predicate sends {verdict:'fraud', rollup, height,
 	// challenger} with 20000 bytes to the risk AA named in the trigger

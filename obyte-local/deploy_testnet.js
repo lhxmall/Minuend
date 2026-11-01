@@ -87,7 +87,7 @@ async function main() {
     dispute_risk_aa_address: addr.risk,
     vault_aa_address: addr.vault,
     ...Object.fromEntries(
-      ["supply", "borrow", "repay", "lpin", "lpout", "venue", "vpost", "vpos", "frame", "fend", "eval", "eint", "pflow", "pfchain", "pfsum", "liq", "liqx", "liqp", "liqs", "bond", "health", "hbal", "hloan"].map((n) => [`dispute_${n}_aa_address`, addr[n]])
+      ["supply", "borrow", "repay", "lpin", "lpout", "venue", "vpost", "vpos", "frame", "fend", "eval", "eint", "pflow", "pfchain", "pfsum", "liq", "liqx", "liqp", "liqs", "bond", "liqv", "liqm", "health", "hbal", "hloan"].map((n) => [`dispute_${n}_aa_address`, addr[n]])
     ),
     perp_asset_id: PERP_ASSET_ID,
     challenge_secs: 3600,

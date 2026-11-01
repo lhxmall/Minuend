@@ -10,7 +10,9 @@
 //   eval, eint, pflow, pfchain,
 //   pfsum, liq, liqx, liqp, liqs,
 //   bond                            (risk children)
-//   risk                            <- the twenty children above + health
+//   liqv                            (H20 purchase-value rows, step 1)
+//   liqm                            <- liqv (step 2, a risk child)
+//   risk                            <- the twenty-one children above + health
 //   dispute                         (first dispute AA, no addresses)
 //   rollup                          <- dispute (slot 1), risk (slot 2)
 //   vault                           <- rollup, PERP asset id
@@ -19,7 +21,7 @@
 // {bind:1, rollup} (rollup vars dispute_aa / dispute2_aa). The risk
 // children and the health row AAs need no bind: the risk AA and the
 // health AA accept verdicts / row reports only from the addresses they
-// hardcode.
+// hardcode (liqm reads the claims liqv stored, by its hardcoded address).
 //
 //   node aa_plan.js --check [PERP_ASSET_ID]   # resolve and print the plan
 
@@ -51,6 +53,8 @@ const PLAN = [
   ["liqp", "minuend_dispute_liqp.aa", {}],
   ["liqs", "minuend_dispute_liqs.aa", {}],
   ["bond", "minuend_dispute_bond.aa", {}],
+  ["liqv", "minuend_dispute_liqv.aa", {}],
+  ["liqm", "minuend_dispute_liqm.aa", { LIQV_AA_HERE: "liqv" }],
   ["risk", "minuend_dispute_risk.aa", {
     RISK_SUPPLY_AA_HERE: "supply",
     RISK_BORROW_AA_HERE: "borrow",
@@ -73,6 +77,7 @@ const PLAN = [
     RISK_LIQP_AA_HERE: "liqp",
     RISK_LIQS_AA_HERE: "liqs",
     RISK_BOND_AA_HERE: "bond",
+    RISK_LIQM_AA_HERE: "liqm",
   }],
   ["dispute", "minuend_dispute.aa", {}],
   ["rollup", "minuend_rollup.aa", { DISPUTE_AA_HERE: "dispute", DISPUTE2_AA_HERE: "risk" }],

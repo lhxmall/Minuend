@@ -25,6 +25,7 @@ use serde_json::{json, Map, Value};
 pub const RISK_PREDS: &[&str] = &[
     "transfer", "supply", "borrow", "repay", "lpin", "lpout", "venue", "vpost", "vpos", "frame",
     "fend", "eval", "eint", "pflow", "pfchain", "pfsum", "liq", "liqx", "liqp", "liqs", "bond",
+    "liqv",
 ];
 
 /// Every risk dispute AA (the risk AA and its children).
@@ -53,6 +54,8 @@ pub const RISK_AA_FILES: &[&str] = &[
     "minuend_dispute_liqp.aa",
     "minuend_dispute_liqs.aa",
     "minuend_dispute_bond.aa",
+    "minuend_dispute_liqv.aa",
+    "minuend_dispute_liqm.aa",
 ];
 
 /// The AAs that also share the chunk-math getters (lending and the

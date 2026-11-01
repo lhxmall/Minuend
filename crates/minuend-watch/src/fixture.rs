@@ -2060,7 +2060,7 @@ fn liq_scenarios_on(c: Chain, tag: &str) -> Vec<Scenario> {
         let preds: &[&str] = if tag == "netting" {
             &["liq", "liqx", "liqp"]
         } else {
-            &["liq", "liqp", "liqs"]
+            &["liq", "liqp", "liqs", "liqv"]
         };
         for pred in preds {
             out.push(Scenario::new(
@@ -2156,6 +2156,91 @@ fn liq_scenarios_on(c: Chain, tag: &str) -> Vec<Scenario> {
             assert_eq!(p.pred, pred, "{name}");
             out.push(Scenario::new(&name, &liar, p, true));
         }
+        if tag == "purchase" {
+            // H20: one more PERP moves from al to bob. The transfer adds up
+            // (liqs bounces) but 105 PERP is what 100 of debt buys at $1
+            // with the 5% bonus, so only the price check sees it.
+            let name = format!("H20 {tag}: one more PERP seized than the price gives");
+            let liar = bump_row(&b, k, &format!("bal:{tg}:{s}:"), 0, -1);
+            let liar = bump_row(&liar, k, &format!("bal:{cl}:{s}:"), 0, 1);
+            assert!(minuend_settle::frame::op_violation(
+                &op,
+                &liar.leaf_trace[k - 1],
+                &liar.leaf_trace[k]
+            )
+            .is_none());
+            let w = crate::prove_liq::liq_rows(&op, &pre, &liar.leaf_trace[k]).unwrap();
+            assert_eq!(crate::prove_liq::liq_seize_is_fraud(&op, &w), Some(false));
+            let p = liq_proof(&liar, k, &op, &pre).expect(&name);
+            assert_eq!(p.pred, "liqv", "{name}");
+            out.push(Scenario::new(&name, &liar, p, true));
+            out.extend(liq_shrink_scenarios(&b, k, &op));
+        }
+    }
+    out
+}
+
+/// H20 shrink: al's pre PERP is cut to half of the F units the debt buys,
+/// so the engine takes all of it and repays floor(want × have / F) (the
+/// pool cash grows by that and the loan keeps the rest, so want is
+/// unchanged). That step bounces; one more repaid (cash + 1, loan − 1) is
+/// the verdict, which only the remainder-checked q2 hint sees.
+fn liq_shrink_scenarios(b: &Batch, k: usize, op: &str) -> Vec<Scenario> {
+    use crate::prove_liq::{liq_claim, liq_rows, liq_value};
+    let (_, tg, d, s, max) = crate::prove_liq::liq_fields(op).unwrap();
+    let max: u128 = max.parse().unwrap();
+    let first = |leaves: &[String], key: &str| -> u128 {
+        let l = minuend_settle::frame::row_of(leaves, key);
+        l[key.len()..].split(':').next().unwrap().parse().unwrap()
+    };
+    let set = |liar: &mut Batch, i: usize, key: &str, v: u128| {
+        let l = minuend_settle::frame::row_of(&liar.leaf_trace[i], key).to_string();
+        let mut f: Vec<String> = l[key.len()..].split(':').map(String::from).collect();
+        f[0] = v.to_string();
+        tamper_leaf(liar, i, key, format!("{key}{}", f.join(":")));
+    };
+    let (tk, pk, lk) = (
+        format!("bal:{tg}:{s}:"),
+        format!("pool:{d}:"),
+        format!("loan:{tg}:{d}:"),
+    );
+    let (pre, post) = (&b.leaf_trace[k - 1], &b.leaf_trace[k]);
+    let w = liq_rows(op, pre, post).unwrap();
+    let f: u128 = liq_value(op, &w).unwrap().1.unwrap().f.parse().unwrap();
+    let cash0 = first(pre, &pk);
+    let r = first(post, &pk) - cash0;
+    let d1 = first(post, &lk);
+    let want = max.min(d1 + r);
+    let have = f / 2;
+    let rq = want * have / f;
+    assert!(rq > 0 && rq < r, "a real shrink");
+    let mut out = Vec::new();
+    for (name, extra, verdict) in [
+        // The verdict first: it frees its height for the honest batch (the
+        // E2E stays under 50 heights).
+        (
+            "H20 purchase shrink: one more repaid than the collateral covers",
+            1,
+            true,
+        ),
+        (
+            "H20 honest purchase shrink: al holds half the price",
+            0,
+            false,
+        ),
+    ] {
+        let mut liar = b.clone();
+        set(&mut liar, k - 1, &tk, have);
+        set(&mut liar, k, &tk, 0);
+        set(&mut liar, k, &pk, cash0 + rq + extra);
+        set(&mut liar, k, &lk, d1 + r - rq - extra);
+        let lpre = liar.leaf_trace[k - 1].clone();
+        let w = liq_rows(op, &lpre, &liar.leaf_trace[k]).unwrap();
+        let (fraud, hs) = liq_value(op, &w).unwrap();
+        assert_eq!(fraud, verdict, "{name}");
+        assert_eq!(hs.unwrap().q2, rq.to_string(), "{name}");
+        let p = liq_claim(&liar, k, op, &lpre, "liqv").unwrap();
+        out.push(Scenario::new(name, &liar, p, verdict));
     }
     out
 }
@@ -2900,6 +2985,14 @@ fn member(l: &Value, p: &Value, root: &str) -> Option<(String, Proof)> {
 
 /// Mirror of the AA `$get` getter: the proven member leaf, or "" for a
 /// proven absence.
+/// First field after `key` of a row (`"0"` when absent).
+fn row_first(l: &str, key: &str) -> String {
+    l.strip_prefix(key)
+        .and_then(|r| r.split(':').next())
+        .unwrap_or("0")
+        .to_string()
+}
+
 pub fn aa_get(o: &Value, pfx: &str, root: &str) -> Option<String> {
     if o.get("leaf").is_some() {
         let (l, _) = member(&o["leaf"], &o["proof"], root)?;
@@ -3443,7 +3536,7 @@ pub fn aa_verdict_at(pred: &str, d: &Value, h: u64) -> Option<bool> {
                 )
             }
         }
-        "liq" | "liqx" | "liqp" | "liqs" => {
+        "liq" | "liqx" | "liqp" | "liqs" | "liqv" => {
             let op = d["op"].as_str()?;
             let (c, t, x, s, _) = crate::prove_liq::liq_fields(op)?;
             let (w0, w1) = (d["pre_wit"].as_str()?, d["post_wit"].as_str()?);
@@ -3481,7 +3574,32 @@ pub fn aa_verdict_at(pred: &str, d: &Value, h: u64) -> Option<bool> {
                 ts1: opt("ts1", b(t, s), w1)?,
                 cs0: opt("cs0", b(c, s), w0)?,
                 cs1: opt("cs1", b(c, s), w1)?,
+                pxd: opt("pxd", format!("px:{x}:"), w0)?,
+                pxs: opt("pxs", format!("px:{s}:"), w0)?,
+                astd: opt("astd", format!("ast:{x}:"), w0)?,
+                asts: opt("asts", format!("ast:{s}:"), w0)?,
             };
+            if pred == "liqv" {
+                // Step 2 (minuend_dispute_liqm.aa) bounces a claim whose
+                // hints are not the exact quotients and remainders; q2/m2
+                // only count when F > have.
+                let (fraud, hints) = crate::prove_liq::liq_value(op, &w)?;
+                if let Some(hs) = hints {
+                    let q = |n: &str| {
+                        d[n].as_str()
+                            .and_then(|v| v.strip_prefix('q'))
+                            .map(String::from)
+                    };
+                    if q("fq")? != hs.f || q("m1")? != hs.m1 {
+                        return None;
+                    }
+                    let shrink = crate::prove_risk::lt(&row_first(&w.ts0, &b(t, s)), &hs.f);
+                    if shrink && (q("q2")? != hs.q2 || q("m2")? != hs.m2) {
+                        return None;
+                    }
+                }
+                return Some(fraud);
+            }
             crate::prove_liq::liq_bal_is_fraud(pred, op, &w)
         }
         _ => None,
