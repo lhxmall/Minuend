@@ -1,0 +1,212 @@
+{
+	// MINUEND liquidation dispute AA (minuend-v2) — child of
+	// minuend_dispute_risk.aa (H16: the amounts of an applied
+	// L:{caller}:{target}:{debt}:{seize}:{max}; the op runs at h - 1).
+	//
+	// Netting (D = S), with r = post pool cash - pre pool cash (pinned by
+	// minuend_dispute_liq.aa): fraud when caller = target, a touched
+	// target's D row's W changed or its post balance is not canonical, r >
+	// have (the target's pre D balance), r x 10100 > have x 10000, r !=
+	// max with the loan still open and have x 10000 >= (r + 1) x 10100 (r
+	// below the reward cap), or the target's D is not have - r - reward,
+	// reward = min(floor(r / 100), have - r). The caller's D:
+	// minuend_dispute_liqp.aa; purchases: _liqp.aa and _liqs.aa. Whether
+	// the target was liquidatable is not judged here.
+	//
+	// A proven predicate sends {verdict:'fraud', rollup, height,
+	// challenger} with 20000 bytes to the risk AA named in the trigger
+	// (trigger.data.risk), which hardcodes THIS address
+	// (RISK_LIQX_AA_HERE) and forwards the verdict to the rollup.
+	//
+	// Challenge: {pred:'liqx', header, risk, pool0 (pre), pool1, loan1
+	// (post), td0/td1 (bal:{t}:{D}:)}
+	// payment 30000. Mirror and claims: crates/minuend-watch/src/prove_liq.rs.
+	//
+	// The getters between the 'shared risk getters' markers are identical
+	// in every risk AA (see minuend_dispute_risk.aa for the number and row
+	// conventions).
+	bounce_fees: { base: 10000 },
+	getters: "{
+		// ---- shared risk getters (identical in every minuend_dispute_* risk AA) ----
+		// A non-object proof fails is_valid_merkle_proof (a serialized
+		// string proof errors on .root): either way the trigger bounces.
+		$in = ($l, $p, $root) => is_valid_merkle_proof($l, $p) AND $p.root == $root;
+		// Shared challenge header: rollup, live height, committed roots,
+		// the op at k, the pre wit anchor and the post wit at k.
+		$head = ($d) => {
+			$rollup = $d.rollup;
+			if (!is_valid_address($rollup))
+				bounce('bad rollup');
+			$h = $d.height;
+			$n = var[$rollup]['unit_count_' || $h];
+			if (!$h OR !$n) bounce('no height');
+			if (var[$rollup]['frozen_' || $h] OR timestamp >= (var[$rollup]['submitted_at_' || $h] otherwise 0) + 3600)
+				bounce('challenge not possible');
+			if ($d.trace_root != var[$rollup]['trace_root_' || $h] OR $d.ops_root != var[$rollup]['ops_root_' || $h])
+				bounce('stale roots');
+			$k = $d.k;
+			if (!is_integer($k) OR $k < 0 OR $k >= $n) bounce('bad k');
+			if (!$in($d.op, $d.ops_proof, $d.ops_root) OR $d.ops_proof.index != $k) bounce('bad ops proof');
+			$pre_wit = $d.pre_wit;
+			if ($k == 0){
+				if ($h == 1){
+					if ($pre_wit != 'Po7aI+x/a1DSeFdfbfqqhk2gBLAMUsPTajl5UCxj7bU=') bounce('bad pre wit');
+				} else {
+					if ($pre_wit != var[$rollup]['wit_root_' || ($h - 1)]) bounce('bad pre wit');
+				}
+			} else {
+				if (!$in($pre_wit, $d.pre_proof, $d.trace_root) OR $d.pre_proof.index != $k - 1) bounce('bad pre proof');
+			}
+			if (!$in($d.post_wit, $d.post_proof, $d.trace_root) OR $d.post_proof.index != $k) bounce('bad post proof');
+		};
+		// Row $pfx in tree $root: the proven member leaf, '' for a proven
+		// absence (adjacent pair around the prefix), false otherwise.
+		$get = ($o, $pfx, $root) => {
+			if (typeof($o) != 'object') return false;
+			$m = $o.leaf;
+			$r = $m ? $m : $o.right;
+			$rp = $m ? $o.proof : $o.right_proof;
+			if (!$in($r, $rp, $root)) return false;
+			if ($m) return starts_with($m, $pfx) ? $m : false;
+			return ($in($o.left, $o.left_proof, $root) AND $rp.index == $o.left_proof.index + 1
+				AND $o.left < $pfx AND $pfx < $r AND !starts_with($r, $pfx)) ? '' : false;
+		};
+		// First field after the prefix ('0' for an absent row).
+		$fld = ($l, $pfx) => {
+			if ($l == '') return '0';
+			$t = substring($l, length($pfx));
+			$i = index_of($t, ':');
+			return $i < 0 ? $t : substring($t, 0, $i);
+		};
+		// Exact decimal-string math (non-negative integers, <= 26 digits).
+		// $dig: canonical decimal of any length ($lt compares those);
+		// $num: one $add/$sub may take (<= 26 digits).
+		$dig = ($s) => typeof($s) == 'string' AND length($s) >= 1
+			AND ($s == '0' OR !starts_with($s, '0'))
+			AND index_of($s, '.') < 0 AND index_of($s, 'e') < 0 AND index_of($s, 'E') < 0
+			AND index_of($s, '-') < 0 AND index_of($s, '+') < 0;
+		$num = ($s) => $dig($s) AND length($s) <= 26;
+		$hi = ($a) => length($a) > 13 ? 0 + substring($a, 0, length($a) - 13) : 0;
+		$lo = ($a) => 0 + substring($a, length($a) > 13 ? length($a) - 13 : 0);
+		$fmt = ($x, $y) => {
+			$p = '0000000000000' || $y;
+			return $x > 0 ? $x || substring($p, length($p) - 13) : $y || '';
+		};
+		$add = ($a, $b) => {
+			$l = $lo($a) + $lo($b);
+			$c = $l >= 10000000000000 ? 1 : 0;
+			return $fmt($hi($a) + $hi($b) + $c, $l - $c * 10000000000000);
+		};
+		// $a >= $b required ($lt first).
+		$sub = ($a, $b) => {
+			$l = $lo($a) - $lo($b);
+			$c = $l < 0 ? 1 : 0;
+			return $fmt($hi($a) - $hi($b) - $c, $l + $c * 10000000000000);
+		};
+		$lt = ($a, $b) => length($a) < length($b) OR (length($a) == length($b) AND $a < $b);
+		// Fields as strings: split(), array elements and trigger.data turn
+		// numeric-looking text into 15-digit numbers (a 20-digit balance
+		// comes back rounded), so big values are cut out of leaves and
+		// descriptors with index_of/substring. $f0: the first field;
+		// $cut: everything after the first ':'.
+		$f0 = ($s) => {
+			$i = index_of($s, ':');
+			return $i < 0 ? $s : substring($s, 0, $i);
+		};
+		$cut = ($s) => {
+			$i = index_of($s, ':');
+			return $i < 0 ? '' : substring($s, $i + 1);
+		};
+		// ---- end shared risk getters ----
+	}",
+	messages: {
+		cases: [
+			{
+				// Mirror: prove_liq.rs.
+				if: "{trigger.data.pred == 'liqx'}",
+				init: "{
+					$head(trigger.data);
+					if (!is_valid_address(trigger.data.risk)) bounce('bad risk');
+					// L:{caller}:{target}:{D}:{S}:{max}, cut as strings.
+					$op = trigger.data.op;
+					if (!starts_with($op, 'L:') OR length($op) < 137 OR substring($op, 66, 1) != ':' OR substring($op, 131, 1) != ':')
+						bounce('no fraud');
+					$c = substring($op, 2, 64);
+					$t = substring($op, 67, 64);
+					$u = substring($op, 132);
+					$D = $f0($u);
+					$S = $f0($cut($u));
+					$M = $cut($cut($u));
+					if ($D == '' OR $S == '' OR !$dig($M) OR index_of($M, ':') >= 0 OR index_of($c, ':') >= 0 OR index_of($t, ':') >= 0)
+						bounce('no fraud');
+					$h = trigger.data.height;
+					$w0 = trigger.data.pre_wit;
+					$w1 = trigger.data.post_wit;
+					$pp = 'pool:' || $D || ':';
+					$lp = 'loan:' || $t || ':' || $D || ':';
+					$P0 = $get(trigger.data.pool0, $pp, $w0);
+					$P1 = $get(trigger.data.pool1, $pp, $w1);
+					if (typeof($P0) == 'boolean' OR typeof($P1) == 'boolean') bounce('bad leaf proof');
+					if ($P0 == '' OR $P1 == '') bounce('out of range');
+					$cash0 = $f0(substring($P0, length($pp)));
+					$cash1 = $f0(substring($P1, length($pp)));
+					if (length($cash0) > 26 OR !$num($cash1) OR !$lt($cash0, $cash1)) bounce('see liq');
+					$r = $sub($cash1, $cash0);
+					if ($D != $S) bounce('purchase: liqp / liqs');
+					$L1 = $get(trigger.data.loan1, $lp, $w1);
+					$tk = 'bal:' || $t || ':' || $D || ':';
+					$T0 = $get(trigger.data.td0, $tk, $w0);
+					$T1 = $get(trigger.data.td1, $tk, $w1);
+					if (typeof($L1) == 'boolean' OR typeof($T0) == 'boolean' OR typeof($T1) == 'boolean')
+						bounce('bad leaf proof');
+					$a0 = $T0 == '' ? '0:0' : substring($T0, length($tk));
+					$a1 = $T1 == '' ? '0:0' : substring($T1, length($tk));
+					$have = $f0($a0);
+					if (length($have) > 26) bounce('out of range');
+					$td1 = $f0($a1);
+					if ($c != $t AND $num($td1) AND $cut($a1) == $cut($a0) AND !$lt($have, $r)){
+						$hr = $sub($have, $r);
+						$rw0 = length($r) > 2 ? substring($r, 0, length($r) - 2) : '0';
+						$rw = $lt($hr, $rw0) ? $hr : $rw0;
+						// r x 10100 <= have x 10000 <=> 100 (have - r) >= r;
+						// have x 10000 < (r + 1) x 10100 <=> 100 (have - r) < r + 101.
+						$H = $hr == '0' ? '0' : $hr || '00';
+						if (!$lt($H, $r) AND ($M == $r OR $L1 == '' OR $lt($H, $add($r, '101')))
+							AND $td1 == $sub($hr, $rw))
+							bounce('no fraud');
+					}
+					if (trigger.output[[asset=base]] < 30000) bounce('need fee');
+				}",
+				messages: [
+					{
+						app: "payment",
+						payload: {
+							asset: "base",
+							outputs: [
+								{
+									address: "{trigger.data.risk}",
+									amount: 20000
+								}
+							]
+						}
+					},
+					{
+						app: "data",
+						payload: {
+							verdict: "fraud",
+							rollup: "{trigger.data.rollup}",
+							height: "{trigger.data.height}",
+							challenger: "{trigger.address}"
+						}
+					},
+					{
+						app: "state",
+						state: "{
+							var['fraud_' || trigger.data.height] = trigger.address;
+						}"
+					}
+				]
+			}
+		]
+	}
+}

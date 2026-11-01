@@ -82,6 +82,10 @@ const CHILDREN = {
   pflow: "RISK_PFLOW_AA_HERE",
   pfchain: "RISK_PFCHAIN_AA_HERE",
   pfsum: "RISK_PFSUM_AA_HERE",
+  liq: "RISK_LIQ_AA_HERE",
+  liqx: "RISK_LIQX_AA_HERE",
+  liqp: "RISK_LIQP_AA_HERE",
+  liqs: "RISK_LIQS_AA_HERE",
 };
 // The health AA (F4/F5 walk) hardcodes its two row AAs, which hash first.
 const ROW_SRC = {

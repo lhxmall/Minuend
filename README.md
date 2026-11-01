@@ -31,7 +31,7 @@ cd obyte-local && node aa_plan.js --check        # resolve every AA address (nee
 cd obyte-local && node test_settlement_aa.js     # rollup + dispute lifecycle (Linux)
 cd obyte-local && node test_vault_withdraw_aa.js # vault: multi-asset, native mirrors
 cd obyte-local && node test_dispute_risk_aa.js   # risk predicates F1–F6
-cd obyte-local && node deploy_mainnet.js         # deploy all 22 AAs (needs MINUEND_DEPLOY_MNEMONIC, PERP_ASSET_ID)
+cd obyte-local && node deploy_mainnet.js         # deploy all 26 AAs (needs MINUEND_DEPLOY_MNEMONIC, PERP_ASSET_ID)
 ```
 
 ## Architecture
@@ -59,7 +59,8 @@ cd obyte-local && node deploy_mainnet.js         # deploy all 22 AAs (needs MINU
                     │ risk     F1–F6 + frame rules (children: supply,  │
                     │          borrow, repay, lpin, lpout, venue,      │
                     │          vpost, vpos, frame, fend, eval, eint,   │
-                    │          pflow, pfchain, pfsum,                  │
+                    │          pflow, pfchain, pfsum, liq, liqx,       │
+                    │          liqp, liqs,                             │
                     │          health, hbal, hloan)                    │
                     │ vault    custody: deposit / proof-gated withdraw │
                     │          / Obyte mirrors of native assets        │
@@ -201,7 +202,7 @@ obyte-local/
   agents/minuend_rollup.aa      assertion chain, pool, finalize, verdicts
   agents/minuend_dispute.aa     deposit / withdraw / reject predicates
   agents/minuend_dispute_risk.aa  F1, F6 + router for the risk children
-  agents/minuend_dispute_*.aa   supply, borrow, repay, lpin, lpout, venue, vpost, vpos, frame, fend, eval, eint, pflow, pfchain, pfsum, health, hbal, hloan
+  agents/minuend_dispute_*.aa   supply, borrow, repay, lpin, lpout, venue, vpost, vpos, frame, fend, eval, eint, pflow, pfchain, pfsum, liq, liqx, liqp, liqs, health, hbal, hloan
   agents/minuend_vault.aa       custody + native mirrors
   aa_plan.js                    which AA hardcodes which address
   deploy_mainnet.js / deploy_testnet.js  deploy all AAs and bind both dispute slots
@@ -247,7 +248,11 @@ docs/PROTOCOL.md / MECHANISMS.md / ROLLUP-UPGRADE.md
    add up; `pfsum`: the last row matches the pool, no changed loan lacks a
    row). How much a repay trigger moved versus netting within one loan is
    not separated (whether a user trigger should have fired is judged:
-   `health` mode `trig`).
+   `health` mode `trig`). An op-step liquidation (`L:`) is judged for its
+   loan and pool books (`liq`), the netting debit and reward (`liqx`,
+   `liqp`) and the purchase's payment and 1:1 transfer of the seized units
+   (`liqp`, `liqs`); how many units the oracle prices give in a purchase,
+   and whether the target was liquidatable at all, are not judged.
    Governance proposals are witness rows (`gp:{id}:{asset}:{key}:{value}`,
    `npi:`): a finalize may only change its proposal's `ast:` row, to the
    weight the proposal sets; whether the vote passed (tallies are not

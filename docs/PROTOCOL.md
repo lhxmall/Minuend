@@ -153,7 +153,7 @@ aa_forest = shard0_root ‖ … ‖ shard15_root     # 恰好 1024 hex
 ## 5. 结算层：Obyte 上的 AA（CHAIN_ID=minuend-v2）
 
 部署顺序和地址由 `obyte-local/aa_plan.js` 统一算出（每个地址只依赖源码）：
-hbal、hloan → health → supply、borrow、repay、lpin、lpout、venue、vpost、vpos、frame、fend、eval、eint、pflow、pfchain、pfsum → risk → dispute
+hbal、hloan → health → supply、borrow、repay、lpin、lpout、venue、vpost、vpos、frame、fend、eval、eint、pflow、pfchain、pfsum、liq、liqx、liqp、liqs → risk → dispute
 → rollup（写死 dispute 和 risk）→ vault（写死 rollup 和 PERP）。部署后
 dispute 和 risk 各发一次 `{bind:1, rollup}`。
 

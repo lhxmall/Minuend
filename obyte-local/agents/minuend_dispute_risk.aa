@@ -40,7 +40,9 @@
 	// rows an op step or the end-of-height step must not change),
 	// minuend_dispute_eval.aa and _eint.aa (H11: the values the
 	// end-of-height hooks wrote), minuend_dispute_pflow.aa, _pfchain.aa and _pfsum.aa
-	// (H15: a pool's cash and lent totals at the end of a height). This AA
+	// (H15: a pool's cash and lent totals at the end of a height),
+	// minuend_dispute_liq.aa, _liqx.aa, _liqp.aa and _liqs.aa (H16:
+	// liquidation amounts). This AA
 	// itself judges F1.
 	//
 	// The getters between the 'shared risk getters' markers are identical
@@ -191,7 +193,9 @@
 						AND $a != 'RISK_VENUE_AA_HERE' AND $a != 'RISK_VPOST_AA_HERE' AND $a != 'RISK_VPOS_AA_HERE'
 						AND $a != 'RISK_FRAME_AA_HERE' AND $a != 'RISK_FEND_AA_HERE'
 						AND $a != 'RISK_EVAL_AA_HERE' AND $a != 'RISK_EINT_AA_HERE'
-						AND $a != 'RISK_PFLOW_AA_HERE' AND $a != 'RISK_PFCHAIN_AA_HERE' AND $a != 'RISK_PFSUM_AA_HERE')
+						AND $a != 'RISK_PFLOW_AA_HERE' AND $a != 'RISK_PFCHAIN_AA_HERE' AND $a != 'RISK_PFSUM_AA_HERE'
+						AND $a != 'RISK_LIQ_AA_HERE' AND $a != 'RISK_LIQX_AA_HERE'
+						AND $a != 'RISK_LIQP_AA_HERE' AND $a != 'RISK_LIQS_AA_HERE')
 						bounce('not a risk child');
 					if (trigger.data.verdict != 'fraud' OR typeof(trigger.data.rollup) != 'string' OR length(trigger.data.rollup) != 32)
 						bounce('bad verdict');

@@ -154,15 +154,7 @@ impl Scenario {
     fn new(name: &str, b: &Batch, p: BuiltProof, verdict: bool) -> Self {
         let height = matches!(
             p.pred.as_str(),
-            "borrow"
-                | "repay"
-                | "health"
-                | "fend"
-                | "eval"
-                | "eint"
-                | "pflow"
-                | "pfchain"
-                | "pfsum"
+            "borrow" | "repay" | "health" | "fend" | "eval" | "eint" | "pflow" | "pfsum" | "liq"
         )
         .then_some(b.checkpoint.height);
         Self {
@@ -1923,6 +1915,212 @@ pub fn pflow_scenarios() -> Vec<Scenario> {
     out
 }
 
+/// Purchase liquidation chain (H16). Asset 0 and PERP at $1; PERP made
+/// collateral at a 50% haircut on both engines. Height 1: al deposits
+/// 2000 PERP, carol funds an asset-0 pool (3000) and gives al a line, al
+/// borrows 900 and pays it all to carol, bob deposits 500. 46 empty
+/// heights, then the PERP haircut goes to 60% (al: 800 against ~900
+/// owed) and the batch at height 48: bob buys 100 of al's debt for PERP
+/// (105 PERP at the 5% bonus).
+pub fn liq_chain() -> Chain {
+    let mut c = Chain::new();
+    let (a0, perp) = (COLLATERAL_ASSET, minuend_types::PERP_ASSET_ID);
+    for e in [&mut c.eng, &mut c.base] {
+        e.state.prices.insert(a0, minuend_types::PRICE_SCALE as i64);
+        e.state
+            .prices
+            .insert(perp, minuend_types::PRICE_SCALE as i64);
+        let p = e.state.assets.get_mut(&perp).unwrap();
+        p.collateral = true;
+        p.haircut_bps = 5_000;
+    }
+    let (a_al, a_bob, a_carol) = (acct_of(&al()), acct_of(&bob()), acct_of(&carol()));
+    c.deposit(&al(), perp, 2_000);
+    c.deposit(&carol(), a0, 5_000_000_000);
+    c.deposit(&bob(), a0, 500_000_000);
+    for (op, who) in [
+        (
+            Op::CreatePool {
+                creator: a_carol,
+                asset: a0,
+                rate: 1_000_000,
+            },
+            carol(),
+        ),
+        (
+            Op::PoolDeposit {
+                account: a_carol,
+                asset: a0,
+                amount: 3_000_000_000,
+            },
+            carol(),
+        ),
+        (
+            Op::SetCreditLimit {
+                manager: a_carol,
+                asset: a0,
+                borrower: a_al,
+                limit: 2_000_000_000,
+            },
+            carol(),
+        ),
+        (
+            Op::Borrow {
+                account: a_al,
+                asset: a0,
+                amount: 900_000_000,
+            },
+            al(),
+        ),
+        (
+            Op::Transfer {
+                from: a_al,
+                to: a_carol,
+                asset: a0,
+                amount: 900_000_000,
+            },
+            al(),
+        ),
+    ] {
+        assert!(c.run(op, &who));
+    }
+    c.seal(46);
+    for e in [&mut c.eng, &mut c.base] {
+        e.state.assets.get_mut(&perp).unwrap().haircut_bps = 6_000;
+    }
+    assert!(c.eng.state.liquidatable(a_al));
+    // A unit first so the liquidation is not at k = 0.
+    c.deposit(&carol(), a0, 9);
+    assert!(c.run(
+        Op::Liquidate {
+            caller: a_bob,
+            target: a_al,
+            debt_asset: a0,
+            seize_asset: perp,
+            max_repay: 100_000_000,
+        },
+        &bob(),
+    ));
+    c
+}
+
+/// Liar copy of `b` with row `key` of the post tree at `k` rewritten by
+/// `f` (the field after the key, as a number).
+fn bump_row(b: &Batch, k: usize, key: &str, field: usize, d: i128) -> Batch {
+    let mut liar = b.clone();
+    let l = minuend_settle::frame::row_of(&liar.leaf_trace[k], key).to_string();
+    let mut f: Vec<String> = l[key.len()..].split(':').map(String::from).collect();
+    let v: i128 = f[field].parse().unwrap();
+    f[field] = (v + d).to_string();
+    tamper_leaf(&mut liar, k, key, format!("{key}{}", f.join(":")));
+    liar
+}
+
+/// H16 scenarios. Netting on [`frame_chain`] (k = 10, bob nets 1000 of
+/// al's loan at FRAME_HEIGHT): the books and the balances bounce; the
+/// pool cash one high (liq) and bob's reward one high (liqx) are
+/// verdicts. Purchase on [`liq_chain`] (height 48): books and balances
+/// bounce; bob credited one PERP more than al lost (liqx) and the pool
+/// lent one high (liq) are verdicts.
+pub fn liq_net_scenarios() -> Vec<Scenario> {
+    liq_scenarios_on(frame_chain(), "netting")
+}
+
+/// The purchase half of [`liq_net_scenarios`] (height 48).
+pub fn liq_buy_scenarios() -> Vec<Scenario> {
+    liq_scenarios_on(liq_chain(), "purchase")
+}
+
+fn liq_scenarios_on(c: Chain, tag: &str) -> Vec<Scenario> {
+    use crate::prove_liq::{liq_claim, liq_proof};
+    let mut out = Vec::new();
+    {
+        let b = c.batch();
+        let k = b
+            .ops
+            .iter()
+            .position(|o| o.starts_with("L:"))
+            .expect("an L: op");
+        assert!(k > 0);
+        let op = b.ops[k].clone();
+        let pre = b.leaf_trace[k - 1].clone();
+        assert!(
+            liq_proof(&b, k, &op, &pre).is_none(),
+            "honest {tag} liquidation"
+        );
+        let preds: &[&str] = if tag == "netting" {
+            &["liq", "liqx", "liqp"]
+        } else {
+            &["liq", "liqp", "liqs"]
+        };
+        for pred in preds {
+            out.push(Scenario::new(
+                &format!("H16 honest {tag} liquidation ({pred})"),
+                &b,
+                liq_claim(&b, k, &op, &pre, pred).unwrap(),
+                false,
+            ));
+        }
+        let (cl, tg, d, s, _) = crate::prove_liq::liq_fields(&op).unwrap();
+        let (cl, tg, d, s) = (cl.to_string(), tg.to_string(), d.to_string(), s.to_string());
+        let pk = format!("pool:{d}:");
+        // (name, expected pred, row, field, delta)
+        let lies: Vec<(String, &str, String, usize, i128)> = if tag == "netting" {
+            vec![
+                (format!("H16 {tag}: pool cash one high"), "liq", pk, 0, 1),
+                (
+                    format!("H16 {tag}: target debited one more"),
+                    "liqx",
+                    format!("bal:{tg}:{d}:"),
+                    0,
+                    -1,
+                ),
+                (
+                    format!("H16 {tag}: liquidator reward one more"),
+                    "liqp",
+                    format!("bal:{cl}:{d}:"),
+                    0,
+                    1,
+                ),
+            ]
+        } else {
+            vec![
+                (format!("H16 {tag}: pool lent one high"), "liq", pk, 1, 1),
+                (
+                    format!("H16 {tag}: liquidator paid one less"),
+                    "liqp",
+                    format!("bal:{cl}:{d}:"),
+                    0,
+                    1,
+                ),
+                (
+                    format!("H16 {tag}: liquidator credited one more"),
+                    "liqs",
+                    format!("bal:{cl}:{s}:"),
+                    0,
+                    1,
+                ),
+            ]
+        };
+        for (name, pred, key, field, delta) in lies {
+            let liar = bump_row(&b, k, &key, field, delta);
+            assert!(
+                minuend_settle::frame::op_violation(
+                    &op,
+                    &liar.leaf_trace[k - 1],
+                    &liar.leaf_trace[k]
+                )
+                .is_none(),
+                "{name}: the frame rule must not see it"
+            );
+            let p = liq_proof(&liar, k, &op, &pre).expect(&name);
+            assert_eq!(p.pred, pred, "{name}");
+            out.push(Scenario::new(&name, &liar, p, true));
+        }
+    }
+    out
+}
+
 /// H7 scenarios. End of height (judged at [`FRAME_HEIGHT`]): bob credited
 /// with no loan or bond to explain it, and oracle A paid back a bond that
 /// only unlocks at height 266, are verdicts; the second executor's bond
@@ -2551,6 +2749,7 @@ pub fn risk_scenarios() -> Vec<Scenario> {
             eval_scenarios(),
             trig_scenarios(),
             pflow_scenarios(),
+            liq_net_scenarios(),
             frame_scenarios(),
         ]
         .concat(),
@@ -2563,6 +2762,7 @@ pub fn risk_scenarios() -> Vec<Scenario> {
     all.extend(at_one_height(pflow2_scenarios()));
     all.extend(big_lend_scenarios());
     all.extend(big_health_scenarios());
+    all.extend(at_one_height(liq_buy_scenarios()));
     all
 }
 
@@ -3115,6 +3315,47 @@ pub fn aa_verdict_at(pred: &str, d: &Value, h: u64) -> Option<bool> {
                     &aa_get(&d["lp1"], &lp, post_wit)?,
                 )
             }
+        }
+        "liq" | "liqx" | "liqp" | "liqs" => {
+            let op = d["op"].as_str()?;
+            let (c, t, x, s, _) = crate::prove_liq::liq_fields(op)?;
+            let (w0, w1) = (d["pre_wit"].as_str()?, d["post_wit"].as_str()?);
+            let g = |name: &str, pfx: String, root: &str| aa_get(&d[name], &pfx, root);
+            let (pk, lk) = (format!("pool:{x}:"), format!("loan:{t}:{x}:"));
+            if pred == "liq" {
+                return crate::prove_liq::liq_book_is_fraud(
+                    op,
+                    h,
+                    &g("loan0", lk.clone(), w0)?,
+                    &g("pool0", pk.clone(), w0)?,
+                    &g("loan1", lk, w1)?,
+                    &g("pool1", pk, w1)?,
+                );
+            }
+            let b = |a: &str, y: &str| format!("bal:{a}:{y}:");
+            // Rows the claim does not carry stay empty (the rule for this
+            // pred never reads them).
+            let opt = |name: &str, pfx: String, root: &str| -> Option<String> {
+                if d.get(name).is_some() {
+                    g(name, pfx, root)
+                } else {
+                    Some(String::new())
+                }
+            };
+            let w = crate::prove_liq::LiqRows {
+                pool0: g("pool0", pk.clone(), w0)?,
+                pool1: g("pool1", pk, w1)?,
+                loan1: opt("loan1", lk, w1)?,
+                td0: opt("td0", b(t, x), w0)?,
+                td1: opt("td1", b(t, x), w1)?,
+                cd0: opt("cd0", b(c, x), w0)?,
+                cd1: opt("cd1", b(c, x), w1)?,
+                ts0: opt("ts0", b(t, s), w0)?,
+                ts1: opt("ts1", b(t, s), w1)?,
+                cs0: opt("cs0", b(c, s), w0)?,
+                cs1: opt("cs1", b(c, s), w1)?,
+            };
+            crate::prove_liq::liq_bal_is_fraud(pred, op, &w)
         }
         _ => None,
     }

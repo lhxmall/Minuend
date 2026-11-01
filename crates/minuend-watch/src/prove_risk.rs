@@ -24,7 +24,7 @@ use serde_json::{json, Map, Value};
 /// Predicates the risk dispute AA judges (the poster routes these there).
 pub const RISK_PREDS: &[&str] = &[
     "transfer", "supply", "borrow", "repay", "lpin", "lpout", "venue", "vpost", "vpos", "frame",
-    "fend", "eval", "eint", "pflow", "pfchain", "pfsum",
+    "fend", "eval", "eint", "pflow", "pfchain", "pfsum", "liq", "liqx", "liqp", "liqs",
 ];
 
 /// Every risk dispute AA (the risk AA and its children).
@@ -48,6 +48,10 @@ pub const RISK_AA_FILES: &[&str] = &[
     "minuend_dispute_pflow.aa",
     "minuend_dispute_pfchain.aa",
     "minuend_dispute_pfsum.aa",
+    "minuend_dispute_liq.aa",
+    "minuend_dispute_liqx.aa",
+    "minuend_dispute_liqp.aa",
+    "minuend_dispute_liqs.aa",
 ];
 
 /// The AAs that also share the chunk-math getters (lending and the
@@ -83,6 +87,9 @@ pub fn risk_proof(batch: &Batch, k: usize, op: &str, replay_pre: &[String]) -> O
     }
     if op.starts_with("vr:") {
         return venue_proof(batch, k, op, &pre);
+    }
+    if op.starts_with("L:") {
+        return crate::prove_liq::liq_proof(batch, k, op, &pre);
     }
     None
 }

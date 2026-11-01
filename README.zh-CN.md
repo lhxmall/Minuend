@@ -26,7 +26,7 @@ cd obyte-local && node aa_plan.js --check        # 解析全部 AA 地址（需�
 cd obyte-local && node test_settlement_aa.js     # rollup + dispute 生命周期（Linux）
 cd obyte-local && node test_vault_withdraw_aa.js # vault：多资产、原生资产镜像
 cd obyte-local && node test_dispute_risk_aa.js   # 风险谓词 F1–F6
-cd obyte-local && node deploy_mainnet.js         # 部署全部 22 个 AA（需要 MINUEND_DEPLOY_MNEMONIC、PERP_ASSET_ID）
+cd obyte-local && node deploy_mainnet.js         # 部署全部 26 个 AA（需要 MINUEND_DEPLOY_MNEMONIC、PERP_ASSET_ID）
 ```
 
 ## 架构
@@ -54,7 +54,8 @@ cd obyte-local && node deploy_mainnet.js         # 部署全部 22 个 AA（需�
                     │ risk     F1–F6 + frame 规则（子 AA：supply、     │
                     │          borrow、repay、lpin、lpout、venue、     │
                     │          vpost、vpos、frame、fend、eval、eint、  │
-                    │          pflow、pfchain、pfsum、health、         │
+                    │          pflow、pfchain、pfsum、liq、liqx、      │
+                    │          liqp、liqs、health、                    │
                     │          hbal、hloan）                           │
                     │ vault    托管：存款 / 证明提现 / 原生资产镜像    │
                     └──────────────────────────────────────────────────┘
@@ -141,7 +142,7 @@ Merkle 树）、vault 用来核对提现证明的 16 分片 hex 域 `aa_forest`
 
 ### 6. 结算 AA
 
-22 个 AA，全部由 `obyte-local/aa_plan.js` 解析地址并按顺序部署：
+26 个 AA，全部由 `obyte-local/aa_plan.js` 解析地址并按顺序部署：
 
 1. **rollup**——常备池（≥1000 GBYTE）；`submit` 提交 `h == last_submitted + 1`
    和它的各个根；活着的高度不能重复提交；3600 秒内没有判决，任何人都可以
@@ -172,7 +173,7 @@ obyte-local/
   agents/minuend_rollup.aa      断言链、常备池、finalize、判决
   agents/minuend_dispute.aa     存款 / 提现 / reject 谓词
   agents/minuend_dispute_risk.aa  F1 + 风险子 AA 的路由
-  agents/minuend_dispute_*.aa   supply、borrow、repay、lpin、lpout、venue、vpost、vpos、frame、fend、eval、eint、pflow、pfchain、pfsum、health、hbal、hloan
+  agents/minuend_dispute_*.aa   supply、borrow、repay、lpin、lpout、venue、vpost、vpos、frame、fend、eval、eint、pflow、pfchain、pfsum、liq、liqx、liqp、liqs、health、hbal、hloan
   agents/minuend_vault.aa       托管 + 原生资产镜像
   aa_plan.js                    哪个 AA 写死哪个地址
   deploy_mainnet.js / deploy_testnet.js  部署全部 AA 并绑定两个 dispute 槽
@@ -210,7 +211,10 @@ docs/PROTOCOL.md / MECHANISMS.md / ROLLUP-UPGRADE.md
    `pf:{x}:{a}:{d0}:{d1}:{paid}:{S0}:{S1}:{SP}`，按叶子顺序带累加和（`pflow`：
    这一行就是这笔借款的真实变化；`pfchain`：累加和对得上；`pfsum`：最后一行
    和池子对得上、没有被改动却没写行的借款）。同一笔借款里还款触发器和净额清算
-   各挪了多少不分开判（用户触发器该不该触发可以判：`health` 的 `trig` 模式）。治理提案是见证行
+   各挪了多少不分开判（用户触发器该不该触发可以判：`health` 的 `trig` 模式）。
+   op 步的清算（`L:`）判借款和池子账（`liq`）、净额清算的扣款和奖励（`liqx`、
+   `liqp`）、买入式清算的付款和抵押品 1:1 转移（`liqp`、`liqs`）；买入时按预言机
+   价格该拿多少抵押品、目标当时是否真的可以清算，不判。治理提案是见证行
    （`gp:{id}:{asset}:{key}:{value}`、`npi:`）：finalize 只能改它的提案指定的
    那个资产的 `ast:` 行，并且只能改成提案设定的权重；投票是否通过（票数不是
    叶子）不判。
