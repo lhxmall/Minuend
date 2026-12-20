@@ -2,8 +2,11 @@
 
 # MINUEND — 乐观 DAG 侧链永续 DEX，结算到 Obyte
 
-> **主仓库在 [Radicle](https://app.radicle.xyz/nodes/iris.radicle.network/rad:zAs3weuZxWLfezSjKYcdsyXuEGKY)：** `rad:zAs3weuZxWLfezSjKYcdsyXuEGKY` —— issue、patch 和 CI 都在那里，GitHub 只是镜像。
-> 克隆：`rad clone rad:zAs3weuZxWLfezSjKYcdsyXuEGKY`
+> **主仓库：[lhxmall/Minuend](https://github.com/lhxmall/Minuend)**。请在 GitHub 上提交 issue、发起 PR 和查看 CI 结果。
+>
+> 克隆：`git clone --recurse-submodules https://github.com/lhxmall/Minuend.git`
+>
+> 本文介绍 `main` 分支的永续合约 DEX。跨交易所统一账户的研究实现见 [unified-account-phase1](https://github.com/lhxmall/Minuend/tree/unified-account-phase1)。
 
 MINUEND 是一个**永续合约交易所**的研究/MVP 实现：交易在高吞吐的乐观 DAG
 侧链上执行，周期性把状态根结算到 [Obyte](https://obyte.org) 账本（通过
