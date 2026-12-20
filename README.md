@@ -2,8 +2,11 @@ English | [简体中文](README.zh-CN.md)
 
 # MINUEND — Optimistic DAG Sidechain Perpetual DEX settling to Obyte
 
-> **Primary repository is on [Radicle](https://app.radicle.xyz/nodes/iris.radicle.network/rad:zAs3weuZxWLfezSjKYcdsyXuEGKY):** `rad:zAs3weuZxWLfezSjKYcdsyXuEGKY` — issues, patches and CI live there; GitHub is a mirror.
-> Clone: `rad clone rad:zAs3weuZxWLfezSjKYcdsyXuEGKY`
+> **Primary repository: [lhxmall/Minuend](https://github.com/lhxmall/Minuend)** on GitHub. Use GitHub for issues, pull requests and CI.
+>
+> Clone: `git clone --recurse-submodules https://github.com/lhxmall/Minuend.git`
+>
+> This README describes the perpetual DEX on `main`. For cross-venue unified accounts, see [unified-account-phase1](https://github.com/lhxmall/Minuend/tree/unified-account-phase1).
 
 MINUEND is a research/MVP implementation of a **perpetual futures exchange** that
 executes trades on a high-throughput optimistic DAG sidechain and settles
