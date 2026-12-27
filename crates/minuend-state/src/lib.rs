@@ -1,3 +1,4 @@
+pub mod v2;
 pub use minuend_account::Account;
 use minuend_types::{
     genesis_assets, sha256, AccountId, AssetId, AssetInfo, AssetOrigin, ExternalSample,

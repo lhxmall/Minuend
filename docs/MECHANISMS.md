@@ -1,5 +1,7 @@
 # MINUEND 机制详解（Mechanism Reference）
 
+> **适用范围：** 以下机制主要对应统一账户第一阶段（Obyte 原生结算资产、借贷池、旧 Ed25519 DAG 和旧 AA）。真实 USDC V2 已另设资产、执行和快照域，不是简单替换资产名称。V2 的实现、未完成机制及外部证据要求统一见 [最新状态](USDC-V2-STATUS.md) 和 [授权说明](USDC-AUTHORIZATION.md)。不得把下述旧风控、借贷、外部报告或 AA 谓词视为 V2 已实现能力。
+
 本文是 MINUEND 统一账户链各层机制的参考，面向需要理解或复现内部行为的
 读者。概览见 [README](../README.zh-CN.md)；设计动机见
 [PROTOCOL.md](PROTOCOL.md)。数字都能在 `crates/minuend-types/src/lib.rs`

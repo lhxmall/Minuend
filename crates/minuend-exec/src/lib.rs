@@ -1,3 +1,5 @@
+pub mod runtime;
+pub mod v2;
 use minuend_account::AccountError;
 use minuend_dag::{unit_id, Dag, DagError, Op, SigVerifier, Unit};
 use minuend_state::journal::{GovNonceJournal, GovNonceRecord};
@@ -142,6 +144,7 @@ impl Engine {
     /// `Batch::validate_against` by the caller, exactly as the design's
     /// recovery sequence prescribes.
     pub fn load_or_genesis(dir: &Path) -> std::io::Result<Self> {
+        runtime::require_legacy_store(dir)?;
         let (mut state, anchors) = match persist::load_latest_with_anchors(dir)? {
             Some((_, s, anchors)) => (s, anchors),
             None => (ChainState::new(), Vec::new()),
@@ -207,6 +210,7 @@ impl Engine {
         let Some(dir) = self.store_dir.clone() else {
             return Ok(None);
         };
+        runtime::require_legacy_store(&dir)?;
         let anchors: Vec<[u8; 32]> = self.recent_units.iter().map(|u| u.0).collect();
         persist::save_snapshot_with_anchors(&dir, &self.state, &anchors).map(Some)
     }
@@ -240,6 +244,7 @@ impl Engine {
         if self.pending_nonce_wal.is_empty() {
             return Ok(());
         }
+        runtime::require_legacy_store(&dir)?;
         let j = GovNonceJournal::open(&dir)?;
         for (account, nonce) in &self.pending_nonce_wal {
             j.append(*account, *nonce, self.state.height)?;
@@ -254,6 +259,7 @@ impl Engine {
         let Some(dir) = self.store_dir.clone() else {
             return Ok(());
         };
+        runtime::require_legacy_store(&dir)?;
         let j = GovNonceJournal::open(&dir)?;
         if j.should_compact() {
             j.compact(&self.state.withdraw_nonces)?;

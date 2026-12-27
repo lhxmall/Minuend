@@ -1,6 +1,10 @@
 [English](README.md) | 简体中文
 
+> **USDC V2 开发检查点（非生产）：** [最新实现范围和验收门槛](docs/USDC-V2-STATUS.md) · [文档目录](docs/README.md) · [统一账户方案](UNIFIED-ACCOUNT.md)。旧第一阶段协议与 USDC V2 隔离，实验路径禁止真实入账和最终化。
+
 # MINUEND — 结算到 Obyte 的统一账户链
+
+> [V2 USDC 独立账本、离线演练与只读探测](tools/ua/README.md) 从零余额启动。下文的第一阶段链仍使用 Obyte 原生币，并保留借贷。
 
 > **主仓库在 [Radicle](https://app.radicle.xyz/nodes/iris.radicle.network/rad:zAs3weuZxWLfezSjKYcdsyXuEGKY)：** `rad:zAs3weuZxWLfezSjKYcdsyXuEGKY`——issue、patch 和 CI 都在那里，GitHub 只是镜像。
 > 克隆：`rad clone rad:zAs3weuZxWLfezSjKYcdsyXuEGKY`

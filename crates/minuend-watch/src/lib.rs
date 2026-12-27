@@ -259,9 +259,7 @@ pub fn gunzip_blob(gz: &[u8]) -> Result<Vec<u8>, WatchError> {
     Ok(out)
 }
 pub fn batch_from_data(data: &serde_json::Value) -> Result<Batch, SettleError> {
-    if data.get("units").is_some() {
-        return Err(SettleError::RootMismatch);
-    }
+    minuend_settle::check_legacy_header(data)?;
     let blob = get_str(data, "frames_blob")?;
     let raw = minuend_settle::decode_package_blob(blob)?;
     if data.get("packages").is_none() {

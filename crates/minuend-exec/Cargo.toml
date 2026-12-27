@@ -6,6 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+serde_json = { workspace = true }
 minuend-types = { workspace = true }
 minuend-account = { workspace = true }
 minuend-dag = { workspace = true }
@@ -14,6 +15,5 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 ed25519-dalek = { workspace = true }
-serde_json = { workspace = true }
 hex = { workspace = true }
 minuend-settle = { path = "../minuend-settle" }

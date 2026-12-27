@@ -438,7 +438,11 @@ fn maybe_post_challenge(
     }
 }
 
+mod v2_cli;
 fn main() -> anyhow::Result<()> {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("v2")) {
+        return v2_cli::run();
+    }
     let args = parse_args().map_err(|e| anyhow::anyhow!(e))?;
     // Vault is the evidence payee; rollup is the assertion AA. Replay reads
     // it via minuend_settle::expected_vault() (env MINUEND_VAULT_AA).

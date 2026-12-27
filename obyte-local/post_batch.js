@@ -17,6 +17,8 @@
 
 const path = require("path");
 const fs = require("fs");
+const batchFile = process.argv[2] || path.join(__dirname, "batch.json");
+const batchData = require("./tools/legacy_input").readLegacy(batchFile, "batch");
 const crypto = require("crypto");
 const zlib = require("zlib");
 const {
@@ -203,8 +205,6 @@ async function main() {
   const rollup = deploy.rollup_aa_address
     || process.env.MINUEND_ROLLUP_AA;
   if (!rollup) throw new Error("deployment.json rollup_aa_address (or MINUEND_ROLLUP_AA) missing");
-  const batchFile = process.argv[2] || path.join(__dirname, "batch.json");
-  const batchData = JSON.parse(fs.readFileSync(batchFile, "utf8"));
   // H3 contract visibility: the canonical pair watchers recompute from
   // payload.data (Rust minuend_settle::obyte_hash::get_data_hash).
   console.log("canonical data_hash:", obyteDataHash(batchData),

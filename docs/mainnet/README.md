@@ -1,5 +1,7 @@
 # Mainnet Roadmap — 11 Gap Designs (2026-08-25)
 
+> **当前路线：** 此目录保存各历史主网缺口的设计记录，每份已注明 USDC V2 对应状态与适用边界。现行路线、阶段验收和抗量子迁移见 [V2 开发状态](../USDC-V2-STATUS.md)。不能将旧设计项或完成勾选直接解释为新账本的验收。
+
 > **Also pre-unified-account.** Since 2026-11 Minuend is a unified-account
 > chain: the order book, fills, isolated margin, funding (doc 06) and the
 > fill predicates are gone, and the settlement layer has 15 AAs (rollup,

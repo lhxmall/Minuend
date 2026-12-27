@@ -1,0 +1,123 @@
+{
+    // Offline only. Parameterized instances adjudicate a first policy step.
+    // The unparameterized base retains the isolated historical vector check.
+    messages: [{
+        app: 'state',
+        state: `{
+            $request = trigger.data;
+            $case = is_assoc(params);
+            if ($case){
+                if (!is_assoc($request) OR $request.ledger_version != 2
+                    OR $request.domain != 'minuend/usdc/local-stage/v2')
+                    bounce('wrong case domain');
+                if ($request.action != 'submit'){
+                    if (array_length(keys($request)) != 5 OR !var['pending']
+                        OR $request.unit != var['pending'] OR $request.commitment != var['candidate'])
+                        bounce('stale case');
+                    $end = var['submitted_at'] + 3600;
+                    if ($request.action == 'challenge'){
+                        if (timestamp >= $end) bounce('challenge closed');
+                        if (var['candidate'] == var['computed']) bounce('no policy mismatch');
+                        var['rejected_' || $request.commitment] = trigger.address;
+                        var['failed_unit'] = $request.unit;
+                    } else {
+                        if ($request.action != 'expire') bounce('authorization unavailable');
+                        if (timestamp < $end) bounce('challenge open');
+                        // No verified Ed25519 authorization. Never promote on timeout.
+                        var['expired_unit'] = $request.unit;
+                    }
+                    var['pending'] = false;
+                    var['candidate'] = false;
+                    var['computed'] = false;
+                    var['submitted_at'] = false;
+                    return;
+                }
+                if (var['pending']) bounce('pending case');
+                if (array_length(keys($request)) != 7 OR array_length(keys(params)) != 4)
+                    bounce('wrong case fields');
+            }
+            $d = $case ? $request.head : $request;
+            $hex = ($s) => typeof($s) == 'string' AND length($s) == 64 AND has_only($s, '0-9a-f');
+            $uint = ($s) => typeof($s) == 'string' AND starts_with($s, 'n')
+                AND length($s) >= 2 AND length($s) <= 21
+                AND has_only(substring($s, 1), '0-9')
+                AND ($s == 'n0' OR !starts_with($s, 'n0'))
+                AND (length($s) < 21 OR $s <= 'n18446744073709551615');
+            if (!is_assoc($d) OR array_length(keys($d)) != 11
+                OR $d.domain != 'minuend/usdc/local-stage/v2' OR $d.ledger_version != 2)
+                bounce('wrong V2 projection');
+            if (!$case){
+                if (var['checked']) bounce('already checked');
+                if ($d.genesis != var['genesis'] OR $d.previous_commitment != var['pre']
+                    OR $d.commitment != var['post'] OR !is_integer(var['prior_height'])
+                    OR $d.height != var['prior_height'] + 1) bounce('unbound transition');
+                if ($d.balance_root != var['empty_root']) bounce('unverified balance');
+            }
+            if (!$hex($d.genesis) OR !$hex($d.previous_commitment) OR !$hex($d.commitment)
+                OR $d.commitment == $d.previous_commitment
+                OR !is_integer($d.height) OR $d.height < 1 OR $d.height > 4096
+                OR ($case AND $d.height != 1)) bounce('unbound transition');
+            if (!$hex($d.balance_root) OR $d.previous_balance_root != $d.balance_root)
+                bounce('unverified balance');
+            // Rebuild the Rust genesis and empty book from the independent
+            // configuration, never from the submitter's proposed roots.
+            $v = $case ? params.venue : var['venue'];
+            $a = $case ? params.account : var['account'];
+            $owner = $case ? params.owner : var['owner'];
+            $instance = $case ? params.instance : var['instance'];
+            if (($v != 'hl' AND $v != 'lighter') OR !$hex($owner) OR !$hex($instance)
+                OR typeof($a) != 'string' OR length($a) != 42 OR !starts_with($a, '0x')
+                OR !has_only(substring($a, 2), '0-9a-f') OR has_only(substring($a, 2), '0')
+                OR has_only($owner, '0') OR has_only($instance, '0'))
+                bounce('missing ledger configuration');
+            $chain = $v == 'hl' ? '998' : '19529';
+            $token = $v == 'hl' ? '0x2b3370ee501b4a559b57d449569354196457d8ab' : '0x53364c499376d259a9c4332255cbfaf3ea14d678';
+            $epoch = $v == 'hl' ? '8689c4801653330c9f9ba6e42e8f0ff26bf675d6ad48c5911409f69c6a4eb801' : 'c805de65c9bc3d4069873815d1055d52e0549d72721f8fa99251cd44fd43b16b';
+            $gen = '["minuend/usdc/genesis/v2",2,0,6,{"binding":{"venue":"' || $v || '","chain":'
+                || $chain || ',"token":"' || $token || '","account":"' || $a || '","epoch":"'
+                || $epoch || '"},"owner":"' || $owner || '","instance":"' || $instance || '"}]';
+            if (sha256($gen, 'hex') != $d.genesis) bounce('genesis mismatch');
+            $empty = '["minuend/usdc/signed-state/v2",0,6,"' || $v || '",' || $chain || ',"'
+                || $token || '","' || $a || '","' || $epoch
+                || '",[["available","0"],["core","0"],["deposited","0"],["fees","0"],["lost","0"],["paid","0"]]]';
+            if (sha256($empty, 'hex') != $d.balance_root) bounce('empty root mismatch');
+            if ($d.height == 1){
+                $initial = '["minuend/usdc/signed-head/v2","' || $d.genesis || '","' || $d.genesis
+                    || '",0,"0",0,"' || $d.balance_root || '"]';
+                if (sha256($initial, 'hex') != $d.previous_commitment) bounce('initial head mismatch');
+            }
+            if (!$hex($d.entry_id) OR !$uint($d.limit_text) OR !$uint($d.revoked_text))
+                bounce('bad head fields');
+            $msg = '["minuend/usdc/signed-head/v2","' || $d.genesis || '","' || $d.entry_id
+                || '",' || $d.height || ',"' || substring($d.limit_text, 1)
+                || '",' || substring($d.revoked_text, 1) || ',"' || $d.balance_root || '"]';
+            if (sha256($msg, 'hex') != $d.commitment) bounce('head mismatch');
+            if (!$case){
+                var['checked'] = $d.commitment;
+                return;
+            }
+            // Bind all bytes of one Unit. The signature is committed, not verified.
+            $sig = $request.signature;
+            $kind = $request.kind;
+            if (typeof($sig) != 'string' OR length($sig) != 128 OR !has_only($sig, '0-9a-f')
+                OR !$uint($request.value_text) OR ($kind != 'set_limit' AND $kind != 'revoke_through')
+                OR ($kind == 'revoke_through' AND $request.value_text == 'n0'))
+                bounce('bad policy witness');
+            $value = substring($request.value_text, 1);
+            $set = $kind == 'set_limit';
+            $op = $set ? '{"kind":"set_limit","limit":"' || $value || '"}' : '{"kind":"revoke_through","through":' || $value || '}';
+            $encoded = '["minuend/usdc/unit-id/v2",{"body":{"genesis":"' || $d.genesis
+                || '","parent":"' || $d.genesis || '","nonce":1,"op":' || $op
+                || '},"signature":"' || $sig || '"}]';
+            if (sha256($encoded, 'hex') != $d.entry_id) bounce('unit mismatch');
+            if (var['rejected_' || $d.commitment]) bounce('rejected branch');
+            $expected = '["minuend/usdc/signed-head/v2","' || $d.genesis || '","' || $d.entry_id
+                || '",1,"' || ($set ? $value : '0') || '",' || ($set ? '0' : $value)
+                || ',"' || $d.balance_root || '"]';
+            var['pending'] = trigger.unit;
+            var['candidate'] = $d.commitment;
+            var['computed'] = sha256($expected, 'hex');
+            var['submitted_at'] = timestamp;
+        }`
+    }]
+}

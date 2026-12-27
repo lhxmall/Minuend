@@ -17,6 +17,10 @@
 const path = require("path");
 const fs = require("fs");
 
+const proofFile = arg("proof");
+if (!proofFile) throw new Error("missing --proof");
+const proof = require("./tools/legacy_input").readLegacy(proofFile, "challenge");
+
 const aaRoot = path.join(__dirname, "..", "vendor", "aa-testkit");
 const nm = path.join(aaRoot, "node_modules");
 process.env.NODE_PATH = [nm, process.env.NODE_PATH].filter(Boolean).join(path.delimiter);
@@ -85,17 +89,7 @@ async function main() {
       : deploy.dispute_aa_address || process.env.MINUEND_DISPUTE_AA;
   const rollup = deploy.rollup_aa_address || process.env.MINUEND_ROLLUP_AA;
   if (!dispute || !rollup) throw new Error("deployment.json dispute(_risk)_aa_address/rollup_aa_address missing");
-  const proofFile = arg("proof");
-  if (!height || !proofFile) throw new Error("usage: node post_challenge.js --height N --pred deposit --proof proof.json");
-  // #37-2: the proof path used to be stored and never read — the script
-  // then referenced an undefined `proof` and threw ReferenceError before
-  // sending anything. Read and shape-check it here.
-  const proof = (() => {
-    const parsed = JSON.parse(fs.readFileSync(proofFile, "utf8"));
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
-      throw new Error(`proof file ${proofFile} must contain a JSON object`);
-    return parsed;
-  })();
+  if (!height) throw new Error("missing height");
   // #37-2: this script only drives a local aa-testkit devnet. The watcher
   // passes --hub / mnemonic for a production submit; accepting those
   // silently would report a local drill as if it were a live challenge.

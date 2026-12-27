@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+  "crates/minuend-usdc-v2",
   "crates/minuend-types",
   "crates/minuend-account",
   "crates/minuend-dag",

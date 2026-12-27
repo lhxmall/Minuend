@@ -13,6 +13,7 @@ pub mod endval;
 pub mod frame;
 pub mod obyte_hash;
 pub mod poolflow;
+pub mod usdc_v2;
 pub use minuend_state::obyte_merkle;
 /// Test-only vault payee: matches the `payment_joint` fixture payee
 /// ("B"*32) so evidence fixtures verify without env manipulation
@@ -716,6 +717,9 @@ impl Batch {
         prev_root: [u8; 32],
         replay: &mut Engine,
     ) -> Result<(), SettleError> {
+        if self.chain_id != CHAIN_ID {
+            return Err(SettleError::ChainMismatch);
+        }
         let mut scratch = replay.clone();
         let result = self.validate_inner(prev_root, &mut scratch);
         if result.is_ok() {
@@ -1105,10 +1109,38 @@ pub fn unit_frame_from_json(
 /// Header carries scalars (no per-unit arrays); frames carry units/trace/
 /// ops/counts/leaves/evidences. `unit_ids` are re-derived via
 /// `unit_id()`; a legacy header carrying `unit_ids` is cross-checked.
+pub fn check_legacy_header(header: &serde_json::Value) -> Result<(), SettleError> {
+    if header.get("chain_id").and_then(|v| v.as_str()) != Some(CHAIN_ID)
+        || [
+            "ledger_version",
+            "domain",
+            "genesis",
+            "version",
+            "binding",
+            "anchor",
+            "body",
+            "nodes",
+            "commitment",
+            "units",
+        ]
+        .iter()
+        .any(|&k| header.get(k).is_some())
+    {
+        return Err(SettleError::ChainMismatch);
+    }
+    if header.get("assertion_version").and_then(|v| v.as_u64())
+        != Some(u64::from(ASSERTION_VERSION))
+    {
+        return Err(SettleError::RootMismatch);
+    }
+    Ok(())
+}
+
 pub fn batch_from_frames(
     header: &serde_json::Value,
     frames: &[String],
 ) -> Result<Batch, SettleError> {
+    check_legacy_header(header)?;
     let chain_id = header
         .get("chain_id")
         .and_then(|v| v.as_str())
@@ -2617,6 +2649,16 @@ mod tests {
         // Baseline: the untouched header round-trips.
         assert!(batch_from_frames(&header, &frames).is_ok());
 
+        for (field, value) in [
+            ("chain_id", serde_json::json!("usdc-v2")),
+            ("ledger_version", serde_json::json!(2)),
+            ("domain", serde_json::json!("minuend/usdc/signed-state/v2")),
+            ("assertion_version", serde_json::json!(2)),
+        ] {
+            let mut mixed = header.clone();
+            mixed[field] = value;
+            assert!(batch_from_frames(&mixed, &frames).is_err());
+        }
         // 2^32 and 2^32-1 both matter: the boundary stays legal, one past it
         // does not (that is where the old `as u32` wrapped to 0).
         for (key, at_max, over) in [

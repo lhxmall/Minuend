@@ -532,3 +532,43 @@ fn failed_validate_against_does_not_persist_gov_nonce() {
     let _ = std::fs::remove_dir_all(&producer_dir);
     let _ = std::fs::remove_dir_all(&validator_dir);
 }
+
+#[test]
+fn versioned_recovery_preserves_legacy_and_never_falls_back_to_it() {
+    use minuend_exec::runtime::{Recovery, Runtime};
+    let root = temp_store("explicit-route");
+    let pinned = Recovery::SignedUsdcV2 {
+        height: 0,
+        commitment: "untrusted",
+    };
+    assert!(Engine::open_versioned(&root, pinned).is_err());
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+    let Runtime::Legacy(mut legacy) = Engine::open_versioned(&root, Recovery::LegacyObyte).unwrap()
+    else {
+        panic!("wrong ledger")
+    };
+    commit_step(&mut legacy, 1);
+    let expected = legacy.state.state_root();
+    let path = legacy.flush_snapshot().unwrap().unwrap();
+    let original = std::fs::read(&path).unwrap();
+    assert!(Engine::open_versioned(
+        &root,
+        Recovery::SignedUsdcV2 {
+            height: 1,
+            commitment: "invalid"
+        }
+    )
+    .is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    assert_eq!(
+        Engine::load_or_genesis(&root).unwrap().state.state_root(),
+        expected
+    );
+    let separate = temp_store("refuse-fallback");
+    std::fs::create_dir_all(separate.join("usdc-v2/signed")).unwrap();
+    assert!(Engine::load_or_genesis(&separate).is_err());
+    assert!(Engine::load_or_genesis(&separate.join("usdc-v2/signed")).is_err());
+    assert!(stored(&separate).flush_snapshot().is_err());
+    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(separate).unwrap();
+}

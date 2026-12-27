@@ -1,5 +1,7 @@
 # Gap 3 — Oracle Bonded Reporters: No Slashing + Median without TWAP — Design
 
+> **2026-12-27 USDC V2 对照（历史设计保留）：** V2 按可验证外部权益和本地风险限制准入，暂无真实外部价格/仓位证明；旧 TWAP 与罚没不证明场所资产。 见 [V2 当前状态](../USDC-V2-STATUS.md)。
+
 > **HISTORICAL DESIGN RECORD (pre-v2).** Written 2026-08 against the original single-vault-AA settlement (`minuend-mvp-1`, submit/lock/challenge in `minuend_vault.aa`, 50 000-byte submit bond, 64-hex `aa_root`). The code is now settlement v2: `chain_id = minuend-v2`, four AAs, standing pool, no lock / no pay-to-kill, 1024-hex sharded `aa_forest`. File:line refs and AA symbols below describe the OLD architecture — design rationale only. Current state machine: [`../MECHANISMS.md`](../MECHANISMS.md) §10 and `README.md` "Mainnet Roadmap".
 
 > Owner: `DesignOracleSlash` · Status: DESIGN-ONLY · Batch: Mainnet-1..5

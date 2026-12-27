@@ -1,6 +1,10 @@
 English | [简体中文](README.zh-CN.md)
 
+> **USDC V2 development checkpoint (not production):** [current scope and release gates](docs/USDC-V2-STATUS.md), [documentation index](docs/README.md), [unified account design](UNIFIED-ACCOUNT.md). Legacy phase-one protocol remains separate; no external funds or finalization are enabled in the experimental V2 path.
+
 # MINUEND — a unified-account chain settling to Obyte
+
+> [V2 USDC simulation and read-only probes](tools/ua/README.md) use an isolated ledger. The phase-one chain described below still uses Obyte base and lending.
 
 > **Primary repository is on [Radicle](https://app.radicle.xyz/nodes/iris.radicle.network/rad:zAs3weuZxWLfezSjKYcdsyXuEGKY):** `rad:zAs3weuZxWLfezSjKYcdsyXuEGKY` — issues, patches and CI live there; GitHub is a mirror.
 > Clone: `rad clone rad:zAs3weuZxWLfezSjKYcdsyXuEGKY`

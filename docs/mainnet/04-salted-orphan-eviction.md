@@ -1,5 +1,7 @@
 # Gap 6 — Salted Orphan Eviction (DESIGN-ONLY)
 
+> **2026-12-27 USDC V2 对照（历史设计保留）：** V2 需独立校验节点父引用、重放和批次顺序；原有孤儿淘汰策略及常量仅适用于旧 DAG。 见 [V2 当前状态](../USDC-V2-STATUS.md)。
+
 > **HISTORICAL DESIGN RECORD (pre-v2).** Written 2026-08 against the original single-vault-AA settlement (`minuend-mvp-1`, submit/lock/challenge in `minuend_vault.aa`, 50 000-byte submit bond, 64-hex `aa_root`). The code is now settlement v2: `chain_id = minuend-v2`, four AAs, standing pool, no lock / no pay-to-kill, 1024-hex sharded `aa_forest`. File:line refs and AA symbols below describe the OLD architecture — design rationale only. Current state machine: [`../MECHANISMS.md`](../MECHANISMS.md) §10 and `README.md` "Mainnet Roadmap".
 
 > Status: **design v1** · no code edits · read authoritative files only.
