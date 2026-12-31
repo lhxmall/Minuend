@@ -1,11 +1,20 @@
 # Mainnet Roadmap — 11 Gap Designs (2026-08-25)
 
+> **当前路线：** 此目录保存各历史主网缺口的设计记录，每份已注明 USDC V2 对应状态与适用边界。现行路线、阶段验收和抗量子迁移见 [V2 开发状态](../USDC-V2-STATUS.md)。不能将旧设计项或完成勾选直接解释为新账本的验收。
+
+> **Also pre-unified-account.** Since 2026-11 Minuend is a unified-account
+> chain: the order book, fills, isolated margin, funding (doc 06) and the
+> fill predicates are gone, and the settlement layer has 15 AAs (rollup,
+> two dispute slots — the second is the risk AA with its children — and a
+> multi-asset vault). See the top-level README and docs/PROTOCOL.md for the
+> current design.
+
 > **HISTORICAL DESIGN RECORD (pre-v2).** These 11 docs were written against
 > the original `minuend-mvp-1` single-vault-AA settlement (submit/lock/
 > challenge/respond/finalize/withdraw all inside `minuend_vault.aa`,
 > `SUBMIT_BOND_NET = 50 000` bytes, 64-hex `aa_root`). The code has since
 > been restructured to **settlement v2**: `chain_id = 'minuend-v2'`, four AAs
-> (`minuend_rollup` assertion log + `minuend_dispute`/`minuend_dispute_fill`
+> (`minuend_rollup` assertion log + `minuend_dispute` (fill dispute AA removed)
 > one-shot predicates + pure-custody `minuend_vault`), standing pool
 > (`pool >= 1e12`), no lock / no pay-to-kill, and a 1024-hex sharded
 > `aa_forest`. File:line references, AA variable names, bond amounts and
@@ -18,7 +27,7 @@
 |---|---|---|---|
 | 1 | Fraud is freeze-and-rollback | [01-fraud-slashing.md](01-fraud-slashing.md) | Slashing split (50% burn / 50% challenger) + `validity_proof_hash` plug, no matcher re-execution in Oscript |
 | 2 | Deposit self-attested | [02-deposit-independent-verification.md](02-deposit-independent-verification.md) | `temp_data.deposit_evidences` carries Obyte joint JSON, `object_hash.js` recomputed in `validate_against` (0 AA ops v1) |
-| 3 | UnitId grindable | [03-commit-reveal-ordering.md](03-commit-reveal-ordering.md) | v1 `sha256(salt‖unit_id)` salted ordering per epoch (`last_finalized_root/512`), v2 commit-reveal additive |
+| 3 | UnitId grindable | (doc 03 removed in the unified-account refactor) | v1 salted ordering, later desalted; v2 commit-reveal removed |
 | 4 | Orphan eviction arrival-sensitive | [04-salted-orphan-eviction.md](04-salted-orphan-eviction.md) | `argmin sha256(salt‖unit_id)` replaces `.min()`, `note_finalized` mirrors `last_finalized_root`, optional `WantUnits` gossip |
 | 5 | Oracle no slashing + median | [05-oracle-slashing-twap.md](05-oracle-slashing-twap.md) | 50k PERP stake, TWAP ring 256 batches, 500 bps ×3-streak double condition, `SlashOracle` tag 16, per-market `OracleConfig` |
 | 6 | Funding not external | [06-funding-external-anchor.md](06-funding-external-anchor.md) | Funding index = TWAP(external) vs mark premium, `FundingSourceKind` abstraction, caps preserved |
@@ -38,7 +47,7 @@ authoritative narrative lives in `README.md` "Mainnet Roadmap"):**
 |---|---|
 | 01 Fraud slashing | ✅ shipped — dispute verdict path: proven predicate → rollup slashes `5e11` off the operator's standing pool into `slash_reward_<challenger>`, height reopens. `Checkpoint.validity_proof_hash` exists but is carried as an optional header field (not AA-gated). Doc's failed-finalize 50/50 bond split / `claim_slash` handler is the old model |
 | 02 Deposit verification | ✅ shipped — per-frame `e` carries FULL Obyte joint units; `unit_hash(joint)` recomputed in `validate_against` via `minuend_settle::obyte_hash::get_unit_hash`; post_batch.js builds the joints. Doc's AA-side deposit gates superseded (vault AA is pure custody) |
-| 03 Ordering | ✅ shipped, **desalted** — deterministic lex execution; **commit-reveal v2 landed** (`Op::Commit` tag 18 / `Op::Reveal` tag 19, `COMMIT_TTL_HEIGHTS = 16`, ≤ 8 live commits/account, live at height 0) |
+| 03 Ordering | ✅ shipped, **desalted** — deterministic lex execution; commit-reveal v2 **removed** (unified-account refactor) |
 | 04 Salted eviction + gossip | ✅ shipped — `argmin sha256(salt‖unit_id)` eviction, epoch-rotated salt via `Engine::note_finalized`; WantUnits gossip in `crates/minuend-gossip` |
 | 05 Oracle slashing/TWAP | ✅ shipped — stake/unstake (256-height unbond)/slash, TWAP rings, 500 bps ×3-streak + 256-height freshness, `SlashOracle` tag 16; per-market `OracleConfig` |
 | 06 Funding anchor | ✅ shipped — funding-index abstraction live at height 0; operator wiring landed (`Op::UpdateExternalPrice` tag 17, allowlist, staleness fallback) |

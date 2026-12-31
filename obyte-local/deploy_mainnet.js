@@ -1,16 +1,17 @@
 "use strict";
 
-// MINUEND four-AA deployment — Obyte MAINNET (GBYTE collateral).
+// MINUEND AA deployment — Obyte MAINNET (GBYTE collateral).
 //
-// Posts minuend_rollup.aa, minuend_dispute.aa, minuend_dispute_fill.aa and
-// minuend_vault.aa via a light headless wallet (default mainnet hub),
-// binds both dispute AAs, smoke-triggers the vault, and writes
+// Posts EVERY settlement AA in dependency order (aa_plan.js): the health
+// row AAs, the health AA, the eight risk children, the risk AA (second
+// dispute slot), the first dispute AA, the rollup and the vault; binds
+// both dispute AAs to the rollup, smoke-triggers the vault, and writes
 // obyte-local/deployment.json.
 //
 //   MINUEND_DEPLOY_MNEMONIC="word word ... " PERP_ASSET_ID=<44-char id> \
 //     node obyte-local/deploy_mainnet.js   # run issue_perp.js FIRST
 //
-// Needs funded GBYTE (definition posts + 2x20000 bind + smoke). Does NOT
+// Needs funded GBYTE (definition posts + 2 x 20000 binds + smoke). Does NOT
 // fund the 1000 GBYTE standing pool here — the operator funds {pool:1} after
 // verifying deployment.json addresses against the audited sources.
 
@@ -19,6 +20,7 @@ const fs = require("fs");
 
 const { boot } = require("./mainnet_wallet.js");
 const parseOjson = require("ocore/formula/parse_ojson").parse;
+const { BINDS, resolvePlan, makeChashOf } = require("./aa_plan.js");
 
 const PERP_ASSET_ID = process.env.PERP_ASSET_ID;
 if (!PERP_ASSET_ID || PERP_ASSET_ID === "PERP_ASSET_ID_HERE" || PERP_ASSET_ID.length !== 44)
@@ -28,13 +30,6 @@ const CHAIN_ID = "minuend-v2";
 const POOL_FUND_GROSS = 10000000010000; // POOL_MIN 1e12 + 10000 fee for {pool:1}
 const CHALLENGE_SECS = 3600;
 
-function readAa(file) {
-  return fs.readFileSync(path.join(__dirname, "agents", file), "utf8");
-}
-function substitute(src, subs) {
-  for (const [k, v] of Object.entries(subs)) src = src.split(k).join(v);
-  return src;
-}
 function parseAa(src, file) {
   return new Promise((resolve, reject) =>
     parseOjson(src, (err, res) => (err ? reject(new Error(`${file}: ${err}`)) : resolve(res[1])))
@@ -96,58 +91,47 @@ async function main() {
     return new Promise((r) => setTimeout(r, 30000));
   }
 
-  // 1. Dispute AAs FIRST (#13): their definitions carry no rollup address,
-  // the rollup hardcodes THEM — mutual hardcoding would be a chash cycle.
-  const disputeSrc = readAa("minuend_dispute.aa");
-  const fillSrc = readAa("minuend_dispute_fill.aa");
-  const disputeDef = ["autonomous agent", await parseAa(disputeSrc, "minuend_dispute.aa")];
-  const fillDef = ["autonomous agent", await parseAa(fillSrc, "minuend_dispute_fill.aa")];
-  const dispute = await postDefinition(disputeDef, "dispute");
-  const fill = await postDefinition(fillDef, "fill");
-  await waitBeat(dispute.unit, "dispute");
+  // 1. Resolve every address up front (pure function of the sources),
+  // then post in dependency order: no definition hardcodes an address
+  // that is posted after it, so there is no chash cycle (#13).
+  const plan = resolvePlan(PERP_ASSET_ID, makeChashOf(parseOjson, objectHash));
+  const posted = {};
+  for (const [name, aa] of Object.entries(plan)) {
+    const def = ["autonomous agent", await parseAa(aa.src, aa.file)];
+    const r = await postDefinition(def, name);
+    if (r.address !== aa.address) throw new Error(`${name}: posted ${r.address}, planned ${aa.address}`);
+    posted[name] = r;
+    await waitBeat(r.unit, name);
+  }
 
-  // 2. Rollup with both dispute addresses hardcoded, then the vault.
-  const rollupSrc = substitute(readAa("minuend_rollup.aa"), {
-    DISPUTE_AA_HERE: dispute.address,
-    DISPUTE_FILL_AA_HERE: fill.address,
-  });
-  const rollupDef = ["autonomous agent", await parseAa(rollupSrc, "minuend_rollup.aa")];
-  const rollup = await postDefinition(rollupDef, "rollup");
-  await waitBeat(rollup.unit, "rollup");
-
-  const vaultSrc = substitute(readAa("minuend_vault.aa"), {
-    ROLLUP_AA_HERE: rollup.address,
-    PERP_ASSET_ID_HERE: PERP_ASSET_ID,
-  });
-  const vaultDef = ["autonomous agent", await parseAa(vaultSrc, "minuend_vault.aa")];
-  const vault = await postDefinition(vaultDef, "vault");
-  await waitBeat(vault.unit, "vault");
-
-  // 3. Bind both dispute AAs (20000 each, rollup address in trigger data);
-  // assert via AA state.
-  await triggerAa(
-    { to: dispute.address, amount: 20000, data: { bind: 1, rollup: rollup.address } },
-    "dispute bind"
-  );
-  await triggerAa(
-    { to: fill.address, amount: 20000, data: { bind_fill: 1, rollup: rollup.address } },
-    "fill bind"
-  );
-  await waitBeat("binds", "bind");
-  const state = await readAaState(rollup.address);
-  if (String(state.dispute_aa) !== String(dispute.address))
-    throw new Error("dispute_aa not bound: " + JSON.stringify(state.dispute_aa));
-  if (String(state.dispute_fill_aa) !== String(fill.address))
-    throw new Error("dispute_fill_aa not bound: " + JSON.stringify(state.dispute_fill_aa));
+  // 2. Bind both dispute AAs (20000 each, rollup address in trigger data);
+  // assert via the rollup's state.
+  for (const [name] of BINDS) {
+    await triggerAa(
+      { to: posted[name].address, amount: 20000, data: { bind: 1, rollup: posted.rollup.address } },
+      `${name} bind`
+    );
+  }
+  await waitBeat("binds", "binds");
+  const state = await readAaState(posted.rollup.address);
+  for (const [name, v] of BINDS) {
+    if (String(state[v]) !== String(posted[name].address))
+      throw new Error(`${v} not bound to ${name}: ` + JSON.stringify(state[v]));
+  }
   console.log("both dispute AAs bound");
 
-  // 4. Write deployment.json.
+  // 3. Write deployment.json.
   const info = {
     network: "mainnet",
-    rollup_aa_address: rollup.address,
-    dispute_aa_address: dispute.address,
-    dispute_fill_aa_address: fill.address,
-    vault_aa_address: vault.address,
+    rollup_aa_address: posted.rollup.address,
+    dispute_aa_address: posted.dispute.address,
+    // Keys post_challenge.js reads: the risk AA (second dispute slot) and
+    // every child it routes predicates to.
+    dispute_risk_aa_address: posted.risk.address,
+    vault_aa_address: posted.vault.address,
+    ...Object.fromEntries(
+      ["supply", "borrow", "repay", "lpin", "lpout", "venue", "vpost", "vpos", "frame", "fend", "eval", "eint", "pflow", "pfchain", "pfsum", "liq", "liqx", "liqp", "liqs", "bond", "liqv", "liqm", "health", "hbal", "hloan"].map((n) => [`dispute_${n}_aa_address`, posted[n].address])
+    ),
     perp_asset_id: PERP_ASSET_ID,
     chain_id: CHAIN_ID,
     pool_fund_gross: POOL_FUND_GROSS,
@@ -163,7 +147,7 @@ async function main() {
   // when the AA actually accepted the deposit.
   let smokeOutcome;
   try {
-    const unit = await triggerAa({ to: vault.address, amount: 10001, data: { deposit: 1 } }, "vault smoke");
+    const unit = await triggerAa({ to: posted.vault.address, amount: 10001, data: { deposit: 1 } }, "vault smoke");
     // Wait a beat, then confirm the vault AA state still answers (the AA
     // existed before the smoke, so a bounced deposit is not detectable from
     // state; the honest claim is "submitted and propagated").

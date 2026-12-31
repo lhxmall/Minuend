@@ -1,42 +1,19 @@
 use minuend_types::{
-    bps, funding_notional_usd, funding_rate_bps, funding_rate_cash, notional_usd,
-    signed_notional_usd, AccountId, MarketId, MarketParams, Price, Qty, Side, Usd, IM_RATE_BPS,
-    LIQ_RATIO_BPS, MM_RATE_BPS, PRICE_SCALE, QTY_SCALE, REDUCE_ONLY_RATIO_BPS, USD_SCALE,
+    AccountId, AssetId, AssetInfo, Price, Usd, COLLATERAL_ASSET, MAX_ASSETS_PER_ACCOUNT,
+    PRICE_SCALE, USD_SCALE,
 };
 use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct Position {
-    pub market: MarketId,
-    pub qty: i64,
-    pub entry_price: Price,
-    /// Margin mode seeded from the opening fill's order. Once the position
-    /// exists this flag is authoritative (mode cannot change mid-position).
-    #[serde(default)]
-    pub isolated: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Account {
     pub id: AccountId,
-    pub collateral: Usd,
-    pub realized_pnl: Usd,
-    pub positions: BTreeMap<MarketId, Position>,
-    /// Per-market escrowed isolated margin (USD_SCALE units). Money here has
-    /// already left `collateral`: `collateral + Σisolated_margin + Σlive
-    /// order margin_left` only changes via deposit/withdraw/PnL.
-    #[serde(default)]
-    pub isolated_margin: BTreeMap<MarketId, Usd>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct RiskSnapshot {
-    pub equity: Usd,
-    pub mm: Usd,
-    pub im: Usd,
-    pub margin_ratio_bps: Option<u64>,
-    pub liquidatable: bool,
-    pub reduce_only: bool,
+    /// Per-asset balances in each asset's ledger units. Asset 0
+    /// ([`COLLATERAL_ASSET`]) is the old single `collateral` and is always
+    /// present. Balances are signed for the health math, but no current
+    /// op drives one below zero. Positions live at external venues now
+    /// (E2 `VenueAccount`); the in-account order-book positions and
+    /// realized PnL are gone (E3).
+    pub balances: BTreeMap<AssetId, Usd>,
 }
 
 #[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
@@ -45,684 +22,278 @@ pub enum AccountError {
     Insufficient,
     #[error("overflow")]
     Overflow,
-    #[error("qty too large")]
-    QtyTooLarge,
     #[error("non-positive amount")]
     NonPositive,
-    /// A market-level risk rejection raised outside the account itself (a
-    /// legacy leveraged `spot_only` market whose mark is frozen). Maps to
-    /// `RejectReason::Risk` at the engine boundary.
-    #[error("risk")]
-    Risk,
+    #[error("too many assets")]
+    TooManyAssets,
+}
+
+/// Unified-account health (D2), in `USD_SCALE` units:
+///
+/// `health = Σ max(bal, 0) × price × (1 − haircut) − Σ max(−bal, 0) × price
+///           − borrowed − venue_liability`
+///
+/// * an asset counts only through its collateral weight (`collateral`
+///   flag and haircut; self-issued assets default to weight 0);
+/// * an unpriced asset adds nothing; an unpriced NEGATIVE balance cannot
+///   be valued at all and makes the account unhealthy (`unpriced_debt`);
+/// * `borrowed` and `venue_liability` are the lending-pool debt (E1) and
+///   the venue-reported liabilities (E2); both are zero until those land.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Health {
+    /// Haircut value of every positive balance.
+    pub collateral_value: Usd,
+    /// Full value of negative balances plus the external liabilities.
+    pub liabilities: Usd,
+    /// `collateral_value − liabilities`.
+    pub health: Usd,
+    /// Some negative balance has no oracle price.
+    pub unpriced_debt: bool,
+}
+
+impl Health {
+    /// Healthy = non-negative health and every debt priced.
+    pub fn is_healthy(&self) -> bool {
+        self.health >= 0 && !self.unpriced_debt
+    }
+}
+
+/// USD value (`USD_SCALE` units) of `amount` ledger units of an asset with
+/// `decimals` places at `price` (USD per whole token × `PRICE_SCALE`).
+/// Saturates instead of overflowing: values that large are far past any
+/// real balance and only need to compare correctly.
+pub fn asset_value_usd(amount: Usd, price: Price, decimals: u8) -> Usd {
+    let unit = 10i128.checked_pow(u32::from(decimals)).unwrap_or(i128::MAX);
+    let den = (PRICE_SCALE as i128).saturating_mul(unit);
+    let num = amount
+        .checked_mul(i128::from(price))
+        .and_then(|v| v.checked_mul(USD_SCALE as i128));
+    match num {
+        Some(n) => n / den,
+        // Divide first when the product would overflow (loses sub-unit
+        // precision only for astronomically large positions).
+        None => (amount / den)
+            .saturating_mul(i128::from(price))
+            .saturating_mul(USD_SCALE as i128),
+    }
 }
 
 impl Account {
     pub fn new(id: AccountId) -> Self {
-        Self {
-            id,
-            collateral: 0,
-            realized_pnl: 0,
-            positions: BTreeMap::new(),
-            isolated_margin: BTreeMap::new(),
-        }
+        let mut balances = BTreeMap::new();
+        balances.insert(COLLATERAL_ASSET, 0);
+        Self { id, balances }
     }
 
-    /// `cash_per_bp` is `Some(usd_per_unit)` on funding-rate markets: the
-    /// reducing fill then realizes rate-delta cash instead of the encoded
-    /// price delta (whose dollar scale there is meaningless). `None` keeps
-    /// today's `realize` path.
-    #[allow(clippy::too_many_arguments)]
-    pub fn apply_fill(
-        &mut self,
-        side: Side,
-        _is_taker: bool,
-        price: Price,
-        qty: Qty,
-        market: MarketId,
-        cash_per_bp: Option<u64>,
-        post: Usd,
-        isolated: bool,
-    ) -> Result<(), AccountError> {
-        if qty > i64::MAX as u64 {
-            return Err(AccountError::QtyTooLarge);
+    /// Balance of `asset` (0 when the account never held it).
+    pub fn balance(&self, asset: AssetId) -> Usd {
+        self.balances.get(&asset).copied().unwrap_or(0)
+    }
+
+    /// Asset-0 balance (the old `collateral`).
+    pub fn collateral(&self) -> Usd {
+        self.balance(COLLATERAL_ASSET)
+    }
+
+    /// Mutable asset-0 balance.
+    pub fn collateral_mut(&mut self) -> &mut Usd {
+        self.balances.entry(COLLATERAL_ASSET).or_insert(0)
+    }
+
+    /// Add `amount` (>= 0) of `asset`. A new asset row is refused once
+    /// the account already holds [`MAX_ASSETS_PER_ACCOUNT`] assets.
+    pub fn credit_asset(&mut self, asset: AssetId, amount: Usd) -> Result<(), AccountError> {
+        if amount < 0 {
+            return Err(AccountError::NonPositive);
         }
-        let delta: i64 = match side {
-            Side::Bid => qty as i64,
-            Side::Ask => -(qty as i64),
-        };
-        let pos = self.positions.get(&market).cloned().unwrap_or(Position {
-            market,
-            qty: 0,
-            entry_price: 0,
-            isolated,
-        });
-        let old = pos.qty;
-        // Seed-only: a flat account takes the fill's order mode; an existing
-        // position keeps its flag (Step 4's mode gate rejects mismatches).
-        let seed = if old == 0 { isolated } else { pos.isolated };
-        // Whether this fill creates or grows open quantity (as opposed to a
-        // pure reduce). Decides where `post` lands: into the bucket when it
-        // backs new exposure, back to collateral when it was escrow for a
-        // reduce phase that never opened.
-        let mut produced_open = false;
-        if old == 0 || same_sign(old, delta) {
-            produced_open = true;
-            let new_qty = old.checked_add(delta).ok_or(AccountError::Overflow)?;
-            let entry = if old == 0 {
-                price
-            } else {
-                vwap(old.unsigned_abs(), pos.entry_price, qty, price)
-            };
-            self.positions.insert(
-                market,
-                Position {
-                    market,
-                    qty: new_qty,
-                    entry_price: entry,
-                    isolated: seed,
-                },
-            );
-        } else {
-            let close = old.unsigned_abs().min(delta.unsigned_abs());
-            // Isolated close releases a proportional share of the bucket into
-            // collateral BEFORE realized PnL settles, so a loss lands on
-            // released margin first and the bucket never goes negative. A
-            // full close (`close == old_abs`) empties the bucket exactly.
-            if pos.isolated {
-                let old_abs = old.unsigned_abs();
-                if old_abs > 0 {
-                    if let Some(bucket) = self.isolated_margin.get_mut(&market) {
-                        let release = *bucket * i128::from(close) / i128::from(old_abs);
-                        let release = release.clamp(0, *bucket);
-                        *bucket -= release;
-                        self.collateral = self
-                            .collateral
-                            .checked_add(release)
-                            .ok_or(AccountError::Overflow)?;
-                    }
-                }
-            }
-            let pnl = match cash_per_bp {
-                None => realize(old, pos.entry_price, price, close),
-                // Sign follows the position: long profits when the exit
-                // rate exceeds the entry rate, short the reverse.
-                Some(usd) => funding_rate_cash(
-                    if old > 0 {
-                        close as i64
-                    } else {
-                        -(close as i64)
-                    },
-                    funding_rate_bps(price) - funding_rate_bps(pos.entry_price),
-                    usd,
-                ),
-            };
-            // Settle realized PnL into spendable collateral immediately so
-            // winners can withdraw profits and the withdrawal-proof leaf
-            // (which commits collateral only) reflects true solvency.
-            // `realized_pnl` remains a cumulative statistic only.
-            self.collateral = self
-                .collateral
-                .checked_add(pnl)
-                .ok_or(AccountError::Overflow)?;
-            self.realized_pnl = self.realized_pnl.saturating_add(pnl);
-            let leftover = (old.unsigned_abs() as i64) - (close as i64);
-            if leftover == 0 {
-                let open = delta.unsigned_abs() - close;
-                if open == 0 {
-                    self.positions.remove(&market);
-                } else {
-                    produced_open = true;
-                    self.positions.insert(
-                        market,
-                        Position {
-                            market,
-                            qty: if delta > 0 {
-                                open as i64
-                            } else {
-                                -(open as i64)
-                            },
-                            entry_price: price,
-                            isolated: seed,
-                        },
-                    );
-                }
-            } else {
-                let signed = if old > 0 { leftover } else { -leftover };
-                self.positions.insert(
-                    market,
-                    Position {
-                        market,
-                        qty: signed,
-                        entry_price: pos.entry_price,
-                        isolated: seed,
-                    },
-                );
-            }
+        if !self.balances.contains_key(&asset) && self.balances.len() >= MAX_ASSETS_PER_ACCOUNT {
+            return Err(AccountError::TooManyAssets);
         }
-        if let Some(p) = self.positions.get(&market) {
-            if p.qty == 0 {
-                self.positions.remove(&market);
-            }
+        let bal = self.balances.entry(asset).or_insert(0);
+        *bal = bal.checked_add(amount).ok_or(AccountError::Overflow)?;
+        Ok(())
+    }
+
+    /// Remove `amount` (> 0) of `asset`; never goes below zero (health is
+    /// the caller's check). A non-collateral row that reaches zero
+    /// is dropped so it stops counting against the asset cap (its `W`, if
+    /// any, stays committed through the withdrawal ledger).
+    pub fn debit_asset(&mut self, asset: AssetId, amount: Usd) -> Result<(), AccountError> {
+        if amount <= 0 {
+            return Err(AccountError::NonPositive);
         }
-        // Post placement: open quantity escrows into the bucket (or tops up
-        // an existing one); a pure-reduce post is returned escrow. Entries
-        // are never deleted — a 0 entry is pending escrow for a live flip
-        // order or a harmless zero.
-        if post != 0 {
-            if produced_open {
-                *self.isolated_margin.entry(market).or_insert(0) += post;
-            } else {
-                self.collateral = self
-                    .collateral
-                    .checked_add(post)
-                    .ok_or(AccountError::Overflow)?;
-            }
+        let bal = self
+            .balances
+            .get_mut(&asset)
+            .ok_or(AccountError::Insufficient)?;
+        if *bal < amount {
+            return Err(AccountError::Insufficient);
+        }
+        *bal -= amount;
+        if *bal == 0 && asset != COLLATERAL_ASSET {
+            self.balances.remove(&asset);
         }
         Ok(())
     }
 
-    pub fn snapshot(
+    /// Health of the account at `prices` under the `assets` registry, with
+    /// `external_liabilities` (lending debt + venue liabilities, USD) on
+    /// top. See [`Health`].
+    pub fn health(
         &self,
-        marks: &BTreeMap<MarketId, Price>,
-        params: &BTreeMap<MarketId, MarketParams>,
-    ) -> RiskSnapshot {
-        let mut upnl: Usd = 0;
-        let mut mm: Usd = 0;
-        let mut im: Usd = 0;
-        // Positions in markets without a mark are excluded from equity/margin
-        // and force reduce-only: a zero mark would fabricate full-notional
-        // "losses" (longs) or "profits" (shorts) while zeroing margin needs.
-        let mut has_unmarked = false;
-        for (m, pos) in &self.positions {
-            // Isolation: cross equity/risk never sees isolated positions —
-            // their losses stop at their own bucket (see `isolated_risk`).
-            if pos.isolated {
-                continue;
-            }
-            let mark = match marks.get(m).copied() {
-                Some(p) if p != 0 => p,
-                _ => {
-                    has_unmarked = true;
-                    continue;
+        prices: &BTreeMap<AssetId, Price>,
+        assets: &BTreeMap<AssetId, AssetInfo>,
+        external_liabilities: Usd,
+    ) -> Health {
+        let mut collateral_value: Usd = 0;
+        let mut liabilities: Usd = external_liabilities.max(0);
+        let mut unpriced_debt = false;
+        for (asset, bal) in &self.balances {
+            let price = prices.get(asset).copied().filter(|p| *p > 0);
+            let info = assets.get(asset);
+            let decimals = info.map(|i| i.decimals).unwrap_or(0);
+            if *bal > 0 {
+                let (Some(px), Some(info)) = (price, info) else {
+                    continue; // unpriced or unregistered: no value
+                };
+                let value = asset_value_usd(*bal, px, decimals);
+                let weighted =
+                    value.saturating_mul(i128::from(info.collateral_weight_bps())) / 10_000;
+                collateral_value = collateral_value.saturating_add(weighted);
+            } else if *bal < 0 {
+                match price {
+                    Some(px) => {
+                        liabilities =
+                            liabilities.saturating_add(asset_value_usd(-*bal, px, decimals));
+                    }
+                    None => unpriced_debt = true,
                 }
-            };
-            let (u, m2, i2) = position_risk(pos, mark, params);
-            upnl += u;
-            mm += m2;
-            im += i2;
+            }
         }
-        // Realized PnL settles into `collateral` at close time, so equity is
-        // collateral + unrealized. realized_pnl is a cumulative stat only.
-        let equity = self.collateral + upnl;
-        let margin_ratio_bps = if mm == 0 {
-            None
-        } else if equity < 0 {
-            Some(0)
-        } else {
-            Some((equity.saturating_mul(10_000) / mm) as u64)
-        };
-        let liquidatable = mm > 0 && equity * 10_000 <= mm * i128::from(LIQ_RATIO_BPS);
-        let reduce_only =
-            has_unmarked || (mm > 0 && equity * 10_000 <= mm * i128::from(REDUCE_ONLY_RATIO_BPS));
-        RiskSnapshot {
-            equity,
-            mm,
-            im,
-            margin_ratio_bps,
-            liquidatable,
-            reduce_only,
-        }
-    }
-
-    /// Risk of `market`'s position when it is isolated: equity is the
-    /// position's own bucket plus its unrealized PnL, so losses stop at the
-    /// bucket and never touch cross collateral. No position, or a cross
-    /// position: a trivial snapshot that is never liquidatable/reduce-only
-    /// (the cross `snapshot` is the authority there). Missing mark: the
-    /// bucket alone with reduce-only forced — uPnL is unknowable, so the
-    /// position can only shrink.
-    pub fn isolated_risk(
-        &self,
-        market: MarketId,
-        marks: &BTreeMap<MarketId, Price>,
-        params: &BTreeMap<MarketId, MarketParams>,
-    ) -> RiskSnapshot {
-        let trivial = |equity: Usd, reduce_only: bool| RiskSnapshot {
-            equity,
-            mm: 0,
-            im: 0,
-            margin_ratio_bps: None,
-            liquidatable: false,
-            reduce_only,
-        };
-        let pos = match self.positions.get(&market) {
-            Some(p) if p.isolated => p,
-            _ => return trivial(self.collateral, false),
-        };
-        let bucket = self.isolated_margin.get(&market).copied().unwrap_or(0);
-        let mark = match marks.get(&market).copied() {
-            Some(p) if p != 0 => p,
-            _ => return trivial(bucket, true),
-        };
-        let (upnl, mm, im) = position_risk(pos, mark, params);
-        let equity = bucket + upnl;
-        let margin_ratio_bps = if mm == 0 {
-            None
-        } else if equity < 0 {
-            Some(0)
-        } else {
-            Some((equity.saturating_mul(10_000) / mm) as u64)
-        };
-        let liquidatable = mm > 0 && equity * 10_000 <= mm * i128::from(LIQ_RATIO_BPS);
-        let reduce_only = mm > 0 && equity * 10_000 <= mm * i128::from(REDUCE_ONLY_RATIO_BPS);
-        RiskSnapshot {
-            equity,
-            mm,
-            im,
-            margin_ratio_bps,
-            liquidatable,
-            reduce_only,
+        Health {
+            collateral_value,
+            liabilities,
+            health: collateral_value.saturating_sub(liabilities),
+            unpriced_debt,
         }
     }
 
     pub fn credit(&mut self, amount: Usd) -> Result<(), AccountError> {
-        if amount < 0 {
-            return Err(AccountError::NonPositive);
-        }
-        self.collateral = self
-            .collateral
-            .checked_add(amount)
-            .ok_or(AccountError::Overflow)?;
-        Ok(())
+        self.credit_asset(COLLATERAL_ASSET, amount)
     }
-
-    pub fn debit(
-        &mut self,
-        amount: Usd,
-        marks: &BTreeMap<MarketId, Price>,
-        params: &BTreeMap<MarketId, MarketParams>,
-    ) -> Result<(), AccountError> {
-        if amount <= 0 {
-            return Err(AccountError::NonPositive);
-        }
-        if self.collateral < amount {
-            return Err(AccountError::Insufficient);
-        }
-        self.collateral -= amount;
-        let snap = self.snapshot(marks, params);
-        if snap.reduce_only {
-            self.collateral += amount;
-            return Err(AccountError::Insufficient);
-        }
-        Ok(())
-    }
-}
-
-fn same_sign(a: i64, b: i64) -> bool {
-    (a > 0 && b > 0) || (a < 0 && b < 0)
-}
-
-/// Per-position (unrealized PnL, mm, im) at `mark`, verbatim from the
-/// pooled `snapshot` math: funding-rate markets scale off the listing
-/// multiplier, regular markets off notional. Shared by `snapshot` (cross)
-/// and `isolated_risk`.
-fn position_risk(
-    pos: &Position,
-    mark: Price,
-    params: &BTreeMap<MarketId, MarketParams>,
-) -> (Usd, Usd, Usd) {
-    let m = &pos.market;
-    // Per-market margin rates; a market absent from the map (stale
-    // book, e.g. unit tests) falls back to the genesis rates.
-    let fp = params.get(m).filter(|p| p.funding_rate);
-    if let Some(p) = fp {
-        // Funding-rate market: money scales with the listing-time
-        // multiplier — book/marks there encode bps, not dollars.
-        let notional = funding_notional_usd(pos.qty.unsigned_abs(), p.usd_per_unit);
-        let upnl = funding_rate_cash(
-            pos.qty,
-            funding_rate_bps(mark) - funding_rate_bps(pos.entry_price),
-            p.usd_per_unit,
-        );
-        return (upnl, bps(notional, p.mm_bps), bps(notional, p.im_bps));
-    }
-    let im_bps = params.get(m).map(|p| p.im_bps).unwrap_or(IM_RATE_BPS);
-    let mm_bps = params.get(m).map(|p| p.mm_bps).unwrap_or(MM_RATE_BPS);
-    let upnl = signed_notional_usd(pos.qty, mark) - signed_notional_usd(pos.qty, pos.entry_price);
-    let abs_n = notional_usd(pos.qty.unsigned_abs(), mark).abs();
-    (upnl, bps(abs_n, mm_bps), bps(abs_n, im_bps))
-}
-
-fn vwap(old_qty: Qty, old_px: Price, fill_qty: Qty, fill_px: Price) -> Price {
-    // Signed i128 math: prices may print negative while quantities stay
-    // non-negative; truncation toward zero matches `realize` below.
-    let num = i128::from(old_qty) * i128::from(old_px) + i128::from(fill_qty) * i128::from(fill_px);
-    let den = i128::from(old_qty) + i128::from(fill_qty);
-    (num / den) as Price
-}
-
-fn realize(old_qty: i64, entry: Price, exit: Price, reduce_qty: Qty) -> Usd {
-    let signed = if old_qty > 0 {
-        i128::from(exit) - i128::from(entry)
-    } else {
-        i128::from(entry) - i128::from(exit)
-    };
-    // Scale up BEFORE dividing: `x / PRICE_SCALE * USD_SCALE` truncates
-    // toward zero on every partial step (fixed by multiplying first).
-    signed * i128::from(reduce_qty) * i128::from(USD_SCALE)
-        / i128::from(PRICE_SCALE)
-        / i128::from(QTY_SCALE)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use minuend_types::{BTC_USD, PRICE_SCALE, QTY_SCALE, USD_SCALE};
-
-    fn marks(px: Price) -> BTreeMap<MarketId, Price> {
-        let mut m = BTreeMap::new();
-        m.insert(BTC_USD, px);
-        m
-    }
+    use minuend_types::{PRICE_SCALE, USD_SCALE};
 
     #[test]
-    fn long_then_mark_up_increases_equity() {
+    fn per_asset_balances_are_independent() {
         let mut a = Account::new(AccountId([1; 32]));
-        a.credit(10_000 * USD_SCALE as i128).unwrap();
-        a.apply_fill(
-            Side::Bid,
-            true,
-            100_000 * PRICE_SCALE as i64,
-            QTY_SCALE,
-            BTC_USD,
-            None,
-            0,
-            false,
-        )
-        .unwrap();
-        let before = a
-            .snapshot(&marks(100_000 * PRICE_SCALE as i64), &BTreeMap::new())
-            .equity;
-        let after = a
-            .snapshot(&marks(110_000 * PRICE_SCALE as i64), &BTreeMap::new())
-            .equity;
-        assert!(after > before);
+        assert_eq!(a.balances.len(), 1, "asset 0 always present");
+        let perp = minuend_types::PERP_ASSET_ID;
+        a.credit_asset(perp, 50).unwrap();
+        a.credit(7).unwrap();
+        assert_eq!(a.balance(perp), 50);
+        assert_eq!(a.collateral(), 7);
+        assert!(a.debit_asset(perp, 51).is_err());
+        a.debit_asset(perp, 50).unwrap();
+        assert_eq!(a.balance(perp), 0);
+        assert_eq!(a.collateral(), 7);
+        assert!(a.credit_asset(perp, -1).is_err());
     }
-    #[test]
-    fn negative_mark_keeps_margin_positive() {
-        let mut a = Account::new(AccountId([1; 32]));
-        a.credit(100_000 * USD_SCALE as i128).unwrap();
-        a.apply_fill(
-            Side::Bid,
-            true,
-            -100_000 * PRICE_SCALE as i64,
-            QTY_SCALE,
-            BTC_USD,
-            None,
-            0,
-            false,
-        )
-        .unwrap();
-        // Long 1 @ -100k, mark -90k: upnl = (-90k) - (-100k) = +10k.
-        let s = a.snapshot(&marks(-90_000 * PRICE_SCALE as i64), &BTreeMap::new());
-        assert_eq!(s.equity, 110_000 * USD_SCALE as i128);
-        // Margin is charged on |notional| = 90k: mm = 5% = 4500, im = 9000.
-        assert_eq!(s.mm, 4_500 * USD_SCALE as i128);
-        assert_eq!(s.im, 9_000 * USD_SCALE as i128);
-        // A negative mark is a real mark: no unmarked flag, no liquidation.
-        assert!(!s.reduce_only);
-        assert!(!s.liquidatable);
+
+    fn px(usd: i64) -> Price {
+        usd * PRICE_SCALE as i64
     }
 
     #[test]
-    fn close_long_at_profit() {
+    fn health_sums_haircut_values_minus_liabilities() {
+        let mut assets = minuend_types::genesis_assets();
+        // Asset 0 (6 decimals) at $1 with a 10% haircut; asset 2 is a
+        // collateral token with 8 decimals at $50 and a 50% haircut.
+        assets.get_mut(&COLLATERAL_ASSET).unwrap().haircut_bps = 1_000;
+        let mut t2 = assets[&COLLATERAL_ASSET].clone();
+        t2.decimals = 8;
+        t2.haircut_bps = 5_000;
+        assets.insert(AssetId(2), t2);
+        let prices: BTreeMap<AssetId, Price> =
+            [(COLLATERAL_ASSET, px(1)), (AssetId(2), px(50))].into();
         let mut a = Account::new(AccountId([1; 32]));
-        a.credit(10_000 * USD_SCALE as i128).unwrap();
-        a.apply_fill(
-            Side::Bid,
-            true,
-            100_000 * PRICE_SCALE as i64,
-            QTY_SCALE,
-            BTC_USD,
-            None,
-            0,
-            false,
-        )
-        .unwrap();
-        a.apply_fill(
-            Side::Ask,
-            true,
-            110_000 * PRICE_SCALE as i64,
-            QTY_SCALE,
-            BTC_USD,
-            None,
-            0,
-            false,
-        )
-        .unwrap();
-        assert!(a.positions.is_empty());
-        // PnL settles into collateral: 10k deposit + 10k profit.
-        assert_eq!(a.collateral, 20_000 * USD_SCALE as i128);
+        a.credit(1_000 * USD_SCALE as i128).unwrap(); // $1000 → $900
+        a.credit_asset(AssetId(2), 2 * 100_000_000).unwrap(); // 2 × $50 → $50
+        let h = a.health(&prices, &assets, 0);
+        assert_eq!(h.collateral_value, 950 * USD_SCALE as i128);
+        assert_eq!(h.health, 950 * USD_SCALE as i128);
+        assert!(h.is_healthy());
+        // External liabilities (borrow + venue) come straight off.
+        let h = a.health(&prices, &assets, 1_000 * USD_SCALE as i128);
+        assert_eq!(h.health, -50 * USD_SCALE as i128);
+        assert!(!h.is_healthy());
     }
 
     #[test]
-    fn profitable_pnl_is_withdrawable() {
-        let mut a = Account::new(AccountId([1; 32]));
-        a.credit(10_000 * USD_SCALE as i128).unwrap();
-        a.apply_fill(
-            Side::Bid,
-            true,
-            100_000 * PRICE_SCALE as i64,
-            QTY_SCALE,
-            BTC_USD,
-            None,
-            0,
-            false,
-        )
-        .unwrap();
-        a.apply_fill(
-            Side::Ask,
-            true,
-            110_000 * PRICE_SCALE as i64,
-            QTY_SCALE,
-            BTC_USD,
-            None,
-            0,
-            false,
-        )
-        .unwrap();
-        let m = marks(110_000 * PRICE_SCALE as i64);
-        // Full balance (deposit + settled profit) is withdrawable.
-        a.debit(20_000 * USD_SCALE as i128, &m, &BTreeMap::new())
-            .unwrap();
-        assert_eq!(a.collateral, 0);
-    }
-    #[test]
-    fn margin_ratio_liq_boundary() {
-        let mut a = Account::new(AccountId([1; 32]));
-        a.apply_fill(
-            Side::Bid,
-            true,
-            2_000 * PRICE_SCALE as i64,
-            QTY_SCALE,
-            BTC_USD,
-            None,
-            0,
-            false,
-        )
-        .unwrap();
-        let mark = 2_000 * PRICE_SCALE as i64;
-        let mm = a.snapshot(&marks(mark), &BTreeMap::new()).mm;
-        assert_eq!(mm, 100 * USD_SCALE as i128);
-        a.collateral = 105 * USD_SCALE as i128;
-        let s = a.snapshot(&marks(mark), &BTreeMap::new());
-        assert!(s.liquidatable);
-        a.collateral = 104 * USD_SCALE as i128;
-        let s = a.snapshot(&marks(mark), &BTreeMap::new());
-        assert!(s.liquidatable);
-        a.collateral = 106 * USD_SCALE as i128;
-        let s = a.snapshot(&marks(mark), &BTreeMap::new());
-        assert!(!s.liquidatable);
-    }
-
-    #[test]
-    fn funding_rate_upnl_uses_multiplier() {
-        use minuend_types::{encode_funding_price, funding_rate_cash};
-        let mut p = minuend_types::genesis_params();
-        p.funding_rate = true;
-        p.usd_per_unit = 10_000;
-        p.im_bps = 100;
-        p.mm_bps = 50;
-        let mut params = BTreeMap::new();
-        params.insert(MarketId(2), p);
-        let mut marks = BTreeMap::new();
-        let entry = encode_funding_price(12);
-        let mark = encode_funding_price(20);
-        marks.insert(MarketId(2), mark);
-        let mut a = Account::new(AccountId([1; 32]));
-        a.apply_fill(
-            Side::Bid,
-            true,
-            entry,
-            QTY_SCALE,
-            MarketId(2),
-            Some(10_000),
-            0,
-            false,
-        )
-        .unwrap();
-        // 1 unit long, rate moved 12 → 20 bps: 8 bp on $10_000/unit = $8.
-        // The encoded-price delta would book ~$0.0008 — a 10^4 mismatch.
-        let expected = funding_rate_cash(QTY_SCALE as i64, 8, 10_000);
-        assert_eq!(expected, 8 * USD_SCALE as i128, "sanity: 8bp on $10k");
-        let s = a.snapshot(&marks, &params);
-        assert_eq!(
-            s.equity, expected,
-            "uPnL uses the multiplier, not the encoded price"
+    fn non_collateral_unpriced_and_self_issued_assets_add_nothing() {
+        let mut assets = minuend_types::genesis_assets();
+        assets.insert(
+            AssetId(3),
+            AssetInfo::native("MINE", 0, AccountId([9; 32]), 1_000_000, true),
         );
-        // Margin also scales off the multiplier notional: $10_000 notional.
-        assert_eq!(s.mm, 50 * USD_SCALE as i128);
-        assert_eq!(s.im, 100 * USD_SCALE as i128);
-        // Closed at the same rates: realized cash equals the uPnL.
-        let mut b = a.clone();
-        b.apply_fill(
-            Side::Ask,
-            true,
-            mark,
-            QTY_SCALE,
-            MarketId(2),
-            Some(10_000),
-            0,
-            false,
-        )
-        .unwrap();
+        let prices: BTreeMap<AssetId, Price> = [
+            (minuend_types::PERP_ASSET_ID, px(10)),
+            (AssetId(3), px(1_000)),
+        ]
+        .into();
+        let mut a = Account::new(AccountId([1; 32]));
+        a.credit(500).unwrap(); // asset 0 has no price here
+        a.credit_asset(minuend_types::PERP_ASSET_ID, 7).unwrap(); // governance token
+        a.credit_asset(AssetId(3), 100).unwrap(); // self-issued: 100% haircut
+        let h = a.health(&prices, &assets, 0);
+        assert_eq!(h.collateral_value, 0);
+        assert!(h.is_healthy());
+        // A negative balance with no price cannot be valued: unhealthy.
+        *a.collateral_mut() = -1;
+        let h = a.health(&prices, &assets, 0);
+        assert!(h.unpriced_debt && !h.is_healthy());
+        // Priced, it is a full-value liability (no haircut on debt).
+        let prices2: BTreeMap<AssetId, Price> = [(COLLATERAL_ASSET, px(1))].into();
+        *a.collateral_mut() = -2 * USD_SCALE as i128;
+        let h = a.health(&prices2, &assets, 0);
+        assert_eq!(h.liabilities, 2 * USD_SCALE as i128);
+        assert_eq!(h.health, -2 * USD_SCALE as i128);
+    }
+
+    #[test]
+    fn asset_value_handles_decimals_and_saturates() {
+        // 1.5 whole tokens of a 2-decimal asset at $3 = $4.5.
+        assert_eq!(asset_value_usd(150, px(3), 2), 4_500_000);
+        // 0-decimal asset: one unit = one token.
+        assert_eq!(asset_value_usd(2, px(7), 0), 14 * USD_SCALE as i128);
+        // Huge amounts saturate instead of panicking.
+        assert!(asset_value_usd(i128::MAX / 2, px(1_000_000), 0) > 0);
+    }
+
+    #[test]
+    fn asset_rows_are_capped_and_emptied_rows_free_their_slot() {
+        let mut a = Account::new(AccountId([1; 32]));
+        // Asset 0 is always present: 15 more fit.
+        for i in 1..MAX_ASSETS_PER_ACCOUNT as u32 {
+            a.credit_asset(AssetId(i), 1).unwrap();
+        }
+        assert_eq!(a.balances.len(), MAX_ASSETS_PER_ACCOUNT);
         assert_eq!(
-            b.collateral, expected,
-            "reducing fill realizes the rate cash"
+            a.credit_asset(AssetId(99), 1),
+            Err(AccountError::TooManyAssets)
         );
-        assert!(b.positions.is_empty());
-    }
-
-    #[test]
-    fn withdraw_blocked_in_reduce_only() {
-        let mut a = Account::new(AccountId([1; 32]));
-        a.credit(6 * USD_SCALE as i128).unwrap();
-        a.apply_fill(
-            Side::Bid,
-            true,
-            100 * PRICE_SCALE as i64,
-            QTY_SCALE,
-            BTC_USD,
-            None,
-            0,
-            false,
-        )
-        .unwrap();
-        let m = marks(100 * PRICE_SCALE as i64);
-        let s = a.snapshot(&m, &BTreeMap::new());
-        assert!(s.reduce_only);
-        assert!(a.debit(1, &m, &BTreeMap::new()).is_err());
-    }
-
-    #[test]
-    fn unmarked_position_forces_reduce_only() {
-        let mut a = Account::new(AccountId([1; 32]));
-        a.credit(10_000 * USD_SCALE as i128).unwrap();
-        a.apply_fill(
-            Side::Bid,
-            true,
-            100_000 * PRICE_SCALE as i64,
-            QTY_SCALE,
-            BTC_USD,
-            None,
-            0,
-            false,
-        )
-        .unwrap();
-        // Empty marks map: the position's market has no mark.
-        let empty = BTreeMap::new();
-        let s = a.snapshot(&empty, &BTreeMap::new());
-        // Equity undistorted (no phantom full-notional loss for the long).
-        assert_eq!(s.equity, 10_000 * USD_SCALE as i128);
-        assert_eq!(s.mm, 0);
-        // Risk-increasing ops and withdrawals are blocked.
-        assert!(s.reduce_only);
-    }
-
-    #[test]
-    fn isolated_bucket_release() {
-        let usd = |v: i128| v * USD_SCALE as i128;
-        let px = |v: i64| v * PRICE_SCALE as i64;
-        // Open isolated long 2 BTC @ $100; the $100 post escrows into the
-        // bucket (collateral already left at place time, so it starts at 0).
-        let mut a = Account::new(AccountId([1; 32]));
-        a.apply_fill(
-            Side::Bid,
-            true,
-            px(100),
-            2 * QTY_SCALE,
-            BTC_USD,
-            None,
-            usd(100),
-            true,
-        )
-        .unwrap();
-        assert_eq!(a.isolated_margin[&BTC_USD], usd(100));
-        assert_eq!(a.collateral, 0);
-
-        // Close half at −$30: proportional release 50, then settle −30.
-        a.apply_fill(Side::Ask, true, px(70), QTY_SCALE, BTC_USD, None, 0, false)
-            .unwrap();
-        assert_eq!(a.isolated_margin[&BTC_USD], usd(50));
-        assert_eq!(a.collateral, usd(20));
-
-        // Close the rest at −$40: release the whole remaining bucket.
-        a.apply_fill(Side::Ask, true, px(60), QTY_SCALE, BTC_USD, None, 0, false)
-            .unwrap();
-        assert_eq!(a.isolated_margin[&BTC_USD], 0);
-        assert_eq!(a.collateral, usd(30));
-        assert!(a.positions.is_empty());
-
-        // Blow-through: loss exceeds the bucket. Bucket stops at 0,
-        // collateral goes negative — the state-level fill claw
-        // (minuend-state's apply_fill_pair) recovers what the winner can
-        // pay and leaves the rest as negative collateral.
-        let mut b = Account::new(AccountId([2; 32]));
-        b.apply_fill(
-            Side::Bid,
-            true,
-            px(100),
-            QTY_SCALE,
-            BTC_USD,
-            None,
-            usd(100),
-            true,
-        )
-        .unwrap();
-        b.apply_fill(Side::Ask, true, px(-50), QTY_SCALE, BTC_USD, None, 0, false)
-            .unwrap();
-        assert_eq!(b.isolated_margin[&BTC_USD], 0);
-        assert_eq!(b.collateral, usd(-50));
-        assert!(b.positions.is_empty());
+        // Topping up an existing row is always fine.
+        a.credit_asset(AssetId(5), 1).unwrap();
+        // Emptying a row frees its slot; asset 0 is never dropped.
+        a.debit_asset(AssetId(1), 1).unwrap();
+        assert!(!a.balances.contains_key(&AssetId(1)));
+        a.credit_asset(AssetId(99), 1).unwrap();
+        a.credit(5).unwrap();
+        a.debit_asset(COLLATERAL_ASSET, 5).unwrap();
+        assert_eq!(a.balances.get(&COLLATERAL_ASSET), Some(&0));
     }
 }

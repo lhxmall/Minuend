@@ -1,0 +1,228 @@
+[
+  {
+    "config": {
+      "binding": {
+        "venue": "hl",
+        "chain": 998,
+        "token": "0x2b3370ee501b4a559b57d449569354196457d8ab",
+        "account": "0x1111111111111111111111111111111111111111",
+        "epoch": "8689c4801653330c9f9ba6e42e8f0ff26bf675d6ad48c5911409f69c6a4eb801"
+      },
+      "instance": "abababababababababababababababababababababababababababababababab",
+      "owner": "0dd54b1dfbc9d2d44c95e9256d5a089d01734aaa42e04be03d6584aa02e2d2f9"
+    },
+    "batch": {
+      "anchor": "a75195ed7f6b8428bc9709d00c63090ae29f03644f94d25160ffc7aefbe1e3c5",
+      "nodes": [
+        {
+          "parents": [
+            "2369dfd90d03cbc6a17e5866bea77e6a096d471ff81398205b67e11e532ac972",
+            "d45df48fe54cff8693fcbe84806adf8f770eb03aee7399c6065d18651c005c6e"
+          ],
+          "op": {
+            "kind": "set_limit",
+            "limit": "4"
+          }
+        },
+        {
+          "parents": [
+            "f65fe38e726eaeec2f2209518e875b1171903e7c0c7696d1f15f60a0ee289af5"
+          ],
+          "op": {
+            "kind": "set_limit",
+            "limit": "3"
+          }
+        },
+        {
+          "parents": [
+            "f65fe38e726eaeec2f2209518e875b1171903e7c0c7696d1f15f60a0ee289af5"
+          ],
+          "op": {
+            "kind": "set_limit",
+            "limit": "2"
+          }
+        },
+        {
+          "parents": [
+            "a75195ed7f6b8428bc9709d00c63090ae29f03644f94d25160ffc7aefbe1e3c5"
+          ],
+          "op": {
+            "kind": "set_limit",
+            "limit": "1"
+          }
+        }
+      ],
+      "signature": "02efe00a967840c897b3fcb01b1eebba13fb51aadded6213730359eb27b09c19872a6b710588696b48bc7717d14c605dc99202a43ce35a6889f61387de1d130a"
+    },
+    "params": {
+      "config": {
+        "binding": {
+          "venue": "hl",
+          "chain": 998,
+          "token": "0x2b3370ee501b4a559b57d449569354196457d8ab",
+          "account": "0x1111111111111111111111111111111111111111",
+          "epoch": "8689c4801653330c9f9ba6e42e8f0ff26bf675d6ad48c5911409f69c6a4eb801"
+        },
+        "instance": "abababababababababababababababababababababababababababababababab",
+        "owner": "0dd54b1dfbc9d2d44c95e9256d5a089d01734aaa42e04be03d6584aa02e2d2f9"
+      },
+      "owner_spki": "MFYwEAYHKoZIzj0CAQYFK4EEAAoDQgAEfzRJILF2jhdar6dhNvGHKY2wFhb84CuomaieyFu7F2+2q8AIjiUNlsCvimMS6ly4hZ/S6zO7AUDJi0pbmzu/DA==",
+      "genesis": "b413da64b8e276ed54a884e3c3e8ddb1704cd2dd6dc14848729e7c1dc1fa3d07",
+      "pre": "a75195ed7f6b8428bc9709d00c63090ae29f03644f94d25160ffc7aefbe1e3c5"
+    },
+    "address": "BJ24QCI2MPGBDE2LLCMRWXNUB7HAOJKO",
+    "request": {
+      "domain": "minuend/usdc/aa-batch-auth/secp256k1/v1",
+      "scheme": "secp256k1-sha256-compact-low-s",
+      "record": {
+        "domain": "minuend/usdc/local-stage/v2",
+        "ledger_version": 2,
+        "genesis": "b413da64b8e276ed54a884e3c3e8ddb1704cd2dd6dc14848729e7c1dc1fa3d07",
+        "height": 1,
+        "previous_commitment": "a75195ed7f6b8428bc9709d00c63090ae29f03644f94d25160ffc7aefbe1e3c5",
+        "commitment": "31bdcbb475ff1cef0e000afe419bea7292fe7bd7e0857738704327661ab0553b",
+        "previous_balance_root": "a73db01c74d507f1e507f6710e01c1f1612a38036cd2f0aa2d8af4fc488c4a56",
+        "balance_root": "a73db01c74d507f1e507f6710e01c1f1612a38036cd2f0aa2d8af4fc488c4a56",
+        "entry_id": "eebc8d07b13a922ef75a981871ef4a52a830cf9bf743cd72cac9d7a678e0dc97",
+        "operation_count": 4,
+        "snapshot_sha256": "2020ffa81b5828ab342d6b655b97fbb8d6d4f0926220cba982b01f7f68fd2618"
+      },
+      "signature": "86afe3a293191c4c9f9b52312283d93684dd6f2d6ac4c15313e953dbe69636ef491aebd2d39e97310a1ae88f11b049a52b4fb8a4a47f07337c5608a0e35ef671"
+    },
+    "digest": "366f194001d36df2e34f20b2bf27b0c6d53917a0fc6eff75864f4164cdbd8a20",
+    "wrong_key": "MFYwEAYHKoZIzj0CAQYFK4EEAAoDQgAE4bCBrUhTB5Kgk6lZ1fT2VpyBNtjPhWMMSDnA5V3DK3RB9f8QBSuE0naDCy+MkzJ+k9yx2kg8rV6YidWDk1Sv8w==",
+    "wrong_domain": "032685c8596f76e166184e9ac8993ade2af2d518734774eabd78345ead9895a75488c69001de1f9eb3b414f1f8f294d9c93591e03e6b8aada6186114a5659079",
+    "high": "86afe3a293191c4c9f9b52312283d93684dd6f2d6ac4c15313e953dbe69636efb6e5142d2c6168cef5e51770ee4fb6598f5f24420ac99908437c55ebecd74ad0",
+    "alternate": "354269dfdd2b49417e77b8c05294d3164871212c9f3fa0f5103a3d0ab8517d8d138750f5738e52888a91151d77cfddd598f4564399c7d7d44eb06f9c6ff90ce7",
+    "bad": {
+      "record": {
+        "domain": "minuend/usdc/local-stage/v2",
+        "ledger_version": 2,
+        "genesis": "b413da64b8e276ed54a884e3c3e8ddb1704cd2dd6dc14848729e7c1dc1fa3d07",
+        "height": 1,
+        "previous_commitment": "a75195ed7f6b8428bc9709d00c63090ae29f03644f94d25160ffc7aefbe1e3c5",
+        "commitment": "31bdcbb475ff1cef0e000afe419bea7292fe7bd7e0857738704327661ab0553b",
+        "previous_balance_root": "a73db01c74d507f1e507f6710e01c1f1612a38036cd2f0aa2d8af4fc488c4a56",
+        "balance_root": "a73db01c74d507f1e507f6710e01c1f1612a38036cd2f0aa2d8af4fc488c4a56",
+        "entry_id": "b413da64b8e276ed54a884e3c3e8ddb1704cd2dd6dc14848729e7c1dc1fa3d07",
+        "operation_count": 4,
+        "snapshot_sha256": "2020ffa81b5828ab342d6b655b97fbb8d6d4f0926220cba982b01f7f68fd2618"
+      },
+      "signature": "4c113796f7d276371ff85a3e5c9680537d83b34ee7e2374e5ce17aab138ba18370f94f2fd831f1336c7d0f884639f9c490bb1bdf2c3ffec778ea344d1b5944bc"
+    },
+    "bad_digest": "d7a21273af7dce2ecca22cffe2a4dc06d3252859703736863e7e21ff8d3e242b"
+  },
+  {
+    "config": {
+      "binding": {
+        "venue": "lighter",
+        "chain": 19529,
+        "token": "0x53364c499376d259a9c4332255cbfaf3ea14d678",
+        "account": "0x1111111111111111111111111111111111111111",
+        "epoch": "c805de65c9bc3d4069873815d1055d52e0549d72721f8fa99251cd44fd43b16b"
+      },
+      "instance": "abababababababababababababababababababababababababababababababab",
+      "owner": "47bb50b4482c9fdf32dc1149d7b07a3be025289410b72af884e3678aa1a3696b"
+    },
+    "batch": {
+      "anchor": "4bce8eaa92af0911f31803e9796fffc81cce824d98f86cea3991fda857be9cc5",
+      "nodes": [
+        {
+          "parents": [
+            "47163649e124ac6b1f427a6551708cf47f85e1606dcdac0721fa5579f5cc1f1e",
+            "730849374512676f53d36558cd50baec39d381ebce82652b9a6b018eddfce743"
+          ],
+          "op": {
+            "kind": "set_limit",
+            "limit": "4"
+          }
+        },
+        {
+          "parents": [
+            "7a3b7afb2f4ba01181517a59ec7b9ae709c431f5784469834d7fcc8c7e087b48"
+          ],
+          "op": {
+            "kind": "set_limit",
+            "limit": "3"
+          }
+        },
+        {
+          "parents": [
+            "7a3b7afb2f4ba01181517a59ec7b9ae709c431f5784469834d7fcc8c7e087b48"
+          ],
+          "op": {
+            "kind": "set_limit",
+            "limit": "2"
+          }
+        },
+        {
+          "parents": [
+            "4bce8eaa92af0911f31803e9796fffc81cce824d98f86cea3991fda857be9cc5"
+          ],
+          "op": {
+            "kind": "set_limit",
+            "limit": "1"
+          }
+        }
+      ],
+      "signature": "87779042b0bfcdec77580d6871f75fa4a71002b134eebec2b1a4bb785f26ea3fe8d4df1547a39b5e400a73ba679d4052abf5ca552a23885fe562c477e0f1b606"
+    },
+    "params": {
+      "config": {
+        "binding": {
+          "venue": "lighter",
+          "chain": 19529,
+          "token": "0x53364c499376d259a9c4332255cbfaf3ea14d678",
+          "account": "0x1111111111111111111111111111111111111111",
+          "epoch": "c805de65c9bc3d4069873815d1055d52e0549d72721f8fa99251cd44fd43b16b"
+        },
+        "instance": "abababababababababababababababababababababababababababababababab",
+        "owner": "47bb50b4482c9fdf32dc1149d7b07a3be025289410b72af884e3678aa1a3696b"
+      },
+      "owner_spki": "MFYwEAYHKoZIzj0CAQYFK4EEAAoDQgAE1kldkP5hbfC4+jGj82cRJ2CQTqigzsuIiNeq01oQdeKuMEsTyviTV3X9Xth1x16Vl5ARUIWV803rYpIIEccvtg==",
+      "genesis": "ddbf79b863c14bf9972f74a614d419893864fa053579bddbd5a4c5ae1e1dd992",
+      "pre": "4bce8eaa92af0911f31803e9796fffc81cce824d98f86cea3991fda857be9cc5"
+    },
+    "address": "D47367MLGAY6KBIKXDKGEUJY45RGHC2K",
+    "request": {
+      "domain": "minuend/usdc/aa-batch-auth/secp256k1/v1",
+      "scheme": "secp256k1-sha256-compact-low-s",
+      "record": {
+        "domain": "minuend/usdc/local-stage/v2",
+        "ledger_version": 2,
+        "genesis": "ddbf79b863c14bf9972f74a614d419893864fa053579bddbd5a4c5ae1e1dd992",
+        "height": 1,
+        "previous_commitment": "4bce8eaa92af0911f31803e9796fffc81cce824d98f86cea3991fda857be9cc5",
+        "commitment": "b660c52b85fdeaaf0473aa6381a5ec0daabe6bb2a2aa411c479f406fe9eb6551",
+        "previous_balance_root": "eeb3fc97c198a8cae18a821831fc2a6d5f13a59e30a707e3089bc374fe75cb0b",
+        "balance_root": "eeb3fc97c198a8cae18a821831fc2a6d5f13a59e30a707e3089bc374fe75cb0b",
+        "entry_id": "5291cd35dc0865086d406acdc271a6b6261e8ef061124da67f5ec5218ac76d0c",
+        "operation_count": 4,
+        "snapshot_sha256": "95b93e35407feb7cb6e7e4c90266b37f1ffc7241daef7c4f3d5e8c127a10cf1b"
+      },
+      "signature": "b171c172f72a23abb1beff882a8ce7562e0d93d26839fe21164b37d24fca863f4adf68aacc6d1ac87725a601fd13a78f82ba6d85f8403ea8c5ccdadc4e472613"
+    },
+    "digest": "c23e0608ad2a42255c2e5e4f32198f7630526e19d7a5cf14e5f279cb00578c27",
+    "wrong_key": "MFYwEAYHKoZIzj0CAQYFK4EEAAoDQgAEVEfAmtzpMyVP/h+5V9BSJ3hUg5UJIXcpQ1FrA/Phm6hDvoAWMlWRR1f65k5Eq0T5XtDfhgcJdbtmzulcooRJ3A==",
+    "wrong_domain": "5478c87f265f2d1e5fa6de840c320a27f25000a627a95a85617447916ff7332a2cba55f39a71d05524cc6bb8cc68a2865bf0b20a85e27c688c44de01e8f36464",
+    "high": "b171c172f72a23abb1beff882a8ce7562e0d93d26839fe21164b37d24fca863fb52097553392e53788da59fe02ec586f37f46f60b7086192fa0583b081ef1b2e",
+    "alternate": "f1ec4114681b0c5153631e75da02e9e02372fe045e0bdc8a03699ae91ec80be90aa5e5566b6a51683af1fb72abf99d05056d6e8e90450b8e4d06ad7be94d1ea8",
+    "bad": {
+      "record": {
+        "domain": "minuend/usdc/local-stage/v2",
+        "ledger_version": 2,
+        "genesis": "ddbf79b863c14bf9972f74a614d419893864fa053579bddbd5a4c5ae1e1dd992",
+        "height": 1,
+        "previous_commitment": "4bce8eaa92af0911f31803e9796fffc81cce824d98f86cea3991fda857be9cc5",
+        "commitment": "b660c52b85fdeaaf0473aa6381a5ec0daabe6bb2a2aa411c479f406fe9eb6551",
+        "previous_balance_root": "eeb3fc97c198a8cae18a821831fc2a6d5f13a59e30a707e3089bc374fe75cb0b",
+        "balance_root": "eeb3fc97c198a8cae18a821831fc2a6d5f13a59e30a707e3089bc374fe75cb0b",
+        "entry_id": "ddbf79b863c14bf9972f74a614d419893864fa053579bddbd5a4c5ae1e1dd992",
+        "operation_count": 4,
+        "snapshot_sha256": "95b93e35407feb7cb6e7e4c90266b37f1ffc7241daef7c4f3d5e8c127a10cf1b"
+      },
+      "signature": "a7048cc0b4e2852835534373186fcff6620abb77284cb16df441bfcfe58b6079312b23e59382991cfcf5bd6d9bb3a37c677f6d758f1b7e7c67ec8cf7b7b68a83"
+    },
+    "bad_digest": "791eb3af4de63ae985589c8b532984d4a6c4530b5c05bd8c417ac0090d6a5dca"
+  }
+]

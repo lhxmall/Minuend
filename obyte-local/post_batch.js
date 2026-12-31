@@ -17,6 +17,8 @@
 
 const path = require("path");
 const fs = require("fs");
+const batchFile = process.argv[2] || path.join(__dirname, "batch.json");
+const batchData = require("./tools/legacy_input").readLegacy(batchFile, "batch");
 const crypto = require("crypto");
 const zlib = require("zlib");
 const {
@@ -26,9 +28,9 @@ const {
 } = require("./batch_frames");
 // ===== CONFIG: PERP governance asset ================================
 // Set to the real PERP asset id once issued; must match deploy_testnet.js.
-// devnet (default) has no issued asset: fall back to 'base' — the
-// perp-deposit branch is keyed on trigger.data.deposit_perp, so base can
-// never reach it here.
+// devnet (default) has no issued asset: fall back to 'base' — the vault's
+// asset table refuses any non-zero asset id that maps to base, so asset 1
+// is simply unusable on devnet.
 let PERP_ASSET_ID = "PERP_ASSET_ID_HERE";
 // ====================================================================
 
@@ -55,9 +57,8 @@ if (process.env.testnet) {
   process.env.mainnet = "1";
 } else {
   process.env.devnet = "1";
-  // devnet has no issued asset: fall back to 'base' — the perp-deposit
-  // branch is keyed on trigger.data.deposit_perp, so base can never reach
-  // it here.
+  // devnet has no issued asset: fall back to 'base' (asset 1 then bounces
+  // 'unknown asset' in the vault).
   PERP_ASSET_ID = "base";
 }
 
@@ -97,7 +98,7 @@ function tempDataMessage(data) {
   };
 }
 
-// Step4 — deposit independent verification: for every Deposit/GovDeposit
+// Step4 — deposit independent verification: for every AssetDeposit
 // op in the batch, fetch the endorsing Obyte joint and build a
 // DepositEvidence sorted lexicographically by aa_unit. Watchers re-derive
 // unit_hash(joint) and compare against the sidechain deposit's aa_unit, so
@@ -112,8 +113,7 @@ async function buildDepositEvidences(batchData, vaultAddress) {
   const units = (batchData.units && batchData.units.length ? batchData.units : frameUnits) || [];
   for (const u of units) {
     const op = u.op || {};
-    const isPerp = op.GovDeposit !== undefined;
-    const dep = isPerp ? op.GovDeposit : op.Deposit;
+    const dep = op.AssetDeposit;
     if (!dep) continue;
     const rawUnit = dep.aa_unit;
     // serde emits aa_unit as a numeric byte array; accept both it and hex.
@@ -156,13 +156,31 @@ async function buildDepositEvidences(batchData, vaultAddress) {
         `deposit payer ${payer} != sidechain op addr ${dep.addr}: ` + aaUnit.slice(0, 16)
       );
     }
+    // G1: a native asset (id >= 2, not vault-held) comes back as the
+    // vault's Obyte mirror; the watcher binds the paid asset to the id via
+    // the mirror's definition unit (authored by the vault, data
+    // {mirror: id}), whose unit hash IS the mirror asset id.
+    let mirrorDef;
+    if (Number(dep.asset) >= 2) {
+      const pay = (joint.unit.messages || []).find((m) =>
+        m.app === "payment" && m.payload && m.payload.asset
+        && (m.payload.outputs || []).some((o) => o.address === vaultAddress));
+      if (!pay) throw new Error("native deposit pays no mirror asset: " + aaUnit.slice(0, 16));
+      const def = await new Promise((resolve, reject) => {
+        hub.getJoint(pay.payload.asset, (err, j) => (err ? reject(err) : resolve(j)));
+      });
+      if (!def || !def.unit) throw new Error("mirror definition missing: " + pay.payload.asset);
+      mirrorDef = def.unit;
+    }
     evidences.push({
       aa_unit: aaUnit,
-      is_perp: isPerp,
+      // Registry asset id (serde emits AssetId as a bare number).
+      asset: Number(dep.asset),
       amount: String(dep.amount),
       vault_address: vaultAddress,
       payer,
       joint: joint.unit,
+      ...(mirrorDef ? { mirror_def: mirrorDef } : {}),
     });
   }
   evidences.sort((a, b) => (a.aa_unit < b.aa_unit ? -1 : 1));
@@ -187,8 +205,6 @@ async function main() {
   const rollup = deploy.rollup_aa_address
     || process.env.MINUEND_ROLLUP_AA;
   if (!rollup) throw new Error("deployment.json rollup_aa_address (or MINUEND_ROLLUP_AA) missing");
-  const batchFile = process.argv[2] || path.join(__dirname, "batch.json");
-  const batchData = JSON.parse(fs.readFileSync(batchFile, "utf8"));
   // H3 contract visibility: the canonical pair watchers recompute from
   // payload.data (Rust minuend_settle::obyte_hash::get_data_hash).
   console.log("canonical data_hash:", obyteDataHash(batchData),
@@ -205,7 +221,7 @@ async function main() {
   process.env.MINUEND_VAULT_AA = vault;
   console.log("rollup", rollup, "vault", vault);
   // Frames come from export_batch (`frames` array). Embed evidences into
-  // their Deposit/GovDeposit frames, pack so each package source <= 4MB,
+  // their AssetDeposit frames, pack so each package source <= 4MB,
   // post each package unit first, then the header da_unit nails the hash list.
   const frames = Array.isArray(batchData.frames) ? batchData.frames.slice() : [];
   if (!frames.length) throw new Error("batch.json is missing the frames array (re-run export_batch)");
@@ -214,7 +230,7 @@ async function main() {
   const stamped = frames.map((f) => {
     let o;
     try { o = JSON.parse(f); } catch (_) { return f; }
-    const dep = (o.u && o.u.op && (o.u.op.Deposit || o.u.op.GovDeposit)) || null;
+    const dep = (o.u && o.u.op && o.u.op.AssetDeposit) || null;
     if (dep) {
       const raw = dep.aa_unit;
       const hex = Array.isArray(raw) ? Buffer.from(raw).toString("hex") : raw;
@@ -244,7 +260,6 @@ async function main() {
   delete header.trace;
   delete header.ops;
   delete header.counts;
-  delete header.fills;
   delete header.leaf_trace;
   delete header.deposit_evidences;
   // Multi-package: post each package unit FIRST, then the header nails the
@@ -296,11 +311,9 @@ async function main() {
     units_root: header.units_root,
     units_set_root: header.units_set_root,
     ops_root: header.ops_root,
-    fills_root: header.fills_root,
     counts_root: header.counts_root,
     unit_count: header.unit_count,
     wit_count: header.wit_count,
-    fill_count: header.fill_count,
   };
   // Optional audit anchors: the rollup AA does not gate on these, but they
   // ride the submit data for indexers/self-checks (header temp_data carries

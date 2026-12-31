@@ -1,0 +1,121 @@
+{
+    // Isolated v4, height one only. No settlement, payment or promotion.
+    messages: [{
+        app: 'state',
+        state: `{
+            $d = trigger.data;
+            // No caller-provided verdict. An alternative signed policy is
+            // not a challenge to the currently registered head.
+            if (typeof($d.action) == 'string' AND ($d.action == 'challenge' OR $d.action == 'expire')){
+                if ($d.domain != 'minuend/usdc/user-policy/secp256k1/v1'
+                    OR !var['pending'] OR $d.digest != var['user_digest']
+                    OR $d.commitment != var['pending']) bounce('stale user candidate');
+                $end = var['submitted_at'] + 3600;
+                if ($d.action == 'challenge'){
+                    if (timestamp >= $end) bounce('user challenge closed');
+                    $uint = ($n) => typeof($n) == 'string' AND starts_with($n, 'n')
+                        AND length($n) >= 2 AND length($n) <= 21 AND has_only(substring($n, 1), '0-9')
+                        AND ($n == 'n0' OR !starts_with($n, 'n0'))
+                        AND (length($n) < 21 OR $n <= 'n18446744073709551615');
+                    if (array_length(keys($d)) != 7 OR typeof($d.entry_id) != 'string'
+                        OR length($d.entry_id) != 64 OR !has_only($d.entry_id, '0-9a-f')
+                        OR !$uint($d.limit_text) OR !$uint($d.revoked_text)) bounce('bad user opening');
+                    $opening = '["minuend/usdc/signed-head/v2","' || params.genesis || '","'
+                        || $d.entry_id || '",1,"' || substring($d.limit_text, 1) || '",'
+                        || substring($d.revoked_text, 1) || ',"' || var['balance_root'] || '"]';
+                    if (sha256($opening, 'hex') != var['pending']) bounce('wrong user opening');
+                    if ($d.entry_id == var['entry_id']) bounce('no user entry mismatch');
+                    var['closed_' || var['user_digest']] = 'rejected:' || var['pending'];
+                } else {
+                    if (array_length(keys($d)) != 4 OR timestamp < $end) bounce('cannot expire user candidate');
+                    var['closed_' || var['user_digest']] = 'expired:' || var['pending'];
+                }
+                var['closed_first_slot'] = var['user_digest'];
+                var['pending'] = false;
+                var['user_digest'] = false;
+                var['entry_id'] = false;
+                var['balance_root'] = false;
+                var['submitted_at'] = false;
+                return;
+            }
+            if (!is_assoc(params) OR array_length(keys(params)) != 5
+                OR !is_assoc($d) OR array_length(keys($d)) != 11
+                OR !is_integer($d.version) OR $d.version != 4
+                OR !is_integer($d.ledger_version) OR $d.ledger_version != 2
+                OR !is_integer($d.nonce) OR $d.nonce != 1) bounce('wrong user profile');
+            // Oscript property selection coerces numeric strings. Check the
+            // original object too, before that coercion loses the wire type.
+            $wire = json_stringify($d);
+            if (!contains($wire, '"nonce":1,') OR !contains($wire, '"ledger_version":2,')
+                OR !ends_with($wire, '"version":4}')) bounce('wrong user profile');
+            if (var['pending']) bounce('occupied user slot');
+            $hex = ($x) => typeof($x) == 'string' AND length($x) == 64 AND has_only($x, '0-9a-f');
+            $spki = ($s) => typeof($s) == 'string' AND length($s) == 120
+                AND starts_with($s, 'MFYwEAYHKoZIzj0CAQYFK4EEAAoDQgAE') AND ends_with($s, '==')
+                AND has_only(substring($s, 32, 85), 'a-zA-Z0-9+/') AND has_only(substring($s, 117, 1), 'AQgw');
+            $compact = ($s) => typeof($s) == 'string' AND length($s) == 128
+                AND has_only($s, '0-9a-f')
+                AND ('s' || substring($s, 64)) <= 's7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0';
+            $user = params.user_spki;
+            $batch = params.batch_spki;
+            if (!$spki($user) OR !$spki($batch) OR $user == $batch) bounce('bad role keys');
+            if (!$compact($d.registration_signature) OR !$compact($d.signature)) bounce('bad signature encoding');
+            $b = params.binding;
+            if (!is_assoc($b) OR array_length(keys($b)) != 5) bounce('bad binding');
+            $v = $b.venue;
+            $a = $b.account;
+            $instance = params.instance;
+            if (($v != 'hl' AND $v != 'lighter') OR !$hex($instance) OR has_only($instance, '0')
+                OR typeof($a) != 'string' OR length($a) != 42 OR !starts_with($a, '0x')
+                OR !has_only(substring($a, 2), '0-9a-f') OR has_only(substring($a, 2), '0'))
+                bounce('bad config');
+            $chain = $v == 'hl' ? '998' : '19529';
+            $token = $v == 'hl' ? '0x2b3370ee501b4a559b57d449569354196457d8ab' : '0x53364c499376d259a9c4332255cbfaf3ea14d678';
+            $epoch = $v == 'hl' ? '8689c4801653330c9f9ba6e42e8f0ff26bf675d6ad48c5911409f69c6a4eb801' : 'c805de65c9bc3d4069873815d1055d52e0549d72721f8fa99251cd44fd43b16b';
+            if (!contains(json_stringify($b), '"chain":' || $chain || ',')
+                OR !is_integer($b.chain) OR $b.chain != ($v == 'hl' ? 998 : 19529)
+                OR $b.token != $token OR $b.epoch != $epoch) bounce('wrong deployment');
+            $binding = '"' || $v || '",' || $chain || ',"' || $token || '","' || $a || '","' || $epoch || '"';
+            $reg = '["minuend/usdc/user-register/secp256k1/v1",2,4,0,6,[' || $binding || '],"'
+                || $instance || '","' || $user || '","' || $batch || '"]';
+            $gen = sha256($reg, 'hex');
+            if (!$hex(params.genesis) OR !$hex($d.genesis) OR $gen != params.genesis OR $d.genesis != $gen)
+                bounce('wrong user genesis');
+            if (!is_valid_sig($reg, $user, $d.registration_signature)) bounce('invalid registration');
+            $root = sha256('["minuend/usdc/signed-state/v2",0,6,' || $binding
+                || ',[["available","0"],["core","0"],["deposited","0"],["fees","0"],["lost","0"],["paid","0"]]]', 'hex');
+            $prefix = '["minuend/usdc/signed-head/v2","' || $gen || '","';
+            $pre = sha256($prefix || $gen || '",0,"0",0,"' || $root || '"]', 'hex');
+            if (!$hex($d.previous_commitment) OR $pre != $d.previous_commitment) bounce('wrong prior head');
+            $x = $d.value_text;
+            $limit = $d.kind == 'set_limit';
+            if ((!$limit AND $d.kind != 'revoke_through') OR typeof($x) != 'string'
+                OR !starts_with($x, 'n') OR length($x) < 2 OR length($x) > 21
+                OR !has_only(substring($x, 1), '0-9') OR (starts_with($x, 'n0') AND ($x != 'n0' OR !$limit))
+                OR (length($x) == 21 AND $x > 'n18446744073709551615')) bounce('invalid user policy');
+            $value = substring($x, 1);
+            $op = $limit ? '{"kind":"set_limit","limit":"' || $value || '"}'
+                : '{"kind":"revoke_through","through":' || $value || '}';
+            $msg = '["minuend/usdc/user-policy/secp256k1/v1",2,4,"' || $gen || '","' || $pre || '",1,' || $op || ']';
+            if (!is_valid_sig($msg, $user, $d.signature)) bounce('invalid user signature');
+            $entry = sha256('["minuend/usdc/user-unit-id/v1",' || $msg || ',"' || $d.signature || '"]', 'hex');
+            $post = sha256($prefix || $entry || '",1,"' || ($limit ? $value : '0') || '",'
+                || ($limit ? '0' : $value) || ',"' || $root || '"]', 'hex');
+            if (!$hex($d.commitment) OR $post != $d.commitment) bounce('wrong user head');
+            $deploy = '["minuend/usdc/user-deployment/test-v1","offline-A","' || this_address
+              || '","' || $gen || '","' || $pre || '","' || $post || '"]';
+            if (!$compact($d.deployment_sig) OR !is_valid_sig($deploy, $user, $d.deployment_sig))
+              bounce('invalid deployment signature');
+            // ECDSA re-signing can change the entry ID without changing
+            // the user intent. Consume the canonical message, not the signature.
+            $digest = sha256($msg, 'hex');
+            if (var['closed_' || $digest]) bounce('spent user authorization');
+            if (var['closed_first_slot']) bounce('ambiguous user nonce');
+            var['submitted_at'] = timestamp;
+            var['balance_root'] = $root;
+            var['user_digest'] = $digest;
+            var['entry_id'] = $entry;
+            var['pending'] = $post;
+        }`
+    }]
+}

@@ -23,8 +23,8 @@ base64 = { workspace = true }
 sha2 = { workspace = true }
 flate2 = { workspace = true }
 anyhow = "1"
+ed25519-dalek = { workspace = true }
 thiserror = "2"
 
 [dev-dependencies]
-ed25519-dalek = "3"
 minuend-types = { path = "../minuend-types" }

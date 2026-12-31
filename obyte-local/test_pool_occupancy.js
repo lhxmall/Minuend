@@ -57,7 +57,6 @@ const TRACE_ROOT = b64root("trace");
 const UNITS_ROOT = b64root("units");
 const UNITS_SET_ROOT = b64root("set");
 const OPS_ROOT = b64root("ops");
-const FILLS_ROOT = b64root("fills");
 const COUNTS_ROOT = b64root("counts");
 const GENESIS = sha256Hex("genesis");
 
@@ -76,11 +75,9 @@ function submitData(h, prev) {
     units_root: UNITS_ROOT,
     units_set_root: UNITS_SET_ROOT,
     ops_root: OPS_ROOT,
-    fills_root: FILLS_ROOT,
     counts_root: COUNTS_ROOT,
     unit_count: 1,
     wit_count: 1,
-    fill_count: 0,
   };
 }
 

@@ -1,5 +1,18 @@
 # Minuend 统一账户：从哪开始
 
+> **2026-12-27：开发检查点而非主网验收。** 当前分支为 `dev/usdc-v2-hl-lighter`，基于 6537a502 并整合原设计文档。已经有真实 V2 原生运行入口；模拟仅提供测试事件。下文原始启动步骤保留为阶段一研究基线记录，不是当前分支的最新运行说明。
+>
+> 从当前分支复现离线测试：
+>
+> ```sh
+> git clone --recurse-submodules --branch dev/usdc-v2-hl-lighter https://github.com/lhxmall/Minuend.git Minuend-v2
+> cd Minuend-v2
+> cargo test --locked -p minuend-usdc-v2
+> node --test tools/ua/*.test.mjs obyte-local/test_usdc_v2.js
+> ```
+>
+> 完整运行参数见 [真实入口与演练](tools/ua/README.md)，实验 AA 的固定依赖见 [离线复现](obyte-local/experimental/README.md)。不得使用真实资金、私钥或部署；最终准入条件见 [当前状态](docs/USDC-V2-STATUS.md)。
+
 [账户设计](UNIFIED-ACCOUNT.md) · 研究基线：[unified-account-phase1](https://github.com/lhxmall/Minuend/tree/unified-account-phase1)（`6537a502`）· 2026-12-20
 
 **第一件事：让一笔 USDC 从用户的智能账户进场，再退回同一个账户，账上始终只有一份钱。** 先改账本，再在 Hyperliquid（HL）和 Lighter 分别做这个实验。能进不能出，就先不做自动开仓；两端都能进出，也不等于能跨链共用保证金。

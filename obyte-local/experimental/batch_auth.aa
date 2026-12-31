@@ -1,0 +1,146 @@
+{
+    // Interoperability experiment only. First zero-balance single-node DAG only.
+    // No promotion, settlement, authority over the Ed25519 runtime, or funds.
+    messages: [{
+        app: 'state',
+        state: `{
+            $d = trigger.data;
+            $domain = 'minuend/usdc/aa-batch-auth/secp256k1/v1';
+            $scheme = 'secp256k1-sha256-compact-low-s';
+            // A challenger must open the exact authorized head, not supply
+            // an alternative state. Only a contradictory entry ID is actionable.
+            if ($d.action){
+                if ($d.domain != $domain OR !var['pending'] OR $d.digest != var['authorization_digest'])
+                    bounce('stale authorization');
+                $end = var['submitted_at'] + 3600;
+                if ($d.action == 'challenge'){
+                    if (timestamp >= $end) bounce('challenge closed');
+                    $uint = ($x) => typeof($x) == 'string' AND starts_with($x, 'n')
+                        AND length($x) >= 2 AND length($x) <= 21 AND has_only(substring($x, 1), '0-9')
+                        AND ($x == 'n0' OR !starts_with($x, 'n0'))
+                        AND (length($x) < 21 OR $x <= 'n18446744073709551615');
+                    if (array_length(keys($d)) != 6 OR typeof($d.entry_id) != 'string'
+                        OR length($d.entry_id) != 64 OR !has_only($d.entry_id, '0-9a-f')
+                        OR !$uint($d.limit_text) OR !$uint($d.revoked_text)) bounce('bad opening');
+                    $opening = '["minuend/usdc/signed-head/v2","' || params.genesis || '","'
+                        || $d.entry_id || '",1,"' || substring($d.limit_text, 1) || '",'
+                        || substring($d.revoked_text, 1) || ',"' || var['balance_root'] || '"]';
+                    if (sha256($opening, 'hex') != var['pending']) bounce('wrong opening');
+                    if ($d.entry_id == var['entry_id']) bounce('no entry mismatch');
+                    var['challenger'] = trigger.address;
+                    // Keep the losing authorization spent, even after another correction.
+                    var['rejected_' || var['authorization_digest']] = trigger.address;
+                } else {
+                    if ($d.action != 'expire' OR array_length(keys($d)) != 3 OR timestamp < $end)
+                        bounce('cannot close');
+                    var['expired_' || var['authorization_digest']] = var['pending'];
+                }
+                var['authorization_digest'] = false;
+                var['entry_id'] = false;
+                var['balance_root'] = false;
+                var['submitted_at'] = false;
+                var['pending'] = false;
+                return;
+            }
+            if (!is_assoc(params) OR array_length(keys(params)) != 4
+                OR !is_assoc($d) OR array_length(keys($d)) != 5
+                OR $d.scheme != $scheme OR $d.domain != $domain)
+                bounce('wrong authorization type');
+            if (var['authorization_digest']) bounce('slot already consumed');
+            $key = params.owner_spki;
+            if (typeof($key) != 'string' OR length($key) != 120
+                OR !starts_with($key, 'MFYwEAYHKoZIzj0CAQYFK4EEAAoDQgAE')
+                OR !ends_with($key, '==') OR !has_only(substring($key, 32, 86), 'a-zA-Z0-9+/'))
+                bounce('wrong key type');
+            $r = $d.record;
+            $hex = ($x) => typeof($x) == 'string' AND length($x) == 64 AND has_only($x, '0-9a-f');
+            if (!is_assoc($r) OR array_length(keys($r)) != 11
+                OR $r.domain != 'minuend/usdc/local-stage/v2' OR $r.ledger_version != 2
+                OR !$hex($r.genesis) OR $r.genesis != params.genesis
+                OR !$hex($r.previous_commitment) OR $r.previous_commitment != params.pre
+                OR !$hex($r.commitment) OR $r.commitment == params.pre
+                OR !$hex($r.balance_root) OR $r.previous_balance_root != $r.balance_root
+                OR !$hex($r.entry_id) OR !$hex($r.snapshot_sha256)
+                OR !is_integer($r.height) OR $r.height != 1
+                OR !is_integer($r.operation_count) OR $r.operation_count != 1)
+                bounce('wrong authorization record');
+            $c = params.config;
+            $b = $c.binding;
+            if (!is_assoc($c) OR array_length(keys($c)) != 3 OR !is_assoc($b)
+                OR array_length(keys($b)) != 5) bounce('bad genesis config');
+            $v = $b.venue;
+            $a = $b.account;
+            $owner = $c.owner;
+            $instance = $c.instance;
+            if (($v != 'hl' AND $v != 'lighter') OR !$hex($owner) OR !$hex($instance)
+                OR typeof($a) != 'string' OR length($a) != 42 OR !starts_with($a, '0x')
+                OR !has_only(substring($a, 2), '0-9a-f') OR has_only(substring($a, 2), '0')
+                OR has_only($owner, '0') OR has_only($instance, '0'))
+                bounce('missing ledger configuration');
+            $chain = $v == 'hl' ? '998' : '19529';
+            $token = $v == 'hl' ? '0x2b3370ee501b4a559b57d449569354196457d8ab' : '0x53364c499376d259a9c4332255cbfaf3ea14d678';
+            $epoch = $v == 'hl' ? '8689c4801653330c9f9ba6e42e8f0ff26bf675d6ad48c5911409f69c6a4eb801' : 'c805de65c9bc3d4069873815d1055d52e0549d72721f8fa99251cd44fd43b16b';
+            if ($b.chain != ($v == 'hl' ? 998 : 19529) OR $b.token != $token OR $b.epoch != $epoch)
+                bounce('wrong deployment');
+            $config_json = '{"binding":{"venue":"' || $v || '","chain":'
+                || $chain || ',"token":"' || $token || '","account":"' || $a || '","epoch":"'
+                || $epoch || '"},"owner":"' || $owner || '","instance":"' || $instance || '"}';
+            $gen = '["minuend/usdc/genesis/v2",2,0,6,' || $config_json || ']';
+            if (sha256('["minuend/usdc/bound-genesis/v1",3,"' || sha256($gen, 'hex')
+                || '","' || $scheme || '","' || $key || '"]', 'hex') != $r.genesis) bounce('genesis mismatch');
+            $empty = '["minuend/usdc/signed-state/v2",0,6,"' || $v || '",' || $chain || ',"'
+                || $token || '","' || $a || '","' || $epoch
+                || '",[["available","0"],["core","0"],["deposited","0"],["fees","0"],["lost","0"],["paid","0"]]]';
+            if (sha256($empty, 'hex') != $r.balance_root) bounce('empty root mismatch');
+            if ($r.height == 1){
+                $initial = '["minuend/usdc/signed-head/v2","' || $r.genesis || '","' || $r.genesis
+                    || '",0,"0",0,"' || $r.balance_root || '"]';
+                if (sha256($initial, 'hex') != $r.previous_commitment) bounce('initial head mismatch');
+            }
+            $sig = $d.signature;
+            if (typeof($sig) != 'string' OR length($sig) != 128 OR !has_only($sig, '0-9a-f')
+                OR substring($sig, 64) > '7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0')
+                bounce('noncanonical signature');
+            $msg = '["' || $domain || '","' || $scheme || '","' || this_address || '","'
+                || $r.domain || '",2,"' || $r.genesis || '",1,"' || $r.previous_commitment
+                || '","' || $r.commitment || '","' || $r.previous_balance_root || '","'
+                || $r.balance_root || '","' || $r.entry_id || '",' || $r.operation_count
+                || ',"' || $r.snapshot_sha256 || '"]';
+            if (!is_valid_sig($msg, $key, $sig)) bounce('invalid signature');
+            $digest = sha256($msg, 'hex');
+            if (var['rejected_' || $digest]) bounce('rejected authorization');
+            if (var['expired_' || $digest]) bounce('expired authorization');
+            // Open every field of a canonical one-node policy DAG, including
+            // the exact persisted bytes. Ed25519 bytes are bound, not verified.
+            $w = $d.opening;
+            if (!is_assoc($w) OR array_length(keys($w)) != 3
+                OR typeof($w.batch_signature) != 'string' OR length($w.batch_signature) != 128
+                OR !has_only($w.batch_signature, '0-9a-f')) bounce('bad batch opening');
+            $num = ($x) => typeof($x) == 'string' AND starts_with($x, 'n')
+                AND length($x) >= 2 AND length($x) <= 21 AND has_only(substring($x, 1), '0-9')
+                AND ($x == 'n0' OR !starts_with($x, 'n0'))
+                AND (length($x) < 21 OR $x <= 'n18446744073709551615');
+            if (!$num($w.limit_text) OR !$num($w.revoked_text)
+                OR ($w.limit_text != 'n0' AND $w.revoked_text != 'n0')) bounce('bad policy');
+            $limit = substring($w.limit_text, 1);
+            $revoked = substring($w.revoked_text, 1);
+            $op = $w.revoked_text == 'n0' ? '{"kind":"set_limit","limit":"' || $limit || '"}'
+                : '{"kind":"revoke_through","through":' || $revoked || '}';
+            $batch = '{"anchor":"' || params.pre || '","nodes":[{"parents":["' || params.pre
+                || '"],"op":' || $op || '}],"signature":"' || $w.batch_signature || '"}';
+            if (sha256('["minuend/usdc/committed-batch-id/v2",1,' || $batch || ']', 'hex') != $r.entry_id)
+                bounce('batch mismatch');
+            $snapshot = '{"version":3,"genesis":' || $config_json || ',"owner_spki":"' || $key
+                || '","units":[{"batch":' || $batch || '}]}';
+            if (sha256($snapshot, 'hex') != $r.snapshot_sha256) bounce('snapshot mismatch');
+            $head = '["minuend/usdc/signed-head/v2","' || $r.genesis || '","' || $r.entry_id
+                || '",1,"' || $limit || '",' || $revoked || ',"' || $r.balance_root || '"]';
+            if (sha256($head, 'hex') != $r.commitment) bounce('policy head mismatch');
+            var['pending'] = $r.commitment;
+            var['balance_root'] = $r.balance_root;
+            var['entry_id'] = $r.entry_id;
+            var['submitted_at'] = timestamp;
+            var['authorization_digest'] = $digest;
+        }`
+    }]
+}

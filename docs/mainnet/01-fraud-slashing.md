@@ -1,5 +1,7 @@
 # Gap 1 — Fraud Response: Freeze-and-Rollback → Slashing + Validity-Proof Stub — Design
 
+> **2026-12-27 USDC V2 对照（历史设计保留）：** V2 实验仅允许首步候选挑战/超时清理；未实施真实拨款、罚没或最终化。旧约束不构成 V2 裁决。 见 [V2 当前状态](../USDC-V2-STATUS.md)。
+
 > **HISTORICAL DESIGN RECORD (pre-v2).** Written 2026-08 against the original single-vault-AA settlement (`minuend-mvp-1`, submit/lock/challenge in `minuend_vault.aa`, 50 000-byte submit bond, 64-hex `aa_root`). The code is now settlement v2: `chain_id = minuend-v2`, four AAs, standing pool, no lock / no pay-to-kill, 1024-hex sharded `aa_forest`. File:line refs and AA symbols below describe the OLD architecture — design rationale only. Current state machine: [`../MECHANISMS.md`](../MECHANISMS.md) §10 and `README.md` "Mainnet Roadmap".
 
 > Owner: `DesignFraudSlash` · Status: DESIGN-ONLY · Batch: Mainnet-1..5

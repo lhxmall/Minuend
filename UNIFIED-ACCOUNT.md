@@ -1,5 +1,8 @@
 # Minuend 跨交易所统一账户
 
+> **2026-12-27 开发检查点（非生产）：** 独立 USDC V2 真实 Rust 执行、签名快照及重放已接入。HL/Lighter 离线测试通过若干账本与授权路径，但外部实际到账、账户归属、完整多节点争议与最终化尚未证明。
+> 当前状态与抗量子迁移计划见 [V2 开发状态](docs/USDC-V2-STATUS.md)；以下仍是目标设计。旧链的资产 0 与 V2 USDC 资产 0 不可混用。
+
 > V2 设计草案 · 2026-12-20。以 [unified-account-phase1](https://github.com/lhxmall/Minuend/tree/unified-account-phase1)（`6537a502`）为基线。首批接入 Hyperliquid（HL）和 Lighter。下文是目标与验收条件，不代表已上线。
 
 从这里动手：[启动与验收指南](UNIFIED-ACCOUNT-START.md)给出开发分支、首个代码改动、两端测试环境和逐笔对账方法。

@@ -13,7 +13,13 @@
 //! The core [`HubClient`] is abstracted so the replay/verify logic is fully
 //! unit-testable without a live hub; the binary supplies an HTTP client.
 
+pub mod fixture;
 pub mod prove;
+pub mod prove_bond;
+pub mod prove_frame;
+pub mod prove_health;
+pub mod prove_liq;
+pub mod prove_risk;
 use minuend_exec::Engine;
 use minuend_settle::{Batch, SettleError};
 
@@ -253,9 +259,7 @@ pub fn gunzip_blob(gz: &[u8]) -> Result<Vec<u8>, WatchError> {
     Ok(out)
 }
 pub fn batch_from_data(data: &serde_json::Value) -> Result<Batch, SettleError> {
-    if data.get("units").is_some() {
-        return Err(SettleError::RootMismatch);
-    }
+    minuend_settle::check_legacy_header(data)?;
     let blob = get_str(data, "frames_blob")?;
     let raw = minuend_settle::decode_package_blob(blob)?;
     if data.get("packages").is_none() {
@@ -443,30 +447,24 @@ mod tests {
     use ed25519_dalek::SigningKey;
     use minuend_dag::{genesis_id, sign_unit, unit_id, Op};
     use minuend_settle::Batch;
-    use minuend_types::{
-        account_id_from_pubkey, OrderType, Side, TimeInForce, BTC_USD, PRICE_SCALE, QTY_SCALE,
-        USD_SCALE,
-    };
+    use minuend_types::{account_id_from_pubkey, USD_SCALE};
 
     fn setup_engine() -> Engine {
         let mut eng = Engine::new();
-        eng.state
-            .markets
-            .insert(BTC_USD, minuend_types::genesis_params());
-        // Pre-fund the two accounts so a deposit-free Place batch passes intake.
+        // Pre-fund the two accounts so a deposit-free withdrawal batch passes intake.
         let mut a = minuend_state::Account::new(account_id_from_pubkey(
             &SigningKey::from_bytes(&[1u8; 32])
                 .verifying_key()
                 .to_bytes(),
         ));
-        a.collateral = 10_000 * USD_SCALE as i128;
+        *a.collateral_mut() = 10_000 * USD_SCALE as i128;
         eng.state.accounts.insert(a.id, a);
         let mut b = minuend_state::Account::new(account_id_from_pubkey(
             &SigningKey::from_bytes(&[2u8; 32])
                 .verifying_key()
                 .to_bytes(),
         ));
-        b.collateral = 10_000 * USD_SCALE as i128;
+        *b.collateral_mut() = 10_000 * USD_SCALE as i128;
         eng.state.accounts.insert(b.id, b);
         eng
     }
@@ -484,21 +482,13 @@ mod tests {
         let mut applied = Vec::new();
         let mut tip = g;
 
-        let px = 100_000 * PRICE_SCALE as i64;
-        let qty = QTY_SCALE;
         let ask = sign_unit(
             vec![tip],
-            Op::Place {
+            Op::AssetWithdraw {
+                asset: minuend_types::COLLATERAL_ASSET,
                 account: bob_id,
-                market: BTC_USD,
-                side: Side::Ask,
-                typ: OrderType::Limit,
-                tif: TimeInForce::Gtc,
-                price: px,
-                qty,
-                client_seq: 1,
-                isolated: false,
-                margin: 0,
+                amount: 1_000 * USD_SCALE as i128,
+                nonce: 1,
             },
             &bob,
         );
@@ -508,17 +498,11 @@ mod tests {
 
         let bid = sign_unit(
             vec![tip],
-            Op::Place {
+            Op::AssetWithdraw {
+                asset: minuend_types::COLLATERAL_ASSET,
                 account: alice_id,
-                market: BTC_USD,
-                side: Side::Bid,
-                typ: OrderType::Limit,
-                tif: TimeInForce::Gtc,
-                price: px,
-                qty,
-                client_seq: 1,
-                isolated: false,
-                margin: 0,
+                amount: 1_000 * USD_SCALE as i128,
+                nonce: 1,
             },
             &alice,
         );

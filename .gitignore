@@ -31,3 +31,6 @@ obyte-local/e2e_out.log
 # local agent-session artifacts
 .kilo/
 local/
+
+# resolved AA copies written by tests and deploy scripts
+/obyte-local/agents/.*.aa

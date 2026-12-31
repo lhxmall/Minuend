@@ -13,6 +13,11 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --workspace
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "20"
+      - name: Offline V2 journal, adapter and balance proof checks
+        run: node --test tools/ua/*.test.mjs obyte-local/test_usdc_v2.js
 
   lint:
     runs-on: ubuntu-latest
@@ -35,7 +40,7 @@ jobs:
           node-version: "20"
       - name: Install aa-testkit deps (for AA complexity gate)
         run: npm install --prefix vendor/aa-testkit --no-audit --no-fund || npm install --prefix vendor/aa-testkit
-      - run: node obyte-local/tools/check_aa_complexity.js obyte-local/agents/minuend_vault.aa obyte-local/agents/minuend_rollup.aa obyte-local/agents/minuend_dispute.aa obyte-local/agents/minuend_dispute_fill.aa
+      - run: node obyte-local/tools/check_aa_complexity.js obyte-local/agents/minuend_vault.aa obyte-local/agents/minuend_rollup.aa obyte-local/agents/minuend_dispute.aa
       - run: node obyte-local/golden_vector_check.js
       - run: node obyte-local/test_batch_frames.js
 

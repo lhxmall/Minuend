@@ -1,16 +1,19 @@
-use minuend_book::Fill;
 use minuend_dag::Unit;
 use minuend_exec::Engine;
 use minuend_state::{verify_proof, MerkleProof};
 use minuend_types::{
     sha256, AccountId, Height, Seq, UnitId, Usd, ASSERTION_VERSION, BATCH_MAX_UNITS, CHAIN_ID,
-    PERP_ASSET, VAULT_AA_ADDRESS,
+    VAULT_AA_ADDRESS,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
 pub mod deposit_verify;
+pub mod endval;
+pub mod frame;
 pub mod obyte_hash;
+pub mod poolflow;
+pub mod usdc_v2;
 pub use minuend_state::obyte_merkle;
 /// Test-only vault payee: matches the `payment_joint` fixture payee
 /// ("B"*32) so evidence fixtures verify without env manipulation
@@ -45,8 +48,9 @@ pub fn expected_vault() -> String {
 pub struct DepositEvidence {
     /// Hex 64 — must equal unit_hash(joint).
     pub aa_unit: String,
-    /// false = base deposit, true = PERP deposit. Must match Op kind.
-    pub is_perp: bool,
+    /// Registry asset the joint paid (must equal the op's `asset`; the
+    /// registry's origin decides which Obyte asset the payment must carry).
+    pub asset: minuend_types::AssetId,
     /// Decimal string as it appears in vault ledger.
     pub amount: String,
     /// Obyte vault AA address that must be the payee.
@@ -57,6 +61,14 @@ pub struct DepositEvidence {
     pub payer: String,
     /// Full Obyte joint as returned by hub getJoint (unit + messages + authors).
     pub joint: serde_json::Value,
+    /// G1, native assets only: the vault AA's response unit that defined the
+    /// asset's Obyte mirror (its unit hash IS the mirror asset id). It must
+    /// be authored by the vault and carry an `asset` message plus a `data`
+    /// message `{mirror: <sidechain asset id>}`; the vault defines at most
+    /// one mirror per id, so this binds the paid Obyte asset to the op's
+    /// sidechain asset without trusting the operator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror_def: Option<serde_json::Value>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Checkpoint {
@@ -73,21 +85,17 @@ pub struct Checkpoint {
     pub last_unit: UnitId,
     pub seq: Seq,
     pub unit_ids: Vec<UnitId>,
-    pub fills_hash: [u8; 32],
-    pub fill_count: u32,
     /// Dispute-predicate commitment (rollup v2): always ASSERTION_VERSION.
     pub assertion_version: u32,
     /// Witness root after the last unit (44-char base64, Obyte-merkle domain).
     pub wit_root: String,
     /// Merkle roots over per-unit descriptor strings in batch order
     /// (44-char base64 each): trace = post-unit wit roots, units = unit-id
-    /// hex, units_set = same ids sorted, ops = op descriptors, fills = fill
-    /// descriptors in execution order.
+    /// hex, units_set = same ids sorted, ops = op descriptors.
     pub trace_root: String,
     pub units_root: String,
     pub units_set_root: String,
     pub ops_root: String,
-    pub fills_root: String,
     /// Merkle root over per-unit witness-leaf counts (decimal strings, batch
     /// order): makes intermediate pre-tree sizes provable for non-membership.
     pub counts_root: String,
@@ -118,20 +126,19 @@ pub struct Batch {
     #[allow(dead_code)]
     pub deposit_evidences: Vec<DepositEvidence>,
     /// DA arrays for watchers (AA stores only the roots): per-unit wit roots
-    /// in batch order, op descriptors in batch order, fill descriptors in
-    /// execution order.
+    /// in batch order, op descriptors in batch order.
     pub trace: Vec<String>,
     pub ops: Vec<String>,
-    pub fills: Vec<String>,
-    /// Per-unit fill descriptors in batch order. `fills` stays the
-    /// concatenation of these in order — never hand-fill `fills`.
-    pub fills_per_unit: Vec<Vec<String>>,
     /// Per-unit witness-leaf counts in batch order (DA for counts_root).
     pub counts: Vec<String>,
     /// Per-unit full witness leaf sets in batch order (DA for watcher
     /// proof building). Empty on oversize batches (>4MB serialized source).
     /// `validate_against` checks each entry against the replay when present.
     pub leaf_trace: Vec<Vec<String>>,
+    /// The witness leaves behind `wit_root` (after the end-of-height
+    /// hooks: the F5 predicate walks accounts in them). DA like
+    /// `leaf_trace`: carried as `w` on the last frame, empty when stripped.
+    pub end_leaves: Vec<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TempDataPayload {
@@ -152,9 +159,9 @@ pub struct PostedBatch {
 #[derive(Clone, Debug)]
 pub struct WithdrawClaim {
     pub account: AccountId,
+    /// Asset being withdrawn (one claim per asset).
+    pub asset: minuend_types::AssetId,
     pub amount: Usd,
-    /// PERP withdrawal amount; 0 = collateral-only claim.
-    pub perp: u128,
     pub proof: MerkleProof,
 }
 
@@ -172,14 +179,10 @@ pub enum SettleError {
     RootMismatch,
     #[error("replay failed")]
     Replay,
-    #[error("fills mismatch")]
-    FillsMismatch,
     #[error("bad merkle")]
     BadMerkle,
-    #[error("amount exceeds collateral")]
-    AmountExceedsCollateral,
-    #[error("perp exceeds proof")]
-    AmountExceedsPerp,
+    #[error("amount exceeds balance")]
+    AmountExceedsBalance,
     #[error("deposit anchor missing")]
     DepositAnchorMissing,
     #[error("deposit content mismatch")]
@@ -196,122 +199,241 @@ pub enum SettleError {
     WalFlush,
 }
 
-/// Canonical byte encoding of fills shared by batch construction and replay
-/// verification. Order: taker_id || maker_id || price_le || qty_le || seq_le.
-pub fn fills_bytes(fills: &[Fill]) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(fills.len() * (32 + 32 + 8 + 8 + 8));
-    for f in fills {
-        buf.extend_from_slice(&f.taker_id.0);
-        buf.extend_from_slice(&f.maker_id.0);
-        buf.extend_from_slice(&f.price.to_le_bytes());
-        buf.extend_from_slice(&f.qty.to_le_bytes());
-        buf.extend_from_slice(&f.seq.to_le_bytes());
+/// Op descriptor of a unit as committed by `ops_root`: the op's own
+/// descriptor when it applied, `R:{unit_hex}` when it was rejected. A
+/// rejected op changes nothing, so the per-op predicates (which check op
+/// math between pre and post leaves) must never judge it; the dispute AA's
+/// `reject` arm instead proves an `R:` unit left the witness tree as it was.
+pub fn ops_element_for(unit_hex: &str, op: &minuend_dag::Op, applied: bool) -> String {
+    if applied {
+        ops_element(unit_hex, op)
+    } else {
+        format!("R:{unit_hex}")
     }
-    buf
 }
-/// Op-descriptor string committed by `ops_root` (dispute predicates parse
-/// these; `unit_hex` covers non-financial ops verbatim).
+
+/// Op-descriptor string of an APPLIED op (dispute predicates parse these;
+/// `unit_hex` covers non-financial ops verbatim).
 pub fn ops_element(unit_hex: &str, op: &minuend_dag::Op) -> String {
     use minuend_dag::Op::*;
     match op {
-        Deposit {
-            account, amount, ..
-        } => {
-            format!("d:{}:{}", hex::encode(account.0), amount)
-        }
-        GovDeposit {
-            account, amount, ..
-        } => {
-            format!("D:{}:{}", hex::encode(account.0), amount)
-        }
-        Withdraw {
+        AssetDeposit {
             account,
+            asset,
             amount,
-            nonce,
-        } => {
-            format!("w:{}:{}:{}", hex::encode(account.0), amount, nonce)
-        }
-        GovWithdraw {
-            account,
-            amount,
-            nonce,
-        } => {
-            format!("W:{}:{}:{}", hex::encode(account.0), amount, nonce)
-        }
-        Place {
-            account,
-            market,
-            side,
-            price,
-            qty,
-            isolated,
-            margin,
-            tif,
             ..
         } => {
+            format!("d:{}:{}:{}", hex::encode(account.0), asset.0, amount)
+        }
+        AssetWithdraw {
+            account,
+            asset,
+            amount,
+            nonce,
+        } => {
             format!(
-                "p:{}:{}:{}:{}:{}:{}:{}:{}",
+                "w:{}:{}:{}:{}",
                 hex::encode(account.0),
-                market.0,
-                side.as_u8(),
-                price,
-                qty,
-                if *isolated { 1 } else { 0 },
-                margin,
-                tif.as_u8()
+                asset.0,
+                amount,
+                nonce
             )
         }
-        Cancel { account, order_id } => {
-            format!("c:{}:{}", hex::encode(account.0), hex::encode(order_id.0))
-        }
+        // E3: F5/F4 read the target and assets from here.
         Liquidate {
             caller,
             target,
-            market,
-        } => {
-            format!(
-                "L:{}:{}:{}",
-                hex::encode(caller.0),
-                hex::encode(target.0),
-                market.0
-            )
+            debt_asset,
+            seize_asset,
+            max_repay,
+        } => format!(
+            "L:{}:{}:{}:{}:{}",
+            hex::encode(caller.0),
+            hex::encode(target.0),
+            debt_asset.0,
+            seize_asset.0,
+            max_repay
+        ),
+        // Lending (E1): the F3 pool-books predicate parses these.
+        CreatePool {
+            creator,
+            asset,
+            rate,
+        } => format!("pc:{}:{}:{}", hex::encode(creator.0), asset.0, rate),
+        SetCreditLimit {
+            manager,
+            asset,
+            borrower,
+            limit,
+        } => format!(
+            "pl:{}:{}:{}:{}",
+            hex::encode(manager.0),
+            asset.0,
+            hex::encode(borrower.0),
+            limit
+        ),
+        PoolDeposit {
+            account,
+            asset,
+            amount,
+        } => format!("pd:{}:{}:{}", hex::encode(account.0), asset.0, amount),
+        PoolWithdraw {
+            account,
+            asset,
+            shares,
+        } => format!("pw:{}:{}:{}", hex::encode(account.0), asset.0, shares),
+        Borrow {
+            account,
+            asset,
+            amount,
+        } => format!("b:{}:{}:{}", hex::encode(account.0), asset.0, amount),
+        Repay {
+            account,
+            asset,
+            amount,
+        } => format!("r:{}:{}:{}", hex::encode(account.0), asset.0, amount),
+        // Venues (E2): the F6 predicate compares a `vr:` fill with the
+        // cited `int:` leaf.
+        BondExecutor { account, amount } => {
+            format!("eb:{}:{}", hex::encode(account.0), amount)
         }
+        UnbondExecutor { account } => format!("eu:{}", hex::encode(account.0)),
+        SubmitIntent {
+            account,
+            id,
+            executor,
+            venue,
+            market,
+            buy,
+            qty,
+            limit,
+        } => format!(
+            "in:{}:{}:{}:{}:{}:{}:{}:{}",
+            hex::encode(account.0),
+            id,
+            hex::encode(executor.0),
+            venue,
+            market,
+            u8::from(*buy),
+            qty,
+            limit
+        ),
+        CancelIntent { account, id } => format!("ic:{}:{}", hex::encode(account.0), id),
+        VenueReport {
+            executor,
+            account,
+            venue,
+            intent,
+            fill_qty,
+            fill_px,
+            equity,
+            mm,
+        } => format!(
+            "vr:{}:{}:{}:{}:{}:{}:{}:{}",
+            hex::encode(executor.0),
+            hex::encode(account.0),
+            venue,
+            intent,
+            fill_qty,
+            fill_px,
+            equity,
+            mm
+        ),
+        // Triggers (E4).
+        SetTrigger {
+            account,
+            id,
+            below_bps,
+            kind,
+            a,
+            b,
+            c,
+        } => format!(
+            "ts:{}:{}:{}:{}:{}:{}:{}",
+            hex::encode(account.0),
+            id,
+            below_bps,
+            kind,
+            a,
+            b,
+            c
+        ),
+        CancelTrigger { account, id } => format!("tc:{}:{}", hex::encode(account.0), id),
+        // Native assets (E5): F1 (transfer) and F2 (over-issuance) parse
+        // these; the new asset's id is the pre-state `nai:` leaf.
+        IssueAsset {
+            issuer,
+            decimals,
+            max_supply,
+            mintable,
+            initial,
+            ..
+        } => format!(
+            "ia:{}:{}:{}:{}:{}",
+            hex::encode(issuer.0),
+            decimals,
+            max_supply,
+            u8::from(*mintable),
+            initial
+        ),
+        Mint {
+            issuer,
+            asset,
+            amount,
+        } => format!("mi:{}:{}:{}", hex::encode(issuer.0), asset.0, amount),
+        Transfer {
+            from,
+            to,
+            asset,
+            amount,
+        } => format!(
+            "t:{}:{}:{}:{}",
+            hex::encode(from.0),
+            hex::encode(to.0),
+            asset.0,
+            amount
+        ),
+        // Oracles and governance (H7): the frame rule reads the rows these
+        // may touch (px:, bal:{acct}:1:, ob:, ast:).
+        ReportPrice {
+            oracle,
+            asset,
+            price,
+        } => format!("rp:{}:{}:{}", hex::encode(oracle.0), asset.0, price),
+        StakeOracle { account } => format!("os:{}", hex::encode(account.0)),
+        UnstakeOracle { account } => format!("ou:{}", hex::encode(account.0)),
+        SlashOracle {
+            challenger,
+            target,
+            asset,
+        } => format!(
+            "ox:{}:{}:{}",
+            hex::encode(challenger.0),
+            hex::encode(target.0),
+            asset.0
+        ),
+        FinalizeProposal {
+            caller,
+            proposal_id,
+        } => format!("fp:{}:{}", hex::encode(caller.0), proposal_id),
+        // H12: the proposal row gp:{npi}:{asset}:{key}:{value} (npi from
+        // the pre tree, absent = 1).
+        CreateProposal {
+            creator,
+            asset,
+            key,
+            value,
+        } => format!(
+            "cp:{}:{}:{}:{}",
+            hex::encode(creator.0),
+            asset.0,
+            key,
+            value
+        ),
+        // Vote, UpdateExternalPrice change no witness row.
         _ => format!("x:{unit_hex}"),
     }
 }
-/// Fill-descriptor string committed by `fills_root`. `fill_index_in_unit`
-/// starts at 0 per unit. Field 13 is `taker_post` (USD_SCALE, 0 when the
-/// taker order is cross): the escrow share this fill moves, which the
-/// dispute AA's collateral identity consumes.
-pub fn fills_element(unit_hex: &str, fill_index_in_unit: usize, fill: &Fill) -> String {
-    format!(
-        "f:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
-        unit_hex,
-        fill_index_in_unit,
-        hex::encode(fill.taker.0),
-        hex::encode(fill.maker.0),
-        hex::encode(fill.taker_id.0),
-        hex::encode(fill.maker_id.0),
-        fill.market.0,
-        fill.price,
-        fill.qty,
-        fill.seq,
-        fill.taker_side.as_u8(),
-        fill.kind,
-        fill.taker_post
-    )
-}
-
-/// The `fills_root` tree is the fill descriptors plus one trailing
-/// length sentinel `n:{len}` — the last fill's right neighbor, so a
-/// challenge can prove "this fill is last" without a submitted integer.
-/// Not part of `Batch.fills`, `fills_per_unit`, or `fills_hash`.
-pub fn fills_root_elements(fills: &[String]) -> Vec<String> {
-    let mut v = fills.to_vec();
-    v.push(format!("n:{}", fills.len()));
-    v
-}
-
 impl Batch {
     pub fn from_applied(
         prev: &minuend_state::ChainState,
@@ -329,42 +451,11 @@ impl Batch {
             let u = engine.dag.get(*id).cloned().ok_or(SettleError::Replay)?;
             units.push(u);
         }
-        let applied_set: HashSet<&UnitId> = applied.iter().collect();
-        let mut fills_buf = Vec::new();
-        let mut fill_count = 0u32;
-        let mut per_unit_map: std::collections::HashMap<UnitId, Vec<String>> =
-            std::collections::HashMap::new();
-        let mut per_unit_counts: std::collections::HashMap<UnitId, usize> =
-            std::collections::HashMap::new();
-        for ev in &engine.log {
-            if let minuend_exec::ExecEvent::Applied { unit, fills, .. } = ev {
-                if applied_set.contains(unit) {
-                    fill_count += fills.len() as u32;
-                    fills_buf.extend_from_slice(&fills_bytes(fills));
-                    let unit_hex = hex::encode(unit.0);
-                    let entry = per_unit_map.entry(*unit).or_default();
-                    for f in fills {
-                        let idx = per_unit_counts.entry(*unit).or_insert(0);
-                        entry.push(fills_element(&unit_hex, *idx, f));
-                        *idx += 1;
-                    }
-                }
-            }
-        }
-        let mut fills_per_unit: Vec<Vec<String>> = Vec::with_capacity(applied.len());
-        let mut fill_elements: Vec<String> = Vec::new();
-        for id in applied {
-            let v = per_unit_map.remove(id).unwrap_or_default();
-            fill_elements.extend(v.iter().cloned());
-            fills_per_unit.push(v);
-        }
-        let fills_hash = sha256(&fills_buf);
         if engine.wit_trace.len() < applied.len() || engine.wit_count_trace.len() < applied.len() {
             return Err(SettleError::Replay);
         }
         let trace: Vec<String> =
             engine.wit_trace[engine.wit_trace.len() - applied.len()..].to_vec();
-        let wit_root = trace.last().cloned().ok_or(SettleError::Replay)?;
         let counts: Vec<String> = engine.wit_count_trace
             [engine.wit_count_trace.len() - applied.len()..]
             .iter()
@@ -373,41 +464,56 @@ impl Batch {
         let unit_hexes: Vec<String> = applied.iter().map(|id| hex::encode(id.0)).collect();
         let mut units_set_sorted = unit_hexes.clone();
         units_set_sorted.sort();
-        let ops: Vec<String> = units
-            .iter()
-            .zip(unit_hexes.iter())
-            .map(|(u, h)| ops_element(h, &u.op))
-            .collect();
-        let wit_leaves = minuend_state::wit_leaves(&engine.state);
+        let mut ops = Vec::with_capacity(units.len());
+        for ((u, h), id) in units.iter().zip(unit_hexes.iter()).zip(applied) {
+            let ok = engine.unit_applied(id).ok_or(SettleError::Replay)?;
+            ops.push(ops_element_for(h, &u.op, ok));
+        }
         let trace_root = obyte_merkle::root(&trace);
         let units_root = obyte_merkle::root(&unit_hexes);
         let units_set_root = obyte_merkle::root(&units_set_sorted);
         let ops_root = obyte_merkle::root(&ops);
-        let fills_root = obyte_merkle::root(&fills_root_elements(&fill_elements));
         let counts_root = obyte_merkle::root(&counts);
         // Height binding: adopt the next height BEFORE hashing state, so
         // meta_leaf commits the batch height and the checkpoint root is only
         // reproducible by a replay that lands on that same height
-        // (validate_against enforces exactly that).
-        engine.state.height = prev.height + 1;
+        // (validate_against enforces exactly that). `commit_height` also runs
+        // every end-of-height hook (window prunes, bond releases).
+        #[cfg(debug_assertions)]
+        let pre_end = minuend_state::wit_leaves(&engine.state);
+        engine.commit_height(prev.height + 1);
         let height = engine.state.height;
-        // Batch-commit ledger hygiene: withdrawal entries and AA-unit dedup
-        // marks only need to block replay across the challenge window
-        // (256 legacy, 2048 post-activation); older entries are dropped.
-        engine.state.prune_withdrawals(height);
-        engine.state.prune_aa_units(height);
-        engine.state.prune_deposits_allowed(height);
-        engine.state.prune_commits(height);
-        // #37-15: an oracle bond that finished unbonding is returned to the
-        // reporter's PERP balance here (and removed from the bond/report
-        // maps), so the lock cannot outlive its unlock height. Batches are
-        // the only height clock, so this is the one point where the release
-        // can happen deterministically.
-        engine.state.prune_oracle_unbonding(height);
+        // The committed wit_root is the witness root AFTER the hooks: it is
+        // the pre-state of the next height's first unit (the dispute AA
+        // anchors k == 0 at wit_root_<h-1>). Committing the last trace entry
+        // instead let a hook that moves a balance (bond release) make an
+        // honest k == 0 op look fraudulent.
+        let post_leaves = minuend_state::wit_leaves(&engine.state);
+        // H7: every honest step changes only the rows the frame rules
+        // allow (the frame dispute AAs slash anything else).
+        #[cfg(debug_assertions)]
+        {
+            let lt = &engine.wit_leaf_trace[engine.wit_leaf_trace.len() - applied.len()..];
+            let pt = &engine.wit_pre_trace[engine.wit_pre_trace.len() - applied.len()..];
+            for (k, op) in ops.iter().enumerate() {
+                let v = frame::op_violation(op, &pt[k], &lt[k]);
+                debug_assert!(v.is_none(), "frame: op {op} changed {v:?}");
+            }
+            let v = frame::end_violation(&pre_end, &post_leaves, height);
+            debug_assert!(v.is_none(), "frame: end of height {height} changed {v:?}");
+            let v = endval::end_value_violation(&pre_end, &post_leaves, height);
+            debug_assert!(v.is_none(), "endval: end of height {height} wrote {v:?}");
+            let v = poolflow::violation(&pre_end, &post_leaves, height);
+            debug_assert!(v.is_none(), "poolflow: end of height {height} booked {v:?}");
+        }
+        let wit_root = obyte_merkle::root(&post_leaves);
+        let wit_count = post_leaves.len() as u32;
         // H2: gov-nonce WAL hits disk exactly here, at batch commit — not at
         // ingest. If the batch is abandoned, the buffered nonces are dropped
         // with it (nothing burned on uncommitted batches).
-        engine.flush_gov_wal().map_err(|_| SettleError::WalFlush)?;
+        engine
+            .flush_nonce_wal()
+            .map_err(|_| SettleError::WalFlush)?;
         // gap 11: persistence hooks fire on the production commit path only
         // (replay validators run store-less engines, where both are no-ops).
         // Best-effort per the design's failure-mode table: a failed snapshot
@@ -429,18 +535,15 @@ impl Batch {
                 seq: engine.state.seq,
                 unit_ids: applied.to_vec(),
                 aa_shard_roots,
-                fills_hash,
-                fill_count,
                 assertion_version: ASSERTION_VERSION,
                 wit_root,
                 trace_root,
                 units_root,
                 units_set_root,
                 ops_root,
-                fills_root,
                 counts_root,
                 unit_count: applied.len() as u32,
-                wit_count: wit_leaves.len() as u32,
+                wit_count,
                 validity_proof_hash: None,
                 perp_burned: Some(engine.state.perp_burned),
             },
@@ -448,11 +551,10 @@ impl Batch {
             deposit_evidences: Vec::new(),
             trace,
             ops,
-            fills: fill_elements,
-            fills_per_unit,
             counts,
             leaf_trace: engine.wit_leaf_trace[engine.wit_leaf_trace.len() - applied.len()..]
                 .to_vec(),
+            end_leaves: post_leaves,
         })
     }
     pub fn temp_data_payload(&self) -> TempDataPayload {
@@ -471,8 +573,8 @@ impl Batch {
         }
     }
     /// One JSON string per applied unit: `{"u":unit,"t":trace,"o":ops,
-    /// "c":counts,"f"?:fills,"l"?:leaves,"e"?:evidence}`. Omit `f` when the
-    /// unit has no fills; include `e` iff Deposit/GovDeposit with a matching
+    /// "c":counts,"l"?:leaves,"e"?:evidence}`. Include `e` iff
+    /// AssetDeposit with a matching
     /// evidence by `aa_unit`; omit `l` iff that unit's leaf-trace entry is
     /// empty.
     pub fn frames(&self) -> Vec<String> {
@@ -499,19 +601,19 @@ impl Batch {
             if let Some(c) = self.counts.get(k) {
                 frame.insert("c".to_string(), serde_json::Value::String(c.clone()));
             }
-            if let Some(f) = self.fills_per_unit.get(k) {
-                if !f.is_empty() {
-                    frame.insert("f".to_string(), serde_json::to_value(f).unwrap());
-                }
-            }
             if let Some(l) = self.leaf_trace.get(k) {
                 if !l.is_empty() {
                     frame.insert("l".to_string(), serde_json::to_value(l).unwrap());
                 }
             }
+            if k + 1 == self.units.len() && !self.end_leaves.is_empty() {
+                frame.insert(
+                    "w".to_string(),
+                    serde_json::to_value(&self.end_leaves).unwrap(),
+                );
+            }
             let anchor: Option<[u8; 32]> = match &u.op {
-                minuend_dag::Op::Deposit { aa_unit, .. } => Some(*aa_unit),
-                minuend_dag::Op::GovDeposit { aa_unit, .. } => Some(*aa_unit),
+                minuend_dag::Op::AssetDeposit { aa_unit, .. } => Some(*aa_unit),
                 _ => None,
             };
             if let Some(a) = anchor {
@@ -535,8 +637,6 @@ impl Batch {
             "aa_shard_roots": self.checkpoint.aa_shard_roots,
             "last_unit": hex::encode(self.checkpoint.last_unit.0),
             "seq": self.checkpoint.seq,
-            "fill_count": self.checkpoint.fill_count,
-            "fills_hash": hex::encode(self.checkpoint.fills_hash),
             "assertion_version": self.checkpoint.assertion_version,
             "wit_root": self.checkpoint.wit_root,
             "trace_root": self.checkpoint.trace_root,
@@ -545,7 +645,6 @@ impl Batch {
             "unit_count": self.checkpoint.unit_count,
             "wit_count": self.checkpoint.wit_count,
             "ops_root": self.checkpoint.ops_root,
-            "fills_root": self.checkpoint.fills_root,
             "counts_root": self.checkpoint.counts_root,
         });
         if let Some(v) = &self.checkpoint.validity_proof_hash {
@@ -580,6 +679,7 @@ impl Batch {
                         serde_json::from_str(f).unwrap_or(serde_json::Value::Null);
                     if let Some(m) = v.as_object_mut() {
                         m.remove("l");
+                        m.remove("w");
                     }
                     serde_json::to_string(&v).unwrap()
                 })
@@ -617,6 +717,9 @@ impl Batch {
         prev_root: [u8; 32],
         replay: &mut Engine,
     ) -> Result<(), SettleError> {
+        if self.chain_id != CHAIN_ID {
+            return Err(SettleError::ChainMismatch);
+        }
         let mut scratch = replay.clone();
         let result = self.validate_inner(prev_root, &mut scratch);
         if result.is_ok() {
@@ -632,17 +735,35 @@ impl Batch {
         // H2: validation replays must never write gov nonces to the WAL —
         // only the committing engine (`from_applied`) persists them.
         replay.validating = true;
+        replay.seed_replay_nonces();
         if replay.state.state_root() != prev_root {
             return Err(SettleError::PrevMismatch);
         }
-        if self.units.iter().any(|u| {
-            matches!(
-                u.op,
-                minuend_dag::Op::Deposit { .. } | minuend_dag::Op::GovDeposit { .. }
-            )
-        }) {
+        // Deposits the producer REJECTED are posted as `R:` and carry no
+        // evidence (often there is no vault payment at all). Only the
+        // deposits posted as applied need evidence and an endorsement; a
+        // rejected one is replayed unendorsed, so it is rejected again
+        // whatever the validator's own AA feed saw. (Demanding evidence for
+        // every deposit unit let one bogus deposit unit jam an honest
+        // batch, and endorsing every one replayed a deposit the producer
+        // rejected for a lagging endorsement as applied.) A lying label
+        // cannot help the producer: the replayed descriptors must match
+        // the posted ops root.
+        let posted_rejected =
+            |i: usize| self.ops.len() == self.units.len() && self.ops[i].starts_with("R:");
+        let applied_units: Vec<minuend_dag::Unit> = self
+            .units
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !posted_rejected(*i))
+            .map(|(_, u)| u.clone())
+            .collect();
+        if applied_units
+            .iter()
+            .any(|u| matches!(u.op, minuend_dag::Op::AssetDeposit { .. }))
+        {
             // H2: deposit anchors are no longer self-attested — every batch
-            // carrying Deposit/GovDeposit ops must present independently
+            // carrying applied AssetDeposit ops must present independently
             // verifiable evidence (joint pays the vault the claimed amount
             // in the claimed asset). Any failure maps to DepositEvidence.
             // Pre-deploy (empty expected vault) evidence checks skip when
@@ -652,56 +773,35 @@ impl Batch {
             if vault.is_empty() && !self.deposit_evidences.is_empty() {
                 return Err(SettleError::DepositEvidence);
             }
-            deposit_verify::verify_all(&self.units, &self.deposit_evidences, &vault, &PERP_ASSET)
-                .map_err(|_| SettleError::DepositEvidence)?;
+            deposit_verify::verify_all(
+                &applied_units,
+                &self.deposit_evidences,
+                &vault,
+                &replay.state.assets,
+            )
+            .map_err(|_| SettleError::DepositEvidence)?;
         }
-        for u in &self.units {
-            match &u.op {
-                minuend_dag::Op::Deposit { aa_unit, .. } => {
-                    replay.state.deposits_allowed.insert((*aa_unit, false));
-                }
-                // PERP deposits are backed by the same on-chain AA feed; the
-                // bool kind keeps a collateral endorsement from crediting
-                // PERP (and vice versa).
-                minuend_dag::Op::GovDeposit { aa_unit, .. } => {
-                    replay.state.deposits_allowed.insert((*aa_unit, true));
-                }
-                _ => {}
+        // The endorsement is keyed by asset, so an anchor that paid one
+        // asset can never credit another.
+        // (A rejected duplicate of an applied deposit keeps the endorsement.)
+        let key = |u: &minuend_dag::Unit| match &u.op {
+            minuend_dag::Op::AssetDeposit { aa_unit, asset, .. } => Some((*aa_unit, *asset)),
+            _ => None,
+        };
+        let endorsed: HashSet<([u8; 32], minuend_types::AssetId)> =
+            applied_units.iter().filter_map(key).collect();
+        for (i, u) in self.units.iter().enumerate() {
+            if let Some(k) = key(u).filter(|k| posted_rejected(i) && !endorsed.contains(k)) {
+                replay.state.deposits_allowed.remove(&k);
             }
         }
-        let pre_len = replay.log.len();
+        replay.state.deposits_allowed.extend(endorsed);
         for u in &self.units {
             replay.ingest(u.clone()).map_err(|_| SettleError::Replay)?;
         }
-        // Fill integrity: recompute hash/count/descriptors from replay events.
-        let applied_set: HashSet<&UnitId> = self.checkpoint.unit_ids.iter().collect();
-        let mut fills_buf = Vec::new();
-        let mut fill_count = 0u32;
-        let mut fill_elements: Vec<String> = Vec::new();
-        let mut per_unit_counts: std::collections::HashMap<UnitId, usize> =
-            std::collections::HashMap::new();
-        for ev in replay.log.iter().skip(pre_len) {
-            if let minuend_exec::ExecEvent::Applied { unit, fills, .. } = ev {
-                if applied_set.contains(unit) {
-                    fill_count += fills.len() as u32;
-                    fills_buf.extend_from_slice(&fills_bytes(fills));
-                    let unit_hex = hex::encode(unit.0);
-                    for f in fills {
-                        let idx = per_unit_counts.entry(*unit).or_insert(0);
-                        fill_elements.push(fills_element(&unit_hex, *idx, f));
-                        *idx += 1;
-                    }
-                }
-            }
-        }
-        if sha256(&fills_buf) != self.checkpoint.fills_hash
-            || fill_count != self.checkpoint.fill_count
-        {
-            return Err(SettleError::FillsMismatch);
-        }
         // Assertion commitment: version gate plus descriptor roots recomputed
         // from the replay (trace from the replay wit_trace, ops/units from
-        // the batch units, fills from the replay events above).
+        // the batch units).
         if self.checkpoint.assertion_version != ASSERTION_VERSION {
             return Err(SettleError::RootMismatch);
         }
@@ -725,23 +825,22 @@ impl Batch {
             .collect();
         let mut units_set_sorted = unit_hexes.clone();
         units_set_sorted.sort();
-        let replay_ops: Vec<String> = self
+        let mut replay_ops = Vec::with_capacity(self.units.len());
+        for ((u, h), id) in self
             .units
             .iter()
             .zip(unit_hexes.iter())
-            .map(|(u, h)| ops_element(h, &u.op))
-            .collect();
+            .zip(&self.checkpoint.unit_ids)
+        {
+            let ok = replay.unit_applied(id).ok_or(SettleError::Replay)?;
+            replay_ops.push(ops_element_for(h, &u.op, ok));
+        }
         if obyte_merkle::root(&replay_trace) != self.checkpoint.trace_root
             || obyte_merkle::root(&unit_hexes) != self.checkpoint.units_root
             || obyte_merkle::root(&units_set_sorted) != self.checkpoint.units_set_root
             || obyte_merkle::root(&replay_ops) != self.checkpoint.ops_root
-            || obyte_merkle::root(&fills_root_elements(&fill_elements))
-                != self.checkpoint.fills_root
             || obyte_merkle::root(&replay_counts) != self.checkpoint.counts_root
         {
-            return Err(SettleError::RootMismatch);
-        }
-        if replay_trace.last().cloned().unwrap_or_default() != self.checkpoint.wit_root {
             return Err(SettleError::RootMismatch);
         }
         if self.checkpoint.unit_count as usize != self.units.len()
@@ -756,18 +855,17 @@ impl Batch {
         if self.checkpoint.height != replay.state.height + 1 {
             return Err(SettleError::RootMismatch);
         }
-        replay.state.height = self.checkpoint.height;
-        // M3: prune the replay state exactly like `from_applied` does before
-        // hashing (same window, same min_height = adopted height), so a
-        // replayed state and a produced state carry identical withdrawals /
-        // seen_aa_units / deposits_allowed windows.
-        replay.state.prune_withdrawals(replay.state.height);
-        replay.state.prune_aa_units(replay.state.height);
-        replay.state.prune_deposits_allowed(replay.state.height);
-        replay.state.prune_commits(replay.state.height);
-        // #37-15: same bond release as `from_applied` (same height), or the
-        // replay would hash a state that still holds an expired bond.
-        replay.state.prune_oracle_unbonding(replay.state.height);
+        // M3/#37-15: the same end-of-height hooks as `from_applied` (same
+        // height, same windows), so a replayed state and a produced state
+        // carry identical pruned ledgers and released bonds.
+        replay.commit_height(self.checkpoint.height);
+        // wit_root commits the post-hook witness tree (see from_applied).
+        let post_leaves = minuend_state::wit_leaves(&replay.state);
+        if obyte_merkle::root(&post_leaves) != self.checkpoint.wit_root
+            || post_leaves.len() as u32 != self.checkpoint.wit_count
+        {
+            return Err(SettleError::RootMismatch);
+        }
         if self.checkpoint.last_unit != replay.state.last_unit {
             return Err(SettleError::RootMismatch);
         }
@@ -786,10 +884,8 @@ impl Batch {
         }
         // Witness arbor: leaf count matches, and the DA arrays carried for
         // watchers hash back to the committed roots.
-        if minuend_state::wit_leaves(&replay.state).len() as u32 != self.checkpoint.wit_count
-            || obyte_merkle::root(&self.trace) != self.checkpoint.trace_root
+        if obyte_merkle::root(&self.trace) != self.checkpoint.trace_root
             || obyte_merkle::root(&self.ops) != self.checkpoint.ops_root
-            || obyte_merkle::root(&fills_root_elements(&self.fills)) != self.checkpoint.fills_root
             || obyte_merkle::root(&self.counts) != self.checkpoint.counts_root
         {
             return Err(SettleError::RootMismatch);
@@ -807,6 +903,14 @@ impl Batch {
                     return Err(SettleError::RootMismatch);
                 }
             }
+        }
+        // `end_leaves` (watcher DA): the replay's post-hook leaves, which
+        // hash to the committed wit_root.
+        if !self.end_leaves.is_empty()
+            && (self.end_leaves != minuend_state::wit_leaves(&replay.state)
+                || obyte_merkle::root(&self.end_leaves) != self.checkpoint.wit_root)
+        {
+            return Err(SettleError::RootMismatch);
         }
         Ok(())
     }
@@ -915,8 +1019,8 @@ pub fn decode_package_blob(b64: &str) -> Result<Vec<u8>, SettleError> {
         .map_err(|_| SettleError::RootMismatch)?;
     gunzip_bytes(&gz)
 }
-/// Parse one frame `{"u","t","o","c","f"?,"l"?,"e"?}`. Returns
-/// (unit, trace, ops, counts, fills, leaves, evidence).
+/// Parse one frame `{"u","t","o","c","l"?,"e"?}`. Returns
+/// (unit, trace, ops, counts, leaves, evidence).
 #[allow(clippy::type_complexity)]
 pub fn unit_frame_from_json(
     v: &serde_json::Value,
@@ -926,7 +1030,6 @@ pub fn unit_frame_from_json(
         String,
         String,
         String,
-        Vec<String>,
         Vec<String>,
         Option<DepositEvidence>,
     ),
@@ -990,10 +1093,6 @@ pub fn unit_frame_from_json(
         .and_then(|x| x.as_str())
         .unwrap_or("")
         .to_string();
-    let f: Vec<String> = match obj.get("f") {
-        None => Vec::new(),
-        Some(v) => serde_json::from_value(v.clone()).map_err(|_| SettleError::RootMismatch)?,
-    };
     let l: Vec<String> = match obj.get("l") {
         None => Vec::new(),
         Some(v) => serde_json::from_value(v.clone()).map_err(|_| SettleError::RootMismatch)?,
@@ -1004,16 +1103,44 @@ pub fn unit_frame_from_json(
             serde_json::from_value(v.clone()).map_err(|_| SettleError::DepositContentMismatch)?,
         ),
     };
-    Ok((unit, t, o, c, f, l, e))
+    Ok((unit, t, o, c, l, e))
 }
 /// Rebuild a [`Batch`] from a header JSON plus decoded frame strings.
 /// Header carries scalars (no per-unit arrays); frames carry units/trace/
-/// ops/counts/fills/leaves/evidences. `unit_ids` are re-derived via
+/// ops/counts/leaves/evidences. `unit_ids` are re-derived via
 /// `unit_id()`; a legacy header carrying `unit_ids` is cross-checked.
+pub fn check_legacy_header(header: &serde_json::Value) -> Result<(), SettleError> {
+    if header.get("chain_id").and_then(|v| v.as_str()) != Some(CHAIN_ID)
+        || [
+            "ledger_version",
+            "domain",
+            "genesis",
+            "version",
+            "binding",
+            "anchor",
+            "body",
+            "nodes",
+            "commitment",
+            "units",
+        ]
+        .iter()
+        .any(|&k| header.get(k).is_some())
+    {
+        return Err(SettleError::ChainMismatch);
+    }
+    if header.get("assertion_version").and_then(|v| v.as_u64())
+        != Some(u64::from(ASSERTION_VERSION))
+    {
+        return Err(SettleError::RootMismatch);
+    }
+    Ok(())
+}
+
 pub fn batch_from_frames(
     header: &serde_json::Value,
     frames: &[String],
 ) -> Result<Batch, SettleError> {
+    check_legacy_header(header)?;
     let chain_id = header
         .get("chain_id")
         .and_then(|v| v.as_str())
@@ -1043,16 +1170,6 @@ pub fn batch_from_frames(
     }
     let mut state_root = [0u8; 32];
     state_root.copy_from_slice(&state_root_b);
-    let fills_hash_s = header
-        .get("fills_hash")
-        .and_then(|v| v.as_str())
-        .ok_or(SettleError::RootMismatch)?;
-    let fills_hash_b = hex::decode(fills_hash_s).map_err(|_| SettleError::RootMismatch)?;
-    if fills_hash_b.len() != 32 {
-        return Err(SettleError::RootMismatch);
-    }
-    let mut fills_hash = [0u8; 32];
-    fills_hash.copy_from_slice(&fills_hash_b);
     let get_s = |k: &str| {
         header
             .get(k)
@@ -1066,7 +1183,6 @@ pub fn batch_from_frames(
     let units_root = get_s("units_root")?;
     let units_set_root = get_s("units_set_root")?;
     let ops_root = get_s("ops_root")?;
-    let fills_root = get_s("fills_root")?;
     let counts_root = get_s("counts_root")?;
     let get_u = |k: &str| {
         header
@@ -1075,7 +1191,7 @@ pub fn batch_from_frames(
             .ok_or(SettleError::RootMismatch)
     };
     // #37-20: a header count is an untrusted u64 from the batch JSON. A
-    // truncating `as u32` would silently wrap (> 2^32 units/fills hashes a
+    // truncating `as u32` would silently wrap (> 2^32 units hashes a
     // different corpus than the one committed), so the cast is checked and
     // the header is rejected instead. `seq` stays u64 by construction.
     let get_u32 = |k: &str| {
@@ -1083,7 +1199,6 @@ pub fn batch_from_frames(
         u32::try_from(v).map_err(|_| SettleError::RootMismatch)
     };
     let seq = get_u("seq")?;
-    let fill_count = get_u32("fill_count")?;
     let assertion_version = get_u32("assertion_version")?;
     let unit_count = get_u32("unit_count")?;
     let wit_count = get_u32("wit_count")?;
@@ -1117,21 +1232,21 @@ pub fn batch_from_frames(
     let mut trace = Vec::with_capacity(frames.len());
     let mut ops = Vec::with_capacity(frames.len());
     let mut counts = Vec::with_capacity(frames.len());
-    let mut fills = Vec::new();
-    let mut fills_per_unit: Vec<Vec<String>> = Vec::with_capacity(frames.len());
     let mut leaf_trace: Vec<Vec<String>> = Vec::with_capacity(frames.len());
     let mut deposit_evidences: Vec<DepositEvidence> = Vec::new();
     let mut derived_ids: Vec<UnitId> = Vec::with_capacity(frames.len());
+    let mut end_leaves: Vec<String> = Vec::new();
     for f in frames {
         let v: serde_json::Value = serde_json::from_str(f).map_err(|_| SettleError::Replay)?;
-        let (unit, t, o, c, uf, l, e) = unit_frame_from_json(&v)?;
+        if let Some(w) = v.get("w") {
+            end_leaves = serde_json::from_value(w.clone()).map_err(|_| SettleError::Replay)?;
+        }
+        let (unit, t, o, c, l, e) = unit_frame_from_json(&v)?;
         derived_ids.push(minuend_dag::unit_id(&unit));
         units.push(unit);
         trace.push(t);
         ops.push(o);
         counts.push(c);
-        fills.extend(uf.iter().cloned());
-        fills_per_unit.push(uf);
         leaf_trace.push(l);
         if let Some(ev) = e {
             deposit_evidences.push(ev);
@@ -1162,15 +1277,12 @@ pub fn batch_from_frames(
             last_unit: UnitId(last_unit_arr),
             seq,
             unit_ids: derived_ids,
-            fills_hash,
-            fill_count,
             assertion_version,
             wit_root,
             trace_root,
             units_root,
             units_set_root,
             ops_root,
-            fills_root,
             counts_root,
             unit_count,
             wit_count,
@@ -1181,10 +1293,9 @@ pub fn batch_from_frames(
         deposit_evidences,
         trace,
         ops,
-        fills,
-        fills_per_unit,
         counts,
         leaf_trace,
+        end_leaves,
     })
 }
 
@@ -1215,39 +1326,25 @@ pub fn check_withdraw(claim: &WithdrawClaim, finalized_root: [u8; 32]) -> Result
     // to proof.leaf. Without this, a forged-but-internally-consistent proof
     // (e.g. inflated collateral with matching siblings) would verify.
     let mut acct = minuend_account::Account::new(claim.proof.account);
-    acct.collateral = claim.proof.collateral;
-    acct.realized_pnl = claim.proof.realized_pnl;
-    acct.isolated_margin = claim.proof.isolated_margin.clone();
-    acct.positions = claim
+    acct.balances = claim
         .proof
-        .positions
+        .balances
         .iter()
-        .map(|(m, (qty, entry))| {
-            (
-                *m,
-                minuend_account::Position {
-                    market: *m,
-                    qty: *qty,
-                    entry_price: *entry,
-                    isolated: false,
-                },
-            )
-        })
+        .map(|(a, (bal, _))| (*a, *bal))
         .collect();
-    let leaf = minuend_state::account_leaf(&acct, claim.proof.perp, claim.proof.withdrawn);
+    let leaf = minuend_state::account_leaf(&acct, &claim.proof.balances);
     if leaf != claim.proof.leaf {
         return Err(SettleError::BadMerkle);
     }
-    if claim.amount > claim.proof.collateral {
-        return Err(SettleError::AmountExceedsCollateral);
-    }
-    if claim.amount <= 0 {
-        return Err(SettleError::AmountExceedsCollateral);
-    }
-    // PERP claims are bounded by the proof's declared balance; perp == 0 is a
-    // valid collateral-only claim.
-    if claim.perp > claim.proof.perp {
-        return Err(SettleError::AmountExceedsPerp);
+    // Claims are bounded by the proven balance of the claimed asset.
+    let bal = claim
+        .proof
+        .balances
+        .get(&claim.asset)
+        .map(|(b, _)| *b)
+        .unwrap_or(0);
+    if claim.amount <= 0 || claim.amount > bal {
+        return Err(SettleError::AmountExceedsBalance);
     }
     Ok(())
 }
@@ -1257,10 +1354,8 @@ mod tests {
     use super::*;
     use ed25519_dalek::SigningKey;
     use minuend_dag::{genesis_id, sign_unit, unit_id, Op};
-    use minuend_types::{
-        account_id_from_pubkey, ExecStatus, OrderType, Side, TimeInForce, BTC_USD, PRICE_SCALE,
-        QTY_SCALE, USD_SCALE,
-    };
+    use minuend_types::{account_id_from_pubkey, ExecStatus, COLLATERAL_ASSET, USD_SCALE};
+    use std::collections::HashSet;
 
     fn sk(n: u8) -> [u8; 32] {
         [n; 32]
@@ -1286,15 +1381,27 @@ mod tests {
             "address": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
             "amount": amount,
         }]);
-        let payload = match asset {
-            None => serde_json::json!({ "outputs": outputs }),
-            Some(a) => serde_json::json!({ "outputs": outputs, "asset": a }),
+        // The vault's deposit case reads trigger.data: {deposit:1} for base,
+        // {deposit:1, asset:1} for the PERP stand-in (every asset-paying
+        // fixture here is asset 1).
+        let (payload, data) = match asset {
+            None => (
+                serde_json::json!({ "outputs": outputs }),
+                serde_json::json!({ "deposit": 1 }),
+            ),
+            Some(a) => (
+                serde_json::json!({ "outputs": outputs, "asset": a }),
+                serde_json::json!({ "deposit": 1, "asset": 1 }),
+            ),
         };
         serde_json::json!({
             "version": "4.0dev",
             "alt": "3",
             "authors": [{ "address": payer }],
-            "messages": [{ "app": "payment", "payload": payload }],
+            "messages": [
+                { "app": "payment", "payload": payload },
+                { "app": "data", "payload": data }
+            ],
             "parent_units": [
                 "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"
             ],
@@ -1307,7 +1414,11 @@ mod tests {
     /// Build an evidence whose aa_unit is the real hash of `joint`; the
     /// payer is taken from the joint's first author (verify_one demands
     /// author == payer == op.addr).
-    fn evidence_from(joint: &serde_json::Value, amount: String, is_perp: bool) -> DepositEvidence {
+    fn evidence_from(
+        joint: &serde_json::Value,
+        amount: String,
+        asset: minuend_types::AssetId,
+    ) -> DepositEvidence {
         let h = obyte_hash::get_unit_hash(joint).unwrap();
         let payer = joint
             .get("authors")
@@ -1318,22 +1429,25 @@ mod tests {
             .to_string();
         DepositEvidence {
             aa_unit: hex::encode(h),
-            is_perp,
+            asset,
             amount,
             vault_address: crate::TEST_VAULT_ADDRESS.to_string(),
             payer,
             joint: joint.clone(),
+            mirror_def: None,
         }
     }
 
-    fn seed_trade() -> (Engine, Engine, Vec<UnitId>, [u8; 32], Vec<DepositEvidence>) {
+    fn seed_batch() -> (Engine, Engine, Vec<UnitId>, [u8; 32], Vec<DepositEvidence>) {
         let mut eng = Engine::new();
         eng.state.deposits_allowed = (0u8..=255)
-            .flat_map(|b| [([b; 32], false), ([b; 32], true)])
+            .flat_map(|b| {
+                [
+                    ([b; 32], minuend_types::COLLATERAL_ASSET),
+                    ([b; 32], minuend_types::PERP_ASSET_ID),
+                ]
+            })
             .collect();
-        eng.state
-            .markets
-            .insert(BTC_USD, minuend_types::genesis_params());
         let prev_root = eng.state.state_root();
         let pre = eng.clone();
         let g = genesis_id();
@@ -1346,10 +1460,13 @@ mod tests {
         let a1: [u8; 32] = obyte_hash::get_unit_hash(&j1).unwrap();
         // The AA feed endorses exactly these unit hashes (arbitrary bytes, not
         // covered by the blanket [b; 32] preseed below).
-        eng.state.deposits_allowed.insert((a1, false));
+        eng.state
+            .deposits_allowed
+            .insert((a1, minuend_types::COLLATERAL_ASSET));
         let d1 = sign_unit(
             vec![g],
-            Op::Deposit {
+            Op::AssetDeposit {
+                asset: minuend_types::COLLATERAL_ASSET,
                 account: acct_of(&alice),
                 addr: test_addr(1),
                 amount: 10_000 * USD_SCALE as i128,
@@ -1361,10 +1478,13 @@ mod tests {
         eng.ingest(d1).unwrap();
         let j2 = payment_joint(2, 10_000 * USD_SCALE, None, &test_addr(2));
         let a2: [u8; 32] = obyte_hash::get_unit_hash(&j2).unwrap();
-        eng.state.deposits_allowed.insert((a2, false));
+        eng.state
+            .deposits_allowed
+            .insert((a2, minuend_types::COLLATERAL_ASSET));
         let d2 = sign_unit(
             vec![applied[0]],
-            Op::Deposit {
+            Op::AssetDeposit {
+                asset: minuend_types::COLLATERAL_ASSET,
                 account: acct_of(&bob),
                 addr: test_addr(2),
                 amount: 10_000 * USD_SCALE as i128,
@@ -1374,53 +1494,50 @@ mod tests {
         );
         applied.push(unit_id(&d2));
         eng.ingest(d2).unwrap();
-        let px = 100_000 * PRICE_SCALE as i64;
-        let ask = sign_unit(
+        // Two withdrawals (the order book is gone; these exercise the
+        // ops/trace commitments with non-deposit ops).
+        let wb = sign_unit(
             vec![applied[1]],
-            Op::Place {
+            Op::AssetWithdraw {
+                asset: minuend_types::COLLATERAL_ASSET,
                 account: acct_of(&bob),
-                market: BTC_USD,
-                side: Side::Ask,
-                typ: OrderType::Limit,
-                tif: TimeInForce::Gtc,
-                price: px,
-                qty: QTY_SCALE,
-                client_seq: 1,
-                isolated: false,
-                margin: 0,
+                amount: 1_000 * USD_SCALE as i128,
+                nonce: 1,
             },
             &bob,
         );
-        applied.push(unit_id(&ask));
-        eng.ingest(ask).unwrap();
-        let bid = sign_unit(
+        applied.push(unit_id(&wb));
+        eng.ingest(wb).unwrap();
+        let wa = sign_unit(
             vec![applied[2]],
-            Op::Place {
+            Op::AssetWithdraw {
+                asset: minuend_types::COLLATERAL_ASSET,
                 account: acct_of(&alice),
-                market: BTC_USD,
-                side: Side::Bid,
-                typ: OrderType::Limit,
-                tif: TimeInForce::Gtc,
-                price: px,
-                qty: QTY_SCALE,
-                client_seq: 1,
-                isolated: false,
-                margin: 0,
+                amount: 2_000 * USD_SCALE as i128,
+                nonce: 1,
             },
             &alice,
         );
-        applied.push(unit_id(&bid));
-        eng.ingest(bid).unwrap();
+        applied.push(unit_id(&wa));
+        eng.ingest(wa).unwrap();
         let evidences = vec![
-            evidence_from(&j1, (10_000 * USD_SCALE as i128).to_string(), false),
-            evidence_from(&j2, (10_000 * USD_SCALE as i128).to_string(), false),
+            evidence_from(
+                &j1,
+                (10_000 * USD_SCALE as i128).to_string(),
+                minuend_types::COLLATERAL_ASSET,
+            ),
+            evidence_from(
+                &j2,
+                (10_000 * USD_SCALE as i128).to_string(),
+                minuend_types::COLLATERAL_ASSET,
+            ),
         ];
         (eng, pre, applied, prev_root, evidences)
     }
 
     #[test]
     fn replay_batch_same_root() {
-        let (mut eng, mut pre, applied, prev_root, evidences) = seed_trade();
+        let (mut eng, mut pre, applied, prev_root, evidences) = seed_batch();
         let mut batch = Batch::from_applied(&pre.state, &mut eng, &applied).unwrap();
         batch.deposit_evidences = evidences;
         batch.validate_against(prev_root, &mut pre).unwrap();
@@ -1428,7 +1545,7 @@ mod tests {
     }
     #[test]
     fn assertion_roots_committed_and_verified() {
-        let (mut eng, mut pre, applied, prev_root, evidences) = seed_trade();
+        let (mut eng, mut pre, applied, prev_root, evidences) = seed_batch();
         let mut batch = Batch::from_applied(&pre.state, &mut eng, &applied).unwrap();
         batch.deposit_evidences = evidences;
         let cp = &batch.checkpoint;
@@ -1439,7 +1556,6 @@ mod tests {
             &cp.units_root,
             &cp.units_set_root,
             &cp.ops_root,
-            &cp.fills_root,
         ] {
             assert_eq!(r.len(), minuend_types::OBYTE_MERKLE_ROOT_LEN);
         }
@@ -1450,6 +1566,8 @@ mod tests {
             cp.wit_count as usize,
             minuend_state::wit_leaves(&eng.state).len()
         );
+        // No end-of-height hook moved anything here, so the post-hook
+        // root equals the last trace entry.
         assert_eq!(cp.wit_root, *batch.trace.last().unwrap());
         let payload = batch.temp_data_payload();
         for k in [
@@ -1461,7 +1579,6 @@ mod tests {
             "unit_count",
             "wit_count",
             "ops_root",
-            "fills_root",
             "frames_blob",
             "data_root",
         ] {
@@ -1472,7 +1589,7 @@ mod tests {
     #[test]
     fn tampered_assertion_roots_are_root_mismatch() {
         for field in ["trace", "wit", "count"] {
-            let (mut eng, mut pre, applied, prev_root, evidences) = seed_trade();
+            let (mut eng, mut pre, applied, prev_root, evidences) = seed_batch();
             let mut batch = Batch::from_applied(&pre.state, &mut eng, &applied).unwrap();
             batch.deposit_evidences = evidences;
             match field {
@@ -1489,8 +1606,8 @@ mod tests {
     }
 
     #[test]
-    fn mutated_fill_price_mismatches() {
-        let (mut eng, mut pre, applied, prev_root, evidences) = seed_trade();
+    fn mutated_state_root_mismatches() {
+        let (mut eng, mut pre, applied, prev_root, evidences) = seed_batch();
         let mut batch = Batch::from_applied(&pre.state, &mut eng, &applied).unwrap();
         batch.deposit_evidences = evidences;
         batch.checkpoint.state_root[0] ^= 0xff;
@@ -1501,74 +1618,40 @@ mod tests {
     }
 
     #[test]
-    fn fills_root_appends_length_sentinel() {
-        // One-fill batch (seed_trade's bid crosses the resting ask): the
-        // tree is [fill, "n:1"], so the trailing fill's right neighbor is
-        // the sentinel — no submitted integer needed.
-        let (mut eng, pre, applied, prev_root, evidences) = seed_trade();
-        let mut batch = Batch::from_applied(&pre.state, &mut eng, &applied).unwrap();
-        batch.deposit_evidences = evidences;
-        assert_eq!(batch.fills.len(), 1, "seed_trade fills exactly once");
-        let expected = obyte_merkle::root(&[batch.fills[0].clone(), "n:1".to_string()]);
-        assert_eq!(batch.checkpoint.fills_root, expected);
-        // The sentinel is not a Batch.fills element.
-        assert!(!batch.fills.iter().any(|f| f.starts_with("n:")));
-
-        // A proof of the sentinel at index 1 verifies against the posted
-        // root; the wrong length does not.
-        let tree = fills_root_elements(&batch.fills);
-        let p = obyte_merkle::proof(&tree, 1);
-        assert_eq!(p.root, batch.checkpoint.fills_root);
-        assert!(obyte_merkle::verify("n:1", &p));
-        assert!(!obyte_merkle::verify("n:2", &p));
-
-        // Replay and DA checks accept the sentinel root (they recompute
-        // through the same helper).
-        let mut pre2 = pre.clone();
-        batch
-            .validate_against(prev_root, &mut pre2)
-            .expect("sentinel root replays");
-    }
-
-    #[test]
-    fn zero_fill_batch_hashes_single_sentinel() {
-        let (mut eng, pre, _, id, ev) = one_deposit_fixture();
-        let mut batch = Batch::from_applied(&pre.state, &mut eng, &[id]).unwrap();
-        batch.deposit_evidences = vec![ev];
-        assert!(batch.fills.is_empty());
-        assert_eq!(
-            batch.checkpoint.fills_root,
-            obyte_merkle::root(&["n:0".to_string()])
-        );
-    }
-
-    #[test]
     fn merkle_and_withdraw() {
-        let (eng, _, _, _, _) = seed_trade();
+        let (eng, _, _, _, _) = seed_batch();
         let alice = acct_of(&sk(1));
         let proof = eng.state.account_proof(alice);
         assert!(verify_proof(&proof));
         let root = eng.state.state_root();
         let claim = WithdrawClaim {
             account: alice,
+            asset: COLLATERAL_ASSET,
             amount: 1,
-            perp: 0,
             proof: proof.clone(),
         };
         check_withdraw(&claim, root).unwrap();
         let mut bad = claim;
-        bad.amount = proof.collateral + 1;
+        bad.amount = proof.balances[&COLLATERAL_ASSET].0 + 1;
         assert_eq!(
             check_withdraw(&bad, root),
-            Err(SettleError::AmountExceedsCollateral)
+            Err(SettleError::AmountExceedsBalance)
+        );
+        // An asset the account never held proves a zero balance.
+        let mut perp_claim = bad.clone();
+        perp_claim.asset = minuend_types::PERP_ASSET_ID;
+        perp_claim.amount = 1;
+        assert_eq!(
+            check_withdraw(&perp_claim, root),
+            Err(SettleError::AmountExceedsBalance)
         );
         let other = acct_of(&sk(9));
         let p2 = eng.state.account_proof(other);
         assert_ne!(p2.leaf, proof.leaf);
         let fail = WithdrawClaim {
             account: other,
+            asset: COLLATERAL_ASSET,
             amount: 1,
-            perp: 0,
             proof: proof.clone(),
         };
         assert!(check_withdraw(&fail, root).is_err());
@@ -1576,7 +1659,7 @@ mod tests {
 
     #[test]
     fn pick_stable_winner_rules() {
-        let (mut eng, pre, applied, _, _) = seed_trade();
+        let (mut eng, pre, applied, _, _) = seed_batch();
         let batch = Batch::from_applied(&pre.state, &mut eng, &applied).unwrap();
         let a = PostedBatch {
             batch: batch.clone(),
@@ -1615,7 +1698,7 @@ mod tests {
 
     #[test]
     fn events_are_optimistic() {
-        let (eng, _, _, _, _) = seed_trade();
+        let (eng, _, _, _, _) = seed_batch();
         for e in &eng.log {
             if let minuend_exec::ExecEvent::Applied { status, .. } = e {
                 assert_eq!(*status, ExecStatus::Optimistic);
@@ -1625,57 +1708,160 @@ mod tests {
 
     #[test]
     fn optimistic_then_checkpoint() {
-        let (mut eng, mut pre, applied, prev_root, evidences) = seed_trade();
+        let (mut eng, mut pre, applied, prev_root, evidences) = seed_batch();
         let alice = acct_of(&sk(1));
         let bob = acct_of(&sk(2));
-        let qty = QTY_SCALE as i64;
         assert_eq!(
-            eng.state.accounts.get(&alice).unwrap().positions[&BTC_USD].qty,
-            qty
+            eng.state.accounts.get(&alice).unwrap().collateral(),
+            8_000 * USD_SCALE as i128
         );
         assert_eq!(
-            eng.state.accounts.get(&bob).unwrap().positions[&BTC_USD].qty,
-            -qty
+            eng.state.accounts.get(&bob).unwrap().collateral(),
+            9_000 * USD_SCALE as i128
         );
-        assert_eq!(
-            *eng.state.marks.get(&BTC_USD).unwrap(),
-            100_000 * PRICE_SCALE as i64
-        );
-        let fills: Vec<_> = eng
+        let applied_n = eng
             .log
             .iter()
-            .filter_map(|e| match e {
-                minuend_exec::ExecEvent::Applied { fills, status, .. } if !fills.is_empty() => {
+            .filter(|e| match e {
+                minuend_exec::ExecEvent::Applied { status, .. } => {
                     assert_eq!(*status, ExecStatus::Optimistic);
-                    Some(fills.len())
+                    true
                 }
-                _ => None,
+                _ => false,
             })
-            .collect();
-        assert_eq!(fills.iter().sum::<usize>(), 1);
+            .count();
+        assert_eq!(applied_n, 4);
         let mut batch = Batch::from_applied(&pre.state, &mut eng, &applied).unwrap();
         batch.deposit_evidences = evidences;
         batch.validate_against(prev_root, &mut pre).unwrap();
     }
 
     #[test]
+    fn rejected_deposit_in_an_honest_batch_validates() {
+        // A deposit the producer rejected (its vault payment was not
+        // endorsed when it applied: watcher lag, a bounced payment, or no
+        // payment at all) is posted as R: with no evidence. Replay used to
+        // demand evidence for EVERY deposit unit and endorse every one, so
+        // the honest batch failed validation (anyone could jam the
+        // operator with one bogus deposit unit), and a lagging deposit
+        // with evidence replayed as applied.
+        for with_evidence in [false, true] {
+            let (mut eng, pre, mut applied, prev_root, mut evidences) = seed_batch();
+            let j3 = payment_joint(3, 500 * USD_SCALE, None, &test_addr(3));
+            let a3: [u8; 32] = obyte_hash::get_unit_hash(&j3).unwrap();
+            let d3 = sign_unit(
+                vec![*applied.last().unwrap()],
+                Op::AssetDeposit {
+                    asset: minuend_types::COLLATERAL_ASSET,
+                    account: acct_of(&sk(3)),
+                    addr: test_addr(3),
+                    amount: 500 * USD_SCALE as i128,
+                    aa_unit: a3,
+                },
+                &sk(3),
+            );
+            let id3 = unit_id(&d3);
+            applied.push(id3);
+            eng.ingest(d3).unwrap();
+            assert_eq!(eng.unit_applied(&id3), Some(false), "not endorsed");
+            if with_evidence {
+                evidences.push(evidence_from(
+                    &j3,
+                    (500 * USD_SCALE as i128).to_string(),
+                    minuend_types::COLLATERAL_ASSET,
+                ));
+            }
+            let mut batch = Batch::from_applied(&pre.state, &mut eng, &applied).unwrap();
+            assert!(batch.ops[4].starts_with("R:"));
+            batch.deposit_evidences = evidences;
+            let mut replay = pre.clone();
+            assert_eq!(
+                batch.validate_against(prev_root, &mut replay),
+                Ok(()),
+                "evidence {with_evidence}"
+            );
+        }
+        // A rejected duplicate of an applied deposit (same anchor) must not
+        // take the applied one's endorsement away.
+        let (mut eng, pre, mut applied, prev_root, evidences) = seed_batch();
+        let j1 = payment_joint(1, 10_000 * USD_SCALE, None, &test_addr(1));
+        let a1: [u8; 32] = obyte_hash::get_unit_hash(&j1).unwrap();
+        let dup = sign_unit(
+            vec![*applied.last().unwrap()],
+            Op::AssetDeposit {
+                asset: minuend_types::COLLATERAL_ASSET,
+                account: acct_of(&sk(1)),
+                addr: test_addr(1),
+                amount: 10_000 * USD_SCALE as i128,
+                aa_unit: a1,
+            },
+            &sk(1),
+        );
+        let did = unit_id(&dup);
+        applied.push(did);
+        eng.ingest(dup).unwrap();
+        assert_eq!(eng.unit_applied(&did), Some(false), "duplicate anchor");
+        let mut batch = Batch::from_applied(&pre.state, &mut eng, &applied).unwrap();
+        batch.deposit_evidences = evidences;
+        let mut replay = pre.clone();
+        assert_eq!(batch.validate_against(prev_root, &mut replay), Ok(()));
+    }
+
+    #[test]
+    fn reused_withdraw_nonce_replays_rejected_like_production() {
+        // Batch 1 commits alice's withdrawal nonce 1. In batch 2 alice signs
+        // a new withdrawal reusing nonce 1: the producer rejects it
+        // (DuplicateNonce). A validator replaying batch 2 from the batch-1
+        // state (a clone of the producer, or a restored snapshot) used to
+        // judge nonces only by its replay-local watermark, which starts
+        // empty there, so it applied the withdrawal and the honest batch
+        // failed validation.
+        let (mut eng, pre, applied, _, evidences) = seed_batch();
+        let mut b1 = Batch::from_applied(&pre.state, &mut eng, &applied).unwrap();
+        b1.deposit_evidences = evidences;
+        let prev2 = eng.clone();
+        let w = sign_unit(
+            vec![*applied.last().unwrap()],
+            Op::AssetWithdraw {
+                asset: minuend_types::COLLATERAL_ASSET,
+                account: acct_of(&sk(1)),
+                amount: 3 * USD_SCALE as i128,
+                nonce: 1,
+            },
+            &sk(1),
+        );
+        let wid = unit_id(&w);
+        eng.ingest(w).unwrap();
+        assert_eq!(eng.unit_applied(&wid), Some(false), "nonce 1 reused");
+        let b2 = Batch::from_applied(&prev2.state, &mut eng, &[wid]).unwrap();
+        let mut replay = prev2.clone();
+        assert_eq!(
+            b2.validate_against(prev2.state.state_root(), &mut replay),
+            Ok(())
+        );
+    }
+
+    #[test]
     fn unbacked_gov_deposit_bounces() {
-        // A GovDeposit whose aa_unit was never posted on-chain bounces exactly
+        // A PERP AssetDeposit whose aa_unit was never posted on-chain bounces exactly
         // like a collateral Deposit instead of crediting PERP.
         let mut eng = Engine::new();
         // NOTE: deliberately NOT endorsing [0; 32] — the test asserts the
-        // unbacked GovDeposit bounce path.
+        // unbacked PERP AssetDeposit bounce path.
         eng.state.deposits_allowed = (1u8..=255)
-            .flat_map(|b| [([b; 32], false), ([b; 32], true)])
+            .flat_map(|b| {
+                [
+                    ([b; 32], minuend_types::COLLATERAL_ASSET),
+                    ([b; 32], minuend_types::PERP_ASSET_ID),
+                ]
+            })
             .collect();
-        eng.state
-            .markets
-            .insert(BTC_USD, minuend_types::genesis_params());
         let g = genesis_id();
         let alice = acct_of(&sk(1));
         let d = sign_unit(
             vec![g],
-            Op::Deposit {
+            Op::AssetDeposit {
+                asset: minuend_types::COLLATERAL_ASSET,
                 account: alice,
                 addr: test_addr(1),
                 amount: 10_000 * USD_SCALE as i128,
@@ -1687,7 +1873,8 @@ mod tests {
         eng.ingest(d).unwrap();
         let gov = sign_unit(
             vec![did],
-            Op::GovDeposit {
+            Op::AssetDeposit {
+                asset: minuend_types::PERP_ASSET_ID,
                 account: alice,
                 addr: test_addr(1),
                 amount: 5_000,
@@ -1703,15 +1890,15 @@ mod tests {
                 ..
             }
         )));
-        assert_eq!(eng.state.perp_balances.get(&alice), None);
+        assert_eq!(eng.state.perp_balance(alice), 0);
     }
 
     #[test]
     fn gov_deposit_replay_requires_carried_unit() {
-        // The validator injects aa_units ONLY from GovDeposit units the batch
+        // The validator injects aa_units ONLY from PERP AssetDeposit units the batch
         // actually carries. Strip the unit and the claimed PERP credit is no
         // longer reproducible: validate_against must fail.
-        let (mut eng, mut pre, mut applied, prev_root, mut evidences) = seed_trade();
+        let (mut eng, mut pre, mut applied, prev_root, mut evidences) = seed_batch();
         let alice = acct_of(&sk(1));
         // PERP joint paying exactly the governed asset id.
         let gj = payment_joint(
@@ -1721,12 +1908,19 @@ mod tests {
             &test_addr(1),
         );
         let ga: [u8; 32] = obyte_hash::get_unit_hash(&gj).unwrap();
-        evidences.push(evidence_from(&gj, 5_000.to_string(), true));
+        evidences.push(evidence_from(
+            &gj,
+            5_000.to_string(),
+            minuend_types::PERP_ASSET_ID,
+        ));
         // Production side: the AA feed endorsed this PERP unit too.
-        eng.state.deposits_allowed.insert((ga, true));
+        eng.state
+            .deposits_allowed
+            .insert((ga, minuend_types::PERP_ASSET_ID));
         let gov = sign_unit(
             vec![*applied.last().unwrap()],
-            Op::GovDeposit {
+            Op::AssetDeposit {
+                asset: minuend_types::PERP_ASSET_ID,
                 account: alice,
                 addr: test_addr(1),
                 amount: 5_000,
@@ -1748,30 +1942,40 @@ mod tests {
     }
 
     #[test]
-    fn aa_root_quad_matches_hand_computed() {
-        let pairs: Vec<(String, Usd, u128, i128)> = vec![
-            ("ADDRB".to_string(), 700, 30, 5),
-            ("ADDRA".to_string(), 500, 20, 0),
-        ];
+    fn aa_root_balance_leaves_match_hand_computed() {
+        use minuend_state::AaLeaf;
+        let leaf = |addr: &str, asset: u32, bal: Usd, w: i128| AaLeaf {
+            addr: addr.to_string(),
+            asset: minuend_types::AssetId(asset),
+            balance: bal,
+            withdrawn: w,
+        };
+        let pairs = vec![leaf("ADDRB", 0, 700, 5), leaf("ADDRA", 1, 20, 0)];
         let root = minuend_state::aa_root_of(&pairs);
         // Hand-compute over the same tree the AA reconstructs in Oscript:
-        // leaf = sha256_hex("acct:" || addr || ":" || col || ":" || perp
+        // leaf = sha256_hex("bal:" || addr || ":" || asset || ":" || balance
         //                    || ":" || withdrawn),
         // leaves sorted, parent = sha256_hex(left || right).
-        let mut leaves: Vec<String> = pairs
-            .iter()
-            .map(|(a, c, p, w)| hex::encode(sha256(format!("acct:{a}:{c}:{p}:{w}").as_bytes())))
-            .collect();
+        let mut leaves: Vec<String> = [
+            "bal:ADDRB:0:700:5".to_string(),
+            "bal:ADDRA:1:20:0".to_string(),
+        ]
+        .iter()
+        .map(|s| hex::encode(sha256(s.as_bytes())))
+        .collect();
         leaves.sort();
         let expected = hex::encode(sha256(format!("{}{}", leaves[0], leaves[1]).as_bytes()));
         assert_eq!(root, expected);
+        // Golden vector (pinned): any drift in the leaf preimage format
+        // breaks the vault AA's recomputation, so the bytes are frozen here.
+        assert_eq!(pairs[0].hash(), hex::encode(sha256(b"bal:ADDRB:0:700:5")));
     }
 
     #[test]
     fn tampered_aa_shard_roots_are_root_mismatch() {
         // Phase 5.2: a watcher replay must reproduce all 16 shard roots;
         // flipping one entry of the committed forest fails validation.
-        let (mut eng, mut pre, applied, prev_root, evidences) = seed_trade();
+        let (mut eng, mut pre, applied, prev_root, evidences) = seed_batch();
         let mut batch = Batch::from_applied(&pre.state, &mut eng, &applied).unwrap();
         batch.deposit_evidences = evidences;
         batch.checkpoint.aa_shard_roots[3] = "0".repeat(64);
@@ -1782,7 +1986,7 @@ mod tests {
     }
     #[test]
     fn tampered_aa_root_is_root_mismatch() {
-        let (mut eng, mut pre, applied, prev_root, evidences) = seed_trade();
+        let (mut eng, mut pre, applied, prev_root, evidences) = seed_batch();
         let mut batch = Batch::from_applied(&pre.state, &mut eng, &applied).unwrap();
         batch.deposit_evidences = evidences;
         batch.checkpoint.aa_root.push('0');
@@ -1797,27 +2001,27 @@ mod tests {
         // A proof whose declared collateral was inflated no longer hashes to
         // its own committed leaf: check_withdraw must reject it before any
         // amount check can pass.
-        let (eng, _, _, _, _) = seed_trade();
+        let (eng, _, _, _, _) = seed_batch();
         // Bind an address so the account enters the AA tree.
         let alice = acct_of(&sk(1));
         assert!(eng.state.aa_addresses.contains_key(&alice));
         let proof = eng.state.account_proof(alice);
         let claim = WithdrawClaim {
             account: alice,
+            asset: COLLATERAL_ASSET,
             amount: 1,
-            perp: 0,
             proof,
         };
         check_withdraw(&claim, claim.proof.root).unwrap();
 
-        let (eng2, _, _, _, _) = seed_trade();
+        let (eng2, _, _, _, _) = seed_batch();
         let alice2 = acct_of(&sk(1));
         let mut bad_proof = eng2.state.account_proof(alice2);
-        bad_proof.collateral += 1; // forge one extra USD of collateral
+        bad_proof.balances.get_mut(&COLLATERAL_ASSET).unwrap().0 += 1; // forge one extra USD of collateral
         let forged = WithdrawClaim {
             account: alice2,
+            asset: COLLATERAL_ASSET,
             amount: 1,
-            perp: 0,
             proof: bad_proof,
         };
         assert_eq!(
@@ -1833,17 +2037,17 @@ mod tests {
     /// pre-ingest snapshot (replay seed), the unit, its id and evidence.
     fn one_deposit_fixture() -> (Engine, Engine, Unit, UnitId, DepositEvidence) {
         let mut eng = Engine::new();
-        eng.state
-            .markets
-            .insert(BTC_USD, minuend_types::genesis_params());
         let j = payment_joint(9, 5_000_000_000, None, &test_addr(4));
         let a: [u8; 32] = obyte_hash::get_unit_hash(&j).unwrap();
-        eng.state.deposits_allowed.insert((a, false));
+        eng.state
+            .deposits_allowed
+            .insert((a, minuend_types::COLLATERAL_ASSET));
         let pre = eng.clone();
         let secret = sk(4);
         let d = sign_unit(
             vec![genesis_id()],
-            Op::Deposit {
+            Op::AssetDeposit {
+                asset: minuend_types::COLLATERAL_ASSET,
                 account: acct_of(&secret),
                 addr: test_addr(4),
                 amount: 5_000_000_000,
@@ -1853,7 +2057,11 @@ mod tests {
         );
         let id = unit_id(&d);
         eng.ingest(d.clone()).unwrap();
-        let ev = evidence_from(&j, 5_000_000_000i128.to_string(), false);
+        let ev = evidence_from(
+            &j,
+            5_000_000_000i128.to_string(),
+            minuend_types::COLLATERAL_ASSET,
+        );
         (eng, pre, d, id, ev)
     }
 
@@ -1909,18 +2117,18 @@ mod tests {
     fn perp_asset_mismatch_is_rejected() {
         // PERP-class evidence whose joint pays some OTHER asset id.
         let mut eng = Engine::new();
-        eng.state
-            .markets
-            .insert(BTC_USD, minuend_types::genesis_params());
         let wrong_asset = hex::encode([7u8; 32]); // != PERP_ASSET ([0u8;32])
         let j = payment_joint(8, 5_000, Some(&wrong_asset), &test_addr(5));
         let a: [u8; 32] = obyte_hash::get_unit_hash(&j).unwrap();
-        eng.state.deposits_allowed.insert((a, true));
+        eng.state
+            .deposits_allowed
+            .insert((a, minuend_types::PERP_ASSET_ID));
         let pre = eng.clone();
         let secret = sk(5);
         let g = sign_unit(
             vec![genesis_id()],
-            Op::GovDeposit {
+            Op::AssetDeposit {
+                asset: minuend_types::PERP_ASSET_ID,
                 account: acct_of(&secret),
                 addr: test_addr(5),
                 amount: 5_000,
@@ -1931,11 +2139,324 @@ mod tests {
         let id = unit_id(&g);
         eng.ingest(g).unwrap();
         let mut batch = Batch::from_applied(&pre.state, &mut eng, &[id]).unwrap();
-        batch.deposit_evidences = vec![evidence_from(&j, 5_000i128.to_string(), true)];
+        batch.deposit_evidences = vec![evidence_from(
+            &j,
+            5_000i128.to_string(),
+            minuend_types::PERP_ASSET_ID,
+        )];
         assert_eq!(
             batch.validate_against(pre.state.state_root(), &mut pre.clone()),
             Err(SettleError::DepositEvidence)
         );
+    }
+
+    #[test]
+    fn asset_ops_descriptors_carry_the_asset() {
+        let a = AccountId([0xab; 32]);
+        let hexa = hex::encode(a.0);
+        let d = Op::AssetDeposit {
+            account: a,
+            asset: minuend_types::PERP_ASSET_ID,
+            addr: test_addr(1),
+            amount: 42,
+            aa_unit: [1; 32],
+        };
+        assert_eq!(ops_element("ff", &d), format!("d:{hexa}:1:42"));
+        let w = Op::AssetWithdraw {
+            account: a,
+            asset: COLLATERAL_ASSET,
+            amount: 7,
+            nonce: 9,
+        };
+        assert_eq!(ops_element("ff", &w), format!("w:{hexa}:0:7:9"));
+        let l = Op::Liquidate {
+            caller: a,
+            target: AccountId([0xcd; 32]),
+            debt_asset: COLLATERAL_ASSET,
+            seize_asset: minuend_types::AssetId(2),
+            max_repay: 5,
+        };
+        assert_eq!(
+            ops_element("ff", &l),
+            format!("L:{hexa}:{}:0:2:5", hex::encode([0xcdu8; 32]))
+        );
+        let t = Op::Transfer {
+            from: a,
+            to: AccountId([0xcd; 32]),
+            asset: minuend_types::AssetId(3),
+            amount: 9,
+        };
+        assert_eq!(
+            ops_element("ff", &t),
+            format!("t:{hexa}:{}:3:9", hex::encode([0xcdu8; 32]))
+        );
+        let i = Op::IssueAsset {
+            issuer: a,
+            symbol: [b'X'; 16],
+            decimals: 2,
+            max_supply: 100,
+            mintable: false,
+            initial: 7,
+        };
+        assert_eq!(ops_element("ff", &i), format!("ia:{hexa}:2:100:0:7"));
+        // Rejected: the op's fields are never committed, only the unit.
+        assert_eq!(ops_element_for("ff", &w, false), "R:ff");
+        assert_eq!(ops_element_for("ff", &w, true), ops_element("ff", &w));
+    }
+
+    /// The vault AA's fixed asset table (C4) must mirror every vault-held
+    /// entry of the genesis registry: a sidechain asset the vault cannot
+    /// map would be creditable but never withdrawable, and vice versa.
+    #[test]
+    fn vault_asset_table_mirrors_genesis_registry() {
+        let src = include_str!("../../../obyte-local/agents/minuend_vault.aa");
+        let mut entries: Vec<String> = minuend_types::genesis_assets()
+            .iter()
+            .filter_map(|(id, info)| match info.origin {
+                minuend_types::AssetOrigin::ObyteBase => Some(format!("'{}': 'base'", id.0)),
+                minuend_types::AssetOrigin::ObyteAsset(a) => {
+                    assert_eq!(a, minuend_types::PERP_ASSET, "only PERP is vault-held");
+                    Some(format!(
+                        "'{}': '{}'",
+                        id.0,
+                        minuend_types::PERP_ASSET_PLACEHOLDER
+                    ))
+                }
+                minuend_types::AssetOrigin::Native => None,
+            })
+            .collect();
+        entries.sort();
+        let table = format!("$assets = {{{}}};", entries.join(", "));
+        // Mirror-definition, deposit and withdraw cases carry the same table.
+        assert_eq!(src.matches(&table).count(), 3, "vault table != {table}");
+    }
+
+    #[test]
+    fn evidence_asset_must_match_op_asset() {
+        // A base payment declared as collateral, but the op claims PERP.
+        let secret = sk(4);
+        let j = payment_joint(9, 5_000, None, &test_addr(4));
+        let a: [u8; 32] = obyte_hash::get_unit_hash(&j).unwrap();
+        let ev = evidence_from(&j, 5_000i128.to_string(), COLLATERAL_ASSET);
+        let mk = |asset| {
+            sign_unit(
+                vec![genesis_id()],
+                Op::AssetDeposit {
+                    asset,
+                    account: acct_of(&secret),
+                    addr: test_addr(4),
+                    amount: 5_000,
+                    aa_unit: a,
+                },
+                &secret,
+            )
+        };
+        let reg = minuend_types::genesis_assets();
+        assert_eq!(
+            deposit_verify::verify_all(
+                &[mk(minuend_types::PERP_ASSET_ID)],
+                std::slice::from_ref(&ev),
+                crate::TEST_VAULT_ADDRESS,
+                &reg
+            ),
+            Err(SettleError::DepositKindMismatch)
+        );
+        // Matching asset verifies and reports the asset it endorsed.
+        let ok = deposit_verify::verify_all(
+            &[mk(COLLATERAL_ASSET)],
+            std::slice::from_ref(&ev),
+            crate::TEST_VAULT_ADDRESS,
+            &reg,
+        )
+        .unwrap();
+        assert_eq!(ok.get(&a), Some(&COLLATERAL_ASSET));
+        // Evidence naming an unregistered asset never verifies.
+        let mut ghost = ev.clone();
+        ghost.asset = minuend_types::AssetId(99);
+        assert_eq!(
+            deposit_verify::verify_all(
+                &[mk(minuend_types::AssetId(99))],
+                &[ghost],
+                crate::TEST_VAULT_ADDRESS,
+                &reg
+            ),
+            Err(SettleError::DepositKindMismatch)
+        );
+    }
+
+    /// Verifies one AssetDeposit of `amount` in `asset` backed by `joint`
+    /// (payer test_addr(4)), with an optional native-mirror definition.
+    fn verify_dep(
+        joint: &serde_json::Value,
+        asset: minuend_types::AssetId,
+        amount: u64,
+        mirror_def: Option<serde_json::Value>,
+        reg: &std::collections::BTreeMap<minuend_types::AssetId, minuend_types::AssetInfo>,
+    ) -> Result<(), SettleError> {
+        let secret = sk(4);
+        let a: [u8; 32] = obyte_hash::get_unit_hash(joint).unwrap();
+        let mut ev = evidence_from(joint, amount.to_string(), asset);
+        ev.mirror_def = mirror_def;
+        let u = sign_unit(
+            vec![genesis_id()],
+            Op::AssetDeposit {
+                asset,
+                account: acct_of(&secret),
+                addr: test_addr(4),
+                amount: amount as i128,
+                aa_unit: a,
+            },
+            &secret,
+        );
+        deposit_verify::verify_all(&[u], &[ev], crate::TEST_VAULT_ADDRESS, reg).map(|_| ())
+    }
+
+    /// A deposit joint with explicit payment messages `(asset, amount)` to
+    /// the vault and an optional first data message.
+    fn deposit_joint(
+        n: u8,
+        pays: &[(Option<&str>, u64)],
+        data: Option<serde_json::Value>,
+    ) -> serde_json::Value {
+        let mut msgs: Vec<serde_json::Value> = pays
+            .iter()
+            .map(|(asset, amount)| {
+                let outputs = serde_json::json!([{ "address": crate::TEST_VAULT_ADDRESS, "amount": amount }]);
+                match asset {
+                    None => serde_json::json!({ "app": "payment", "payload": { "outputs": outputs } }),
+                    Some(a) => serde_json::json!({ "app": "payment", "payload": { "outputs": outputs, "asset": a } }),
+                }
+            })
+            .collect();
+        if let Some(d) = data {
+            msgs.push(serde_json::json!({ "app": "data", "payload": d }));
+        }
+        serde_json::json!({
+            "version": "4.0dev",
+            "alt": "3",
+            "authors": [{ "address": test_addr(4) }],
+            "messages": msgs,
+            "parent_units": ["CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"],
+            "last_ball": "abc",
+            "last_ball_unit": "def",
+            "timestamp": 1_300_000_000u64 + u64::from(n)
+        })
+    }
+
+    /// Bug (found in the G-round audit): the sidechain credited any joint
+    /// that paid the vault, but the vault AA bounces — refunds — a deposit
+    /// whose data routes elsewhere (no `deposit`, or another asset id) or
+    /// that sends base beside an asset ('mixed deposit'). Crediting those
+    /// paid the deposit twice. Evidence must match the vault's own routing.
+    #[test]
+    fn deposits_the_vault_would_bounce_are_not_credited() {
+        let reg = minuend_types::genesis_assets();
+        let perp = hex::encode(minuend_types::PERP_ASSET);
+        let base = minuend_types::COLLATERAL_ASSET;
+        let p1 = minuend_types::PERP_ASSET_ID;
+        let dep = |a: serde_json::Value| Some(serde_json::json!({ "deposit": 1, "asset": a }));
+        // Honest shapes verify.
+        let ok = deposit_joint(
+            1,
+            &[(None, 15_000)],
+            Some(serde_json::json!({ "deposit": 1 })),
+        );
+        assert_eq!(verify_dep(&ok, base, 5_000, None, &reg), Ok(()));
+        let ok = deposit_joint(2, &[(Some(&perp), 700), (None, 10_000)], dep(1.into()));
+        assert_eq!(verify_dep(&ok, p1, 700, None, &reg), Ok(()));
+        let ok = deposit_joint(3, &[(Some(&perp), 700)], dep("1".into()));
+        assert_eq!(verify_dep(&ok, p1, 700, None, &reg), Ok(()));
+        // No data message / no deposit flag: the vault never credits it.
+        let bad = deposit_joint(4, &[(None, 15_000)], None);
+        assert!(verify_dep(&bad, base, 5_000, None, &reg).is_err());
+        let bad = deposit_joint(
+            5,
+            &[(None, 15_000)],
+            Some(serde_json::json!({ "withdraw": 1 })),
+        );
+        assert!(verify_dep(&bad, base, 5_000, None, &reg).is_err());
+        // PERP paid but data says asset 0: the vault computes base - fee <= 0
+        // and bounces, refunding the PERP.
+        let bad = deposit_joint(
+            6,
+            &[(Some(&perp), 700)],
+            Some(serde_json::json!({ "deposit": 1 })),
+        );
+        assert!(verify_dep(&bad, p1, 700, None, &reg).is_err());
+        let bad = deposit_joint(7, &[(Some(&perp), 700)], dep("01".into()));
+        assert!(verify_dep(&bad, p1, 700, None, &reg).is_err());
+        // Mixed deposit: asset plus more base than the bounce fee.
+        let bad = deposit_joint(8, &[(Some(&perp), 700), (None, 10_001)], dep(1.into()));
+        assert!(verify_dep(&bad, p1, 700, None, &reg).is_err());
+        // Amount is the vault's SUM over outputs, not the first output.
+        let two = deposit_joint(9, &[(Some(&perp), 700), (Some(&perp), 5)], dep(1.into()));
+        assert!(verify_dep(&two, p1, 700, None, &reg).is_err());
+        assert_eq!(verify_dep(&two, p1, 705, None, &reg), Ok(()));
+    }
+
+    /// The vault's response unit that defined native asset `id`'s mirror.
+    fn mirror_def_unit(author: &str, id: serde_json::Value, n: u8) -> serde_json::Value {
+        serde_json::json!({
+            "version": "4.0dev",
+            "alt": "3",
+            "authors": [{ "address": author }],
+            "messages": [
+                { "app": "asset", "payload": {
+                    "is_private": false, "is_transferrable": true, "auto_destroy": true,
+                    "fixed_denominations": false, "issued_by_definer_only": true,
+                    "cosigned_by_definer": false, "spender_attested": false } },
+                { "app": "data", "payload": { "mirror": id } }
+            ],
+            "parent_units": ["DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD"],
+            "last_ball": "abc",
+            "last_ball_unit": "def",
+            "timestamp": 1_400_000_000u64 + u64::from(n)
+        })
+    }
+
+    /// G1: a native asset is deposited back as its vault-defined mirror; the
+    /// evidence carries the mirror's definition unit, which must be the
+    /// vault's and name this asset.
+    #[test]
+    fn native_deposit_needs_the_vault_mirror_definition() {
+        let mut reg = minuend_types::genesis_assets();
+        let nat = minuend_types::AssetId(2);
+        reg.insert(
+            nat,
+            minuend_types::AssetInfo::native("NAT", 0, AccountId([3; 32]), 1_000, true),
+        );
+        let def = mirror_def_unit(crate::TEST_VAULT_ADDRESS, 2.into(), 1);
+        let mirror = {
+            use base64::Engine as _;
+            base64::engine::general_purpose::STANDARD
+                .encode(obyte_hash::get_unit_hash(&def).unwrap())
+        };
+        let data = Some(serde_json::json!({ "deposit": 1, "asset": 2 }));
+        let j = deposit_joint(20, &[(Some(&mirror), 40), (None, 10_000)], data.clone());
+        assert_eq!(verify_dep(&j, nat, 40, Some(def.clone()), &reg), Ok(()));
+        // No definition, or a definition the vault did not author.
+        assert!(verify_dep(&j, nat, 40, None, &reg).is_err());
+        let forged = mirror_def_unit(&test_addr(9), 2.into(), 1);
+        let fj = {
+            use base64::Engine as _;
+            let m = base64::engine::general_purpose::STANDARD
+                .encode(obyte_hash::get_unit_hash(&forged).unwrap());
+            deposit_joint(21, &[(Some(&m), 40)], data.clone())
+        };
+        assert!(verify_dep(&fj, nat, 40, Some(forged), &reg).is_err());
+        // The vault's mirror of ANOTHER native asset cannot credit this one.
+        let other = mirror_def_unit(crate::TEST_VAULT_ADDRESS, 3.into(), 2);
+        assert!(verify_dep(&j, nat, 40, Some(other), &reg).is_err());
+        // The right definition but a payment in some other asset.
+        let wrong = deposit_joint(22, &[(Some(&hex::encode([7u8; 32])), 40)], data);
+        assert!(verify_dep(&wrong, nat, 40, Some(def.clone()), &reg).is_err());
+        // A mirror definition never rides a vault-held asset's evidence.
+        let ok = deposit_joint(
+            23,
+            &[(None, 15_000)],
+            Some(serde_json::json!({ "deposit": 1 })),
+        );
+        assert!(verify_dep(&ok, minuend_types::COLLATERAL_ASSET, 5_000, Some(def), &reg).is_err());
     }
 
     #[test]
@@ -1945,12 +2466,13 @@ mod tests {
         let secret = sk(3);
         let j = payment_joint(6, 5_000, None, &test_addr(6));
         let a: [u8; 32] = obyte_hash::get_unit_hash(&j).unwrap();
-        let mut ev = evidence_from(&j, 5_000i128.to_string(), false);
+        let mut ev = evidence_from(&j, 5_000i128.to_string(), minuend_types::COLLATERAL_ASSET);
         assert_eq!(ev.payer, test_addr(6));
         ev.payer = "SOMEBODYELSE".to_string(); // != authors[0].address
         let u = sign_unit(
             vec![genesis_id()],
-            Op::Deposit {
+            Op::AssetDeposit {
+                asset: minuend_types::COLLATERAL_ASSET,
                 account: acct_of(&secret),
                 addr: test_addr(6),
                 amount: 5_000,
@@ -1963,15 +2485,16 @@ mod tests {
                 &[u],
                 &[ev],
                 crate::TEST_VAULT_ADDRESS,
-                &minuend_types::PERP_ASSET
+                &minuend_types::genesis_assets()
             ),
             Err(SettleError::DepositContentMismatch)
         );
         // payer == authors[0] but != the sidechain op's addr: rejected too.
-        let ev2 = evidence_from(&j, 5_000i128.to_string(), false);
+        let ev2 = evidence_from(&j, 5_000i128.to_string(), minuend_types::COLLATERAL_ASSET);
         let u2 = sign_unit(
             vec![genesis_id()],
-            Op::Deposit {
+            Op::AssetDeposit {
+                asset: minuend_types::COLLATERAL_ASSET,
                 account: acct_of(&secret),
                 addr: test_addr(7),
                 amount: 5_000,
@@ -1984,7 +2507,7 @@ mod tests {
                 &[u2],
                 &[ev2],
                 crate::TEST_VAULT_ADDRESS,
-                &minuend_types::PERP_ASSET
+                &minuend_types::genesis_assets()
             ),
             Err(SettleError::DepositContentMismatch)
         );
@@ -1997,13 +2520,16 @@ mod tests {
         // and a batch carrying the second credit cannot validate.
         let mut eng = Engine::new();
         let anchor = [42u8; 32];
-        eng.state.deposits_allowed.insert((anchor, false));
+        eng.state
+            .deposits_allowed
+            .insert((anchor, minuend_types::COLLATERAL_ASSET));
         let pre = eng.clone();
         let secret = sk(2);
         let alice = acct_of(&secret);
         let d1 = sign_unit(
             vec![genesis_id()],
-            Op::Deposit {
+            Op::AssetDeposit {
+                asset: minuend_types::COLLATERAL_ASSET,
                 account: alice,
                 addr: test_addr(2),
                 amount: 5_000_000,
@@ -2022,10 +2548,13 @@ mod tests {
         assert!(eng.state.seen_aa_units.is_empty());
         assert!(eng.state.deposits_allowed.is_empty());
         // The on-chain feed still shows the payment: re-endorse and retry.
-        eng.state.deposits_allowed.insert((anchor, false));
+        eng.state
+            .deposits_allowed
+            .insert((anchor, minuend_types::COLLATERAL_ASSET));
         let d2 = sign_unit(
             vec![id1],
-            Op::Deposit {
+            Op::AssetDeposit {
+                asset: minuend_types::COLLATERAL_ASSET,
                 account: alice,
                 addr: test_addr(2),
                 amount: 5_000_000,
@@ -2044,7 +2573,7 @@ mod tests {
             )),
             "second credit must hit the nullifier: {evs:?}"
         );
-        assert_eq!(eng.state.accounts[&alice].collateral, 5_000_000);
+        assert_eq!(eng.state.accounts[&alice].collateral(), 5_000_000);
         // A batch that assumed the second credit cannot validate: the
         // watcher's replay refuses the re-credit before any root compare.
         batch.units.push(d2);
@@ -2104,7 +2633,7 @@ mod tests {
     }
 
     /// #37-20: header counts are untrusted u64 from the batch JSON. A
-    /// truncating `as u32` wrapped silently (> 2^32 fills/units), so a
+    /// truncating `as u32` wrapped silently (> 2^32 units), so a
     /// tampered header could post a count the committed corpus does not
     /// match while still parsing. The parse must reject it.
     #[test]
@@ -2120,10 +2649,19 @@ mod tests {
         // Baseline: the untouched header round-trips.
         assert!(batch_from_frames(&header, &frames).is_ok());
 
+        for (field, value) in [
+            ("chain_id", serde_json::json!("usdc-v2")),
+            ("ledger_version", serde_json::json!(2)),
+            ("domain", serde_json::json!("minuend/usdc/signed-state/v2")),
+            ("assertion_version", serde_json::json!(2)),
+        ] {
+            let mut mixed = header.clone();
+            mixed[field] = value;
+            assert!(batch_from_frames(&mixed, &frames).is_err());
+        }
         // 2^32 and 2^32-1 both matter: the boundary stays legal, one past it
         // does not (that is where the old `as u32` wrapped to 0).
         for (key, at_max, over) in [
-            ("fill_count", u32::MAX, u64::from(u32::MAX) + 1),
             ("unit_count", u32::MAX, u64::from(u32::MAX) + 1),
             ("wit_count", u32::MAX, u64::from(u32::MAX) + 1),
             ("assertion_version", u32::MAX, u64::from(u32::MAX) + 1),
@@ -2156,27 +2694,35 @@ mod tests {
         // deposits_allowed exactly like from_applied does, else a watcher's
         // replayed state diverges from the operator's committed state once
         // the batch crosses the dedup window.
-        use minuend_types::{BTC_USD as MKT, PRICE_SCALE};
 
         let build = || -> (Engine, Engine, Vec<UnitId>, Vec<DepositEvidence>) {
             let mut eng = Engine::new();
             eng.state.deposits_allowed = (0u8..=255)
-                .flat_map(|b| [([b; 32], false), ([b; 32], true)])
+                .flat_map(|b| {
+                    [
+                        ([b; 32], minuend_types::COLLATERAL_ASSET),
+                        ([b; 32], minuend_types::PERP_ASSET_ID),
+                    ]
+                })
                 .collect();
-            eng.state
-                .markets
-                .insert(MKT, minuend_types::genesis_params());
             let g = genesis_id();
             let secret = sk(6);
             let acct = acct_of(&secret);
             let j = payment_joint(7, 10_000 * USD_SCALE, None, &test_addr(6));
             let a: [u8; 32] = obyte_hash::get_unit_hash(&j).unwrap();
-            let ev = evidence_from(&j, (10_000 * USD_SCALE as i128).to_string(), false);
-            eng.state.deposits_allowed.insert((a, false));
+            let ev = evidence_from(
+                &j,
+                (10_000 * USD_SCALE as i128).to_string(),
+                minuend_types::COLLATERAL_ASSET,
+            );
+            eng.state
+                .deposits_allowed
+                .insert((a, minuend_types::COLLATERAL_ASSET));
             let pre = eng.clone();
             let d = sign_unit(
                 vec![g],
-                Op::Deposit {
+                Op::AssetDeposit {
+                    asset: minuend_types::COLLATERAL_ASSET,
                     account: acct,
                     addr: test_addr(6),
                     amount: 10_000 * USD_SCALE as i128,
@@ -2188,7 +2734,8 @@ mod tests {
             eng.ingest(d).unwrap();
             let w = sign_unit(
                 vec![did],
-                Op::Withdraw {
+                Op::AssetWithdraw {
+                    asset: minuend_types::COLLATERAL_ASSET,
                     account: acct,
                     amount: 100 * USD_SCALE as i128,
                     nonce: 1,
@@ -2217,23 +2764,20 @@ mod tests {
         eng.state.height = 2100;
         rp.state.height = 2100;
 
-        // --- Batch B: one filler order; commit prunes old entries on the
+        // --- Batch B: one filler unit; commit prunes old entries on the
         // producer side (min_height 2101). ---
         let prev_b = eng.clone();
         let prev_root_b = prev_b.state.state_root();
         let f = sign_unit(
             vec![*units_a.last().unwrap()],
-            Op::Place {
-                account: acct_of(&sk(6)),
-                market: BTC_USD,
-                side: Side::Bid,
-                typ: OrderType::Limit,
-                tif: TimeInForce::Gtc,
-                price: PRICE_SCALE as i64,
-                qty: QTY_SCALE,
-                client_seq: 99,
-                isolated: false,
-                margin: 0,
+            // Always-rejected filler (Liquidate is disabled in phase 1):
+            // it changes no ledger, only the batch/height bookkeeping.
+            Op::Liquidate {
+                caller: acct_of(&sk(6)),
+                target: acct_of(&sk(1)),
+                debt_asset: minuend_types::COLLATERAL_ASSET,
+                seize_asset: minuend_types::COLLATERAL_ASSET,
+                max_repay: 1,
             },
             &sk(6),
         );
@@ -2277,18 +2821,16 @@ mod tests {
     /// and the producer/replay agreement.
     #[test]
     fn oracle_unbonding_release_is_wired_on_both_paths() {
-        use minuend_types::{BTC_USD as MKT, PRICE_SCALE};
+        use minuend_types::PRICE_SCALE;
         let build = || -> (Engine, Engine, Vec<UnitId>) {
             let mut eng = Engine::new();
-            eng.state
-                .markets
-                .insert(MKT, minuend_types::genesis_params());
             let g = genesis_id();
             let secret = sk(6);
             let acct = acct_of(&secret);
             let d = sign_unit(
                 vec![g],
-                Op::Deposit {
+                Op::AssetDeposit {
+                    asset: minuend_types::COLLATERAL_ASSET,
                     account: acct,
                     addr: test_addr(6),
                     amount: 10_000 * USD_SCALE as i128,
@@ -2297,7 +2839,9 @@ mod tests {
                 &secret,
             );
             let did = unit_id(&d);
-            eng.state.deposits_allowed.insert(([6u8; 32], false));
+            eng.state
+                .deposits_allowed
+                .insert(([6u8; 32], minuend_types::COLLATERAL_ASSET));
             eng.ingest(d).unwrap();
             // Bond an oracle, then queue it for unbonding at a low height so
             // the very next batch commit is past due.
@@ -2306,10 +2850,10 @@ mod tests {
             eng.state.oracle_unbonding.insert(oracle, 5);
             eng.state
                 .oracle_reports
-                .insert((MKT, oracle), PRICE_SCALE as i64);
+                .insert((COLLATERAL_ASSET, oracle), PRICE_SCALE as i64);
             eng.state
                 .oracle_report_history
-                .insert((MKT, oracle), Default::default());
+                .insert((COLLATERAL_ASSET, oracle), Default::default());
             let pre = eng.clone();
             (eng, pre, vec![did])
         };
@@ -2329,17 +2873,14 @@ mod tests {
         let prev_root_b = prev_b.state.state_root();
         let f = sign_unit(
             vec![*units_a.last().unwrap()],
-            Op::Place {
-                account: acct_of(&sk(6)),
-                market: MKT,
-                side: Side::Bid,
-                typ: OrderType::Limit,
-                tif: TimeInForce::Gtc,
-                price: PRICE_SCALE as i64,
-                qty: QTY_SCALE,
-                client_seq: 99,
-                isolated: false,
-                margin: 0,
+            // Always-rejected filler (Liquidate is disabled in phase 1):
+            // it changes no ledger, only the batch/height bookkeeping.
+            Op::Liquidate {
+                caller: acct_of(&sk(6)),
+                target: acct_of(&sk(1)),
+                debt_asset: minuend_types::COLLATERAL_ASSET,
+                seize_asset: minuend_types::COLLATERAL_ASSET,
+                max_repay: 1,
             },
             &sk(6),
         );
@@ -2360,12 +2901,7 @@ mod tests {
             eng.state.oracle_reports.is_empty() && eng.state.oracle_report_history.is_empty(),
             "reporter history survived the bond release"
         );
-        let bal = eng
-            .state
-            .perp_balances
-            .get(&acct_of(&sk(9)))
-            .copied()
-            .unwrap_or(0);
+        let bal = eng.state.perp_balance(acct_of(&sk(9)));
         assert_eq!(bal, 5_000, "returned bond missing from the balance");
 
         // Replay side must land on the identical state (the prune is mirrored).
@@ -2373,98 +2909,316 @@ mod tests {
         batch_b.validate_against(prev_root_b, &mut rp).unwrap();
         assert_eq!(rp.state.state_root(), eng.state.state_root());
         assert!(rp.state.oracle_bonds.is_empty());
-        assert_eq!(
-            rp.state.perp_balances.get(&acct_of(&sk(9))).copied(),
-            Some(5_000)
-        );
+        assert_eq!(rp.state.perp_balance(acct_of(&sk(9))), 5_000);
+        // The committed wit_root is the post-release tree (the next
+        // height's k == 0 pre-state), NOT the last trace entry: the trace
+        // still shows the reporter without its returned PERP row.
+        let post = minuend_state::wit_leaves(&eng.state);
+        assert_eq!(batch_b.checkpoint.wit_root, obyte_merkle::root(&post));
+        assert_eq!(batch_b.checkpoint.wit_count as usize, post.len());
+        assert_ne!(batch_b.checkpoint.wit_root, *batch_b.trace.last().unwrap());
+        let row = format!("bal:{}:1:5000:0", hex::encode(acct_of(&sk(9)).0));
+        assert!(post.contains(&row), "released bond missing from wit leaves");
         let _ = batch_a;
     }
 
+    /// Lending ops replay to the producer's roots, carry their own
+    /// descriptors, and a rejected borrow is committed as `R:`.
     #[test]
-    fn commit_reveal_batch_replays_same_root() {
-        // v2 (doc 03 §2.3): commit/reveal units flow through the ordinary
-        // batch commitment — the pending-commit set lives in meta_leaf, so a
-        // watcher replay that diverges on reveal semantics fails RootMismatch
+    fn lending_batch_replays_and_labels_ops() {
+        use minuend_types::PRICE_SCALE;
         let mut eng = Engine::new();
         eng.state
-            .markets
-            .insert(BTC_USD, minuend_types::genesis_params());
-        eng.state.height = minuend_types::COMMIT_REVEAL_ACTIVATION_HEIGHT;
-        // Evidence-consistent deposit anchor (same pattern as one_deposit_fixture).
-        let j = payment_joint(7, 10_000 * USD_SCALE, None, &test_addr(1));
-        let a: [u8; 32] = obyte_hash::get_unit_hash(&j).unwrap();
-        eng.state.deposits_allowed.insert((a, false));
-        let prev_root = eng.state.state_root();
-        let mut pre = eng.clone();
-        let alice = sk(1);
-        let mut applied = Vec::new();
-        let d1 = sign_unit(
-            vec![genesis_id()],
-            Op::Deposit {
-                account: acct_of(&alice),
-                addr: test_addr(1),
-                amount: 10_000 * USD_SCALE as i128,
-                aa_unit: a,
-            },
-            &alice,
-        );
-        applied.push(unit_id(&d1));
-        eng.ingest(d1).unwrap();
-        let inner = Op::Place {
-            account: acct_of(&alice),
-            market: BTC_USD,
-            side: Side::Bid,
-            typ: OrderType::Limit,
-            tif: TimeInForce::Gtc,
-            price: 100 * PRICE_SCALE as i64,
-            qty: QTY_SCALE / 1000,
-            client_seq: 1,
-            isolated: false,
-            margin: 0,
-        };
-        let salt = [5u8; 32];
-        let hash = minuend_dag::reveal_commit_hash(&inner, &salt);
-        let c = sign_unit(
-            vec![applied[0]],
-            Op::Commit {
-                account: acct_of(&alice),
-                commit: hash,
-                ttl_height: eng.state.height + minuend_types::COMMIT_TTL_HEIGHTS,
-            },
-            &alice,
-        );
-        applied.push(unit_id(&c));
-        eng.ingest(c).unwrap();
-        let r = sign_unit(
-            vec![applied[1]],
-            Op::Reveal {
-                account: acct_of(&alice),
-                commit_ref: hash,
-                op: Box::new(inner),
-                salt,
-            },
-            &alice,
-        );
-        applied.push(unit_id(&r));
-        eng.ingest(r).unwrap();
-
-        let mut batch = Batch::from_applied(&pre.state, &mut eng, &applied).unwrap();
-        batch.deposit_evidences = vec![evidence_from(
-            &j,
-            (10_000 * USD_SCALE as i128).to_string(),
-            false,
-        )];
-        batch.validate_against(prev_root, &mut pre).unwrap();
-        assert_eq!(pre.state.state_root(), eng.state.state_root());
-        assert!(eng.state.commits[&hash].revealed);
+            .prices
+            .insert(COLLATERAL_ASSET, PRICE_SCALE as i64);
+        let (lp, bob) = (sk(1), sk(2));
+        let (a_lp, a_bob) = (acct_of(&lp), acct_of(&bob));
+        // Balances seeded directly: deposits would need AA evidence.
+        for a in [a_lp, a_bob] {
+            eng.state.account_mut(a).credit(1_000).unwrap();
+        }
+        let pre = eng.clone();
+        let mut parent = genesis_id();
+        let mut ids = Vec::new();
+        let ops: Vec<(Op, [u8; 32])> = vec![
+            (
+                Op::CreatePool {
+                    creator: a_lp,
+                    asset: COLLATERAL_ASSET,
+                    rate: 5,
+                },
+                lp,
+            ),
+            (
+                Op::PoolDeposit {
+                    account: a_lp,
+                    asset: COLLATERAL_ASSET,
+                    amount: 600,
+                },
+                lp,
+            ),
+            (
+                Op::SetCreditLimit {
+                    manager: a_lp,
+                    asset: COLLATERAL_ASSET,
+                    borrower: a_bob,
+                    limit: 300,
+                },
+                lp,
+            ),
+            (
+                Op::Borrow {
+                    account: a_bob,
+                    asset: COLLATERAL_ASSET,
+                    amount: 300,
+                },
+                bob,
+            ),
+            (
+                Op::Borrow {
+                    account: a_bob,
+                    asset: COLLATERAL_ASSET,
+                    amount: 1,
+                },
+                bob,
+            ),
+        ];
+        for (op, who) in ops {
+            let u = sign_unit(vec![parent], op, &who);
+            parent = unit_id(&u);
+            ids.push(parent);
+            eng.ingest(u).unwrap();
+        }
+        let prev_root = pre.state.state_root();
+        let batch = Batch::from_applied(&pre.state, &mut eng, &ids).unwrap();
+        let bx = hex::encode(a_bob.0);
+        assert_eq!(batch.ops[3], format!("b:{bx}:0:300"));
+        assert_eq!(batch.ops[4], format!("R:{}", hex::encode(ids[4].0)));
+        assert!(batch.ops[0].starts_with("pc:") && batch.ops[1].starts_with("pd:"));
+        let mut rp = pre.clone();
+        batch.validate_against(prev_root, &mut rp).unwrap();
+        assert_eq!(rp.state.state_root(), eng.state.state_root());
+        assert_eq!(rp.state.loans[&(a_bob, COLLATERAL_ASSET)].debt, 300);
+        // A tampered descriptor (a rejected op claimed as applied) fails.
+        let mut liar = batch.clone();
+        liar.ops[4] = format!("b:{bx}:0:1");
+        liar.checkpoint.ops_root = minuend_state::obyte_merkle::root(&liar.ops);
         assert_eq!(
-            pre.state.commits[&hash].revealed,
-            eng.state.commits[&hash].revealed
+            liar.validate_against(prev_root, &mut pre.clone()),
+            Err(SettleError::RootMismatch)
         );
     }
+
+    /// Venue flow through signed ops and two batches: bond, intent,
+    /// report (with a rejected over-fill), unbond; the bond comes back in
+    /// the end-of-height hook of a later batch on producer and replay
+    /// alike, and the committed wit_root already shows it.
+    #[test]
+    fn venue_batch_replays_and_releases_executor_bond() {
+        use minuend_state::venue::{EXECUTOR_MIN_BOND, EXECUTOR_UNBOND_HEIGHTS};
+        use minuend_types::PRICE_SCALE;
+        let mut eng = Engine::new();
+        let (ex, al) = (sk(7), sk(1));
+        let (a_ex, a_al) = (acct_of(&ex), acct_of(&al));
+        let bond = EXECUTOR_MIN_BOND as i128;
+        eng.state.account_mut(a_ex).credit(bond).unwrap();
+        let pre = eng.clone();
+        let px = 100 * PRICE_SCALE as i64;
+        let ops: Vec<(Op, [u8; 32])> = vec![
+            (
+                Op::BondExecutor {
+                    account: a_ex,
+                    amount: bond,
+                },
+                ex,
+            ),
+            (
+                Op::SubmitIntent {
+                    account: a_al,
+                    id: 1,
+                    executor: a_ex,
+                    venue: 1,
+                    market: 5,
+                    buy: true,
+                    qty: 10,
+                    limit: px,
+                },
+                al,
+            ),
+            (
+                Op::VenueReport {
+                    executor: a_ex,
+                    account: a_al,
+                    venue: 1,
+                    intent: 1,
+                    fill_qty: 4,
+                    fill_px: px,
+                    equity: 7,
+                    mm: 3,
+                },
+                ex,
+            ),
+            (
+                Op::VenueReport {
+                    executor: a_ex,
+                    account: a_al,
+                    venue: 1,
+                    intent: 1,
+                    fill_qty: 7,
+                    fill_px: px,
+                    equity: 7,
+                    mm: 3,
+                },
+                ex,
+            ),
+            (Op::UnbondExecutor { account: a_ex }, ex),
+        ];
+        let mut parent = genesis_id();
+        let mut ids = Vec::new();
+        for (op, who) in ops {
+            let u = sign_unit(vec![parent], op, &who);
+            parent = unit_id(&u);
+            ids.push(parent);
+            eng.ingest(u).unwrap();
+        }
+        let batch = Batch::from_applied(&pre.state, &mut eng, &ids).unwrap();
+        assert!(batch.ops[2].starts_with("vr:") && batch.ops[3].starts_with("R:"));
+        assert!(batch.ops[1].starts_with("in:") && batch.ops[4].starts_with("eu:"));
+        let mut rp = pre.clone();
+        batch
+            .validate_against(pre.state.state_root(), &mut rp)
+            .unwrap();
+        assert_eq!(rp.state.venues[&(a_al, 1)].positions[&5], 4);
+        // Fast-forward past the unlock and commit a filler batch.
+        eng.state.height = EXECUTOR_UNBOND_HEIGHTS + 5;
+        rp.state.height = eng.state.height;
+        let prev = eng.clone();
+        let f = sign_unit(
+            vec![parent],
+            Op::CancelIntent {
+                account: a_ex,
+                id: 9,
+            },
+            &ex,
+        );
+        let fid = unit_id(&f);
+        eng.ingest(f).unwrap();
+        let b2 = Batch::from_applied(&prev.state, &mut eng, &[fid]).unwrap();
+        assert!(eng.state.executors.is_empty());
+        assert_eq!(eng.state.accounts[&a_ex].collateral(), bond);
+        let post = minuend_state::wit_leaves(&eng.state);
+        assert_eq!(
+            b2.checkpoint.wit_root,
+            minuend_state::obyte_merkle::root(&post)
+        );
+        b2.validate_against(prev.state.state_root(), &mut rp)
+            .unwrap();
+        assert_eq!(rp.state.state_root(), eng.state.state_root());
+    }
+
+    /// E4: the end-of-height trigger pass liquidates an account that is
+    /// under the line at commit — on the producer and on every replay —
+    /// and the committed wit_root is the post-liquidation tree.
+    #[test]
+    fn end_of_height_liquidation_is_deterministic_and_committed() {
+        use minuend_types::PRICE_SCALE;
+        let mut eng = Engine::new();
+        let (lp, bob) = (sk(1), sk(2));
+        let (a_lp, a_bob) = (acct_of(&lp), acct_of(&bob));
+        let st = &mut eng.state;
+        st.prices.insert(COLLATERAL_ASSET, PRICE_SCALE as i64);
+        st.account_mut(a_lp).credit(1_000).unwrap();
+        st.apply_create_pool(a_lp, COLLATERAL_ASSET, 0).unwrap();
+        st.apply_pool_deposit(a_lp, COLLATERAL_ASSET, 1_000)
+            .unwrap();
+        st.apply_set_credit_limit(a_lp, COLLATERAL_ASSET, a_bob, 1_000)
+            .unwrap();
+        st.account_mut(a_bob).credit(100).unwrap();
+        st.apply_borrow(a_bob, COLLATERAL_ASSET, 200).unwrap();
+        // A 50% haircut puts bob under the line (150 vs 200).
+        st.assets.get_mut(&COLLATERAL_ASSET).unwrap().haircut_bps = 5_000;
+        let pre = eng.clone();
+        let f = sign_unit(
+            vec![genesis_id()],
+            Op::CancelTrigger {
+                account: a_lp,
+                id: 1,
+            },
+            &lp,
+        );
+        let fid = unit_id(&f);
+        eng.ingest(f).unwrap();
+        // Units alone never liquidate: the loan is still open here.
+        assert!(eng.state.loans.contains_key(&(a_bob, COLLATERAL_ASSET)));
+        let batch = Batch::from_applied(&pre.state, &mut eng, &[fid]).unwrap();
+        assert!(eng.state.loans.is_empty());
+        assert_eq!(eng.state.trigger_stats.liquidations, 1);
+        let post = minuend_state::wit_leaves(&eng.state);
+        assert_eq!(
+            batch.checkpoint.wit_root,
+            minuend_state::obyte_merkle::root(&post)
+        );
+        assert_ne!(batch.checkpoint.wit_root, *batch.trace.last().unwrap());
+        let mut rp = pre.clone();
+        batch
+            .validate_against(pre.state.state_root(), &mut rp)
+            .unwrap();
+        assert_eq!(rp.state.state_root(), eng.state.state_root());
+        assert!(rp.state.loans.is_empty());
+    }
+
+    /// The dispute AA anchors a k == 0 predicate at height 1 on the
+    /// GENESIS witness root (there is no wit_root_0). It used to compare
+    /// against the empty-tree sentinel, but the genesis state is not
+    /// empty (insurance balance, asset registry, trigger stats), so no
+    /// fraud in the first unit of height 1 could ever be proven. Pin the
+    /// constant in both arms to the real genesis root.
+    #[test]
+    fn dispute_aa_pins_the_genesis_wit_root() {
+        let genesis = minuend_state::wit_root(&minuend_state::ChainState::new());
+        let aa = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../obyte-local/agents/minuend_dispute.aa"
+        ))
+        .unwrap();
+        let pinned = format!("if ($pre_wit != '{genesis}') bounce('bad pre wit');");
+        assert_eq!(aa.matches(&pinned).count(), 2, "genesis wit root {genesis}");
+        let empty = minuend_state::obyte_merkle::root(&[]);
+        assert!(!aa.contains(&format!("'{empty}'")), "stale empty sentinel");
+        // The risk dispute AAs anchor their shared header the same way.
+        for f in [
+            "minuend_dispute_risk.aa",
+            "minuend_dispute_supply.aa",
+            "minuend_dispute_borrow.aa",
+            "minuend_dispute_repay.aa",
+            "minuend_dispute_lpin.aa",
+            "minuend_dispute_lpout.aa",
+            "minuend_dispute_health.aa",
+            "minuend_dispute_hbal.aa",
+            "minuend_dispute_hloan.aa",
+            "minuend_dispute_venue.aa",
+            "minuend_dispute_vpost.aa",
+            "minuend_dispute_vpos.aa",
+            "minuend_dispute_frame.aa",
+            "minuend_dispute_fend.aa",
+        ] {
+            // (crates/minuend-watch RISK_AA_FILES)
+            let risk = std::fs::read_to_string(format!(
+                "{}/../../obyte-local/agents/{f}",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .unwrap();
+            assert_eq!(
+                risk.matches(&pinned).count(),
+                1,
+                "{f}: genesis wit root {genesis}"
+            );
+        }
+    }
+
     #[test]
     fn frames_roundtrip_batch_equality() {
-        let (mut eng, pre, applied, prev_root, evidences) = seed_trade();
+        let (mut eng, pre, applied, prev_root, evidences) = seed_batch();
         let mut batch = Batch::from_applied(&pre.state, &mut eng, &applied).unwrap();
         batch.deposit_evidences = evidences;
         let frames = batch.frames();
@@ -2483,9 +3237,10 @@ mod tests {
         assert_eq!(rebuilt.trace, batch.trace);
         assert_eq!(rebuilt.ops, batch.ops);
         assert_eq!(rebuilt.counts, batch.counts);
-        assert_eq!(rebuilt.fills, batch.fills);
-        assert_eq!(rebuilt.fills_per_unit, batch.fills_per_unit);
         assert_eq!(rebuilt.leaf_trace, batch.leaf_trace);
+        // The post-hook leaves ride the last frame (F5 DA).
+        assert!(!batch.end_leaves.is_empty());
+        assert_eq!(rebuilt.end_leaves, batch.end_leaves);
         assert_eq!(rebuilt.deposit_evidences, batch.deposit_evidences);
         assert_eq!(rebuilt.checkpoint, batch.checkpoint);
         let mut rp = pre.clone();

@@ -10,28 +10,58 @@
 	// here refuses to freeze anything).
 	//
 	// Bind: {bind:1, rollup:<addr>} payment 20000 -> forwards 10000 to the
-	// rollup with {set_dispute:1}. The fill-math dispute AA binds with
-	// {bind_fill:1, rollup:<addr>} -> {set_dispute_fill:1}.
+	// rollup with {set_dispute:1}. The rollup reserves a second dispute-AA
+	// slot ({set_dispute2:1}); it is currently unbound.
 	// Challenge: {height, pred, rollup:<addr>, k, ...proofs} payment 20000.
 	// The rollup address rides every trigger instead of living in this
 	// definition: the rollup hardcodes THIS address (#13 anti-hijack), and
 	// mutual hardcoding would be a chash cycle (each address is the hash
 	// of its own definition).
 	// Witness leaves (crates/minuend-state/src/lib.rs wit_leaves):
-	//   acct:{acct_hex_64}:{collateral}:{perp}:{W}
-	//   pos:{acct_hex_64}:{market}:{qty_signed}:{entry}:{isolated:0|1}:{bucket}
-	//   ord:{order_hex}:{market}:{side}:{price}:{seq}:{remaining}:{acct_hex}:{isolated:0|1}:{margin_left}
+	//   bal:{acct_hex_64}:{asset}:{balance}:{W}   (one per asset row)
+	//   px:{asset}:{price}   ast:{asset}:{decimals}:{weight_bps}
+	//   pool:/loan:/lp:/cl: (lending), vex:/int:/ven:/vpos: (venues),
+	//   ob:{acct}:{bond}:{unlock} (oracle bonds), tg:/trg:, sup:/nai:
 	// Op descriptors (crates/minuend-settle/src/lib.rs ops_element):
-	//   d:{acct}:{amount}   D:{acct}:{amount}
-	//   w:{acct}:{amount}:{nonce}   W:{acct}:{amount}:{nonce}
-	//   c:{acct}:{order_hex}   p:{acct}:{market}:{side}:{price}:{qty}:{isolated}:{margin}:{tif}
-	// Fill descriptors (fills_element): f:{unit}:{idx}:{taker}:{maker}:
-	//   {taker_order}:{maker_order}:{market}:{price}:{qty}:{seq}:{side}:
-	//   {kind}:{taker_post}
-	// kind 0=book 1=funding-cash 2=ADL-no-fee 3=liquidation(+keeper)
-	// Empty-sentinel wit root (obyte_merkle::root(["empty"]), pinned by the
-	// Rust unit test): Lhz6grA1wmy7va5jLOoHBRTri3c/YWqur2aOLwvo8Q0=
+	//   d:{acct}:{asset}:{amount}   w:{acct}:{asset}:{amount}:{nonce}
+	//   L:{caller}:{target}:{debt_asset}:{seize_asset}:{max_repay}
+	//   rp:/os:/ou:/ox:/fp: (oracles, governance finalize; the frame AA
+	//   reads them), x:{unit_hex} (every other applied op)
+	//   R:{unit_hex} (any REJECTED op: it must leave the wit tree as it was,
+	//   and the per-op arms above never judge it)
+	// Genesis wit root (wit_root(ChainState::new()), the k==0 pre state of
+	// height 1; pinned by the Rust test dispute_aa_pins_the_genesis_wit_root,
+	// update both arms when the genesis witness leaves change):
+	// Po7aI+x/a1DSeFdfbfqqhk2gBLAMUsPTajl5UCxj7bU=
 	bounce_fees: { base: 10000 },
+	getters: "{
+		// Exact decimal-string math for the deposit/withdraw arm (the same
+		// $dig/$num/$add/$sub/$lt as minuend_dispute_risk.aa): Oscript
+		// numbers keep 15 significant digits, so balances above that were
+		// compared inexactly (an off-by-one post balance passed).
+		// Non-negative canonical integers, <= 26 digits, two 13-digit chunks.
+		$dig = ($s) => typeof($s) == 'string' AND length($s) >= 1
+			AND ($s == '0' OR !starts_with($s, '0')) AND has_only($s, '0-9');
+		$num = ($s) => $dig($s) AND length($s) <= 26;
+		$hi = ($a) => length($a) > 13 ? 0 + substring($a, 0, length($a) - 13) : 0;
+		$lo = ($a) => 0 + substring($a, length($a) > 13 ? length($a) - 13 : 0);
+		$fmt = ($x, $y) => {
+			$p = '0000000000000' || $y;
+			return $x > 0 ? $x || substring($p, length($p) - 13) : $y || '';
+		};
+		$add = ($a, $b) => {
+			$l = $lo($a) + $lo($b);
+			$c = $l >= 10000000000000 ? 1 : 0;
+			return $fmt($hi($a) + $hi($b) + $c, $l - $c * 10000000000000);
+		};
+		// $a >= $b required ($lt first).
+		$sub = ($a, $b) => {
+			$l = $lo($a) - $lo($b);
+			$c = $l < 0 ? 1 : 0;
+			return $fmt($hi($a) - $hi($b) - $c, $l + $c * 10000000000000);
+		};
+		$lt = ($a, $b) => length($a) < length($b) OR (length($a) == length($b) AND $a < $b);
+	}",
 	messages: {
 		cases: [
 			{
@@ -72,8 +102,11 @@
 				]
 			},
 			{
-				// P-deposit / P-withdraw (and PERP gov variants D:/W:): the
-				// proven post collateral/perp leg disagrees with op math.
+				// P-deposit / P-withdraw (any asset): the proven post row
+				// {balance}:{W} of the op's asset disagrees with op math,
+				// computed exactly on decimal strings (<= 26 digits; longer
+				// inputs bounce 'out of range'). Mirror: minuend-watch
+				// prove.rs deposit_is_fraud.
 				if: "{trigger.data.pred == 'deposit' OR trigger.data.pred == 'withdraw'}",
 				init: "{
 					$h = trigger.data.height;
@@ -93,8 +126,7 @@
 					if (trigger.data.trace_root != var[$rollup]['trace_root_' || $h]
 						OR trigger.data.ops_root != var[$rollup]['ops_root_' || $h]
 						OR trigger.data.units_root != var[$rollup]['units_root_' || $h]
-						OR trigger.data.units_set_root != var[$rollup]['units_set_root_' || $h]
-						OR trigger.data.fills_root != var[$rollup]['fills_root_' || $h])
+						OR trigger.data.units_set_root != var[$rollup]['units_set_root_' || $h])
 						bounce('stale roots');
 					$k = trigger.data.k;
 					if (!is_integer($k) OR $k < 0 OR $k >= $n)
@@ -104,22 +136,14 @@
 						OR !is_valid_merkle_proof($op, trigger.data.ops_proof))
 						bounce('bad ops proof');
 					$deposit = trigger.data.pred == 'deposit';
-					$lo = $deposit ? 'd:' : 'w:';
-					$up = $deposit ? 'D:' : 'W:';
-					if (!starts_with($op, $lo) AND !starts_with($op, $up)) bounce('no fraud');
-					// #37-5: gov ops (D:/W:) move PERP balances, never
-					// collateral (exec gov_deposit/gov_withdraw only touch
-					// perp_balances/supply). A single arm judging them by
-					// collateral math verdicts honest gov batches — compare
-					// the PERP column instead, and pin collateral unchanged.
-					$gov = starts_with($op, 'D:') OR starts_with($op, 'W:');
+					if (!starts_with($op, $deposit ? 'd:' : 'w:')) bounce('no fraud');
 					// Pre-wit anchor: k==0 -> previous height's committed root
-					// (height 1 -> empty sentinel); k>0 -> trace membership at
+					// (height 1 -> genesis wit root); k>0 -> trace membership at
 					// k-1 proves the pre state.
 					$pre_wit = trigger.data.pre_wit;
 					if ($k == 0){
 						if ($h == 1){
-							if ($pre_wit != 'Lhz6grA1wmy7va5jLOoHBRTri3c/YWqur2aOLwvo8Q0=') bounce('bad pre wit');
+							if ($pre_wit != 'Po7aI+x/a1DSeFdfbfqqhk2gBLAMUsPTajl5UCxj7bU=') bounce('bad pre wit');
 						} else {
 							if ($pre_wit != var[$rollup]['wit_root_' || ($h - 1)]) bounce('bad pre wit');
 						}
@@ -138,63 +162,86 @@
 						OR !is_valid_merkle_proof($post_wit, trigger.data.post_proof))
 						bounce('bad post proof');
 					$acct = substring($op, 2, 64);
-					// op = 'd:' || 64-hex || ':' || amount[:nonce]; the colon
-					// after the hex sits at index 66, so start the tail there.
-					// substring(s, start, length): length caps at the rest.
-					$tail = substring($op, 66, length($op));
-					// tail = ':' || amount[:nonce]. ocore's index_of has no
-					// start arg, so drop the leading colon first, then cut at
-					// the next colon (withdraw/gov) or take the remainder.
-					$amt = substring($tail, 1, length($tail));
+					// op = 'd:' || 64-hex || ':' || asset || ':' || amount
+					// [|| ':' || nonce]; the colon after the hex sits at index
+					// 66. ocore's index_of has no start arg, so cut one field
+					// at a time: drop the colon, take the asset up to the
+					// next colon, then the amount up to the next (withdraw
+					// nonce) or the end. substring(s, start, length): length
+					// caps at the rest.
+					$rest = substring($op, 67, length($op));
+					$c1 = index_of($rest, ':');
+					if ($c1 < 1) bounce('no fraud');
+					$asset = substring($rest, 0, $c1);
+					$amt = substring($rest, $c1 + 1, length($rest));
 					$next = index_of($amt, ':');
 					$amount = substring($amt, 0, $next < 0 ? length($amt) : $next);
-					$tail1 = substring($post_leaf, 70, length($post_leaf));
-					$col1 = substring($tail1, 0, index_of($tail1, ':'));
-					// #37-5: acct leaf columns are acct:hex:col:perp:W —
-					// the PERP leg sits one colon past collateral.
-					$ptail1 = substring($tail1, length($col1) + 1, length($tail1));
-					$perp1 = substring($ptail1, 0, index_of($ptail1, ':'));
+					// Multi-asset leaves: bal:{acct}:{asset}:{balance}:{W},
+					// one per asset; the predicate reads only the leaf of the
+					// asset the op names.
+					$pfx = 'bal:' || $acct || ':' || $asset || ':';
+					$plen = length($pfx);
 					if (typeof($post_leaf) == 'boolean' OR typeof($post_wit) == 'boolean'
 						OR !is_valid_merkle_proof($post_leaf, trigger.data.post_leaf_proof)
 						OR trigger.data.post_leaf_proof.root != $post_wit)
 						bounce('bad leaf proof');
-					if (substring($post_leaf, 5, 64) != $acct) bounce('bad leaf');
-					// Pre leg: either the acct leaf proves member (old
-					// account), or pre_absent non-membership proves a fresh
-					// account (pre col = 0). Oscript locals are single-
-					// assignment, so each branch runs its own final math
-					// check and falls through to the shared fee gate.
+					if (!starts_with($post_leaf, $pfx)) bounce('bad leaf');
+					// post row: {balance}:{W} after the prefix (strings, never
+					// parsed: compared with the exact expected decimals).
+					$tail1 = substring($post_leaf, $plen);
+					$i1 = index_of($tail1, ':');
+					$bal1 = $i1 < 0 ? '' : substring($tail1, 0, $i1);
+					$w1 = $i1 < 0 ? '' : substring($tail1, $i1 + 1);
+					// Pre leg: either the balance leaf proves member (old
+					// row), or pre_absent non-membership proves a fresh row
+					// (pre balance = 0, W = 0).
 					if (trigger.data.pre_absent){
-						$ghost = 'acct:' || $acct || ':';
+						// The row key prefix sorts just below every real
+						// leaf of that row: two ADJACENT members around it
+						// (or one member past either end) prove absence.
 						$hit1 = trigger.data.left AND is_valid_merkle_proof(trigger.data.left, trigger.data.left_proof)
 							AND trigger.data.left_proof.root == $pre_wit
 							AND trigger.data.right AND is_valid_merkle_proof(trigger.data.right, trigger.data.right_proof)
 							AND trigger.data.right_proof.root == $pre_wit
-							AND trigger.data.left < $ghost AND $ghost < trigger.data.right;
+							AND trigger.data.right_proof.index == trigger.data.left_proof.index + 1
+							AND trigger.data.left < $pfx AND $pfx < trigger.data.right
+							AND !starts_with(trigger.data.right, $pfx);
 						$hit2 = trigger.data.left AND is_valid_merkle_proof(trigger.data.left, trigger.data.left_proof)
 							AND trigger.data.left_proof.root == $pre_wit
 							AND trigger.data.left_proof.index == 0
-							AND $ghost < trigger.data.left;
+							AND $pfx < trigger.data.left
+							AND !starts_with(trigger.data.left, $pfx);
 						$hit3 = ($k == 0 AND $h > 1) AND trigger.data.left AND is_valid_merkle_proof(trigger.data.left, trigger.data.left_proof)
 							AND trigger.data.left_proof.root == $pre_wit
 							AND trigger.data.left_proof.index == (var[$rollup]['wit_count_' || ($h - 1)] otherwise 0) - 1
-							AND $ghost > trigger.data.left;
+							AND $pfx > trigger.data.left;
 						if (!$hit1 AND !$hit2 AND !$hit3) bounce('no fraud');
-						// Gov fresh account: pre perp = 0, collateral stays 0.
-						if ($gov ? (0 + $amount == $perp1 AND $col1 == '0') : ($deposit ? (0 + $amount == $col1) : (0 - $amount == $col1)))
-							bounce('no fraud');
 					} else {
 						if (typeof($pre_leaf) == 'boolean'
 							OR !is_valid_merkle_proof($pre_leaf, trigger.data.pre_leaf_proof)
 							OR trigger.data.pre_leaf_proof.root != $pre_wit)
 							bounce('bad leaf proof');
-						if (substring($pre_leaf, 5, 64) != $acct) bounce('bad leaf');
-						$tail0 = substring($pre_leaf, 70, length($pre_leaf));
-						$col0 = substring($tail0, 0, index_of($tail0, ':'));
-						$ptail0 = substring($tail0, length($col0) + 1, length($tail0));
-						$perp0 = substring($ptail0, 0, index_of($ptail0, ':'));
-						// Gov old account: PERP moves by amount, collateral pinned.
-						if ($gov ? (($deposit ? ($perp0 + $amount == $perp1) : ($perp0 - $amount == $perp1)) AND $col0 == $col1) : ($deposit ? ($col0 + $amount == $col1) : ($col0 - $amount == $col1)))
+						if (!starts_with($pre_leaf, $pfx)) bounce('bad leaf');
+					}
+					$tail0 = trigger.data.pre_absent ? '0:0' : substring($pre_leaf, $plen);
+					$i0 = index_of($tail0, ':');
+					if ($i0 < 1) bounce('out of range');
+					$bal0 = substring($tail0, 0, $i0);
+					$w0 = substring($tail0, $i0 + 1);
+					// A pre balance may be negative (health allows a priced
+					// debt); W and the op amount never are.
+					$neg = starts_with($bal0, '-');
+					$mag = $neg ? substring($bal0, 1) : $bal0;
+					if (!$num($amount) OR !$num($w0) OR !$num($mag)) bounce('out of range');
+					// Deposit: balance + amount, W unchanged. Withdraw: the
+					// row held amount, balance - amount, W + amount (the
+					// vault pays against W). Amounts are > 0.
+					if ($deposit){
+						$exp = $neg ? ($lt($amount, $mag) ? '-' || $sub($mag, $amount) : $sub($amount, $mag)) : $add($bal0, $amount);
+						if ($amount != '0' AND $bal1 == $exp AND $w1 == $w0)
+							bounce('no fraud');
+					} else {
+						if ($amount != '0' AND !$neg AND !$lt($bal0, $amount) AND $bal1 == $sub($bal0, $amount) AND $w1 == $add($w0, $amount))
 							bounce('no fraud');
 					}
 					if (trigger.output[[asset=base]] < 20000) bounce('need fee');
@@ -229,21 +276,15 @@
 				]
 			},
 			{
-				// P-escrow (cancel only): the proven post collateral moved by
-				// exactly the canceled order's escrow refund — post == pre +
-				// margin_left, exact, no range. `p:` has NO arm: a Place unit
-				// matches inside the same unit (fee/PnL move collateral by an
-				// amount Oscript cannot predict), so any p: range would false-
-				// fire honest fills; place-escrow lies stay uncovered (#6 half).
-				if: "{trigger.data.pred == 'escrow'}",
+				// P-reject: an op the operator labels REJECTED ('R:' in the
+				// ops tree) must leave the witness tree untouched, so a
+				// rejected unit whose post wit differs from its pre wit hid
+				// a state change behind the label. (Rejected ops get their
+				// own label so the per-op arms never judge an op that
+				// honestly did nothing, e.g. an unbacked deposit.)
+				if: "{trigger.data.pred == 'reject'}",
 				init: "{
 					$h = trigger.data.height;
-					// The rollup address rides every challenge: this AA's
-					// address is hardcoded INTO the rollup (#13), so this
-					// definition must not hardcode the rollup back — mutual
-					// hardcoding is a chash cycle. State checks and the
-					// verdict payment use the same value, so a bogus address
-					// can only bounce here or deliver the verdict to itself.
 					if (typeof(trigger.data.rollup) == 'boolean' OR length(trigger.data.rollup) != 32 OR !is_valid_address(trigger.data.rollup))
 						bounce('bad rollup');
 					$rollup = trigger.data.rollup;
@@ -252,23 +293,21 @@
 					if (var[$rollup]['frozen_' || $h] OR timestamp >= (var[$rollup]['submitted_at_' || $h] otherwise 0) + 3600)
 						bounce('challenge not possible');
 					if (trigger.data.trace_root != var[$rollup]['trace_root_' || $h]
-						OR trigger.data.ops_root != var[$rollup]['ops_root_' || $h]
-						OR trigger.data.units_root != var[$rollup]['units_root_' || $h]
-						OR trigger.data.units_set_root != var[$rollup]['units_set_root_' || $h]
-						OR trigger.data.fills_root != var[$rollup]['fills_root_' || $h])
+						OR trigger.data.ops_root != var[$rollup]['ops_root_' || $h])
 						bounce('stale roots');
 					$k = trigger.data.k;
 					if (!is_integer($k) OR $k < 0 OR $k >= $n)
 						bounce('bad k');
 					$op = trigger.data.op;
-					if (!starts_with($op, 'c:')) bounce('no fraud');
 					if (!trigger.data.ops_proof OR trigger.data.ops_proof.index != $k OR trigger.data.ops_proof.root != trigger.data.ops_root
 						OR !is_valid_merkle_proof($op, trigger.data.ops_proof))
 						bounce('bad ops proof');
+					if (!starts_with($op, 'R:')) bounce('no fraud');
+					// Same pre-wit anchor as the deposit arm.
 					$pre_wit = trigger.data.pre_wit;
 					if ($k == 0){
 						if ($h == 1){
-							if ($pre_wit != 'Lhz6grA1wmy7va5jLOoHBRTri3c/YWqur2aOLwvo8Q0=') bounce('bad pre wit');
+							if ($pre_wit != 'Po7aI+x/a1DSeFdfbfqqhk2gBLAMUsPTajl5UCxj7bU=') bounce('bad pre wit');
 						} else {
 							if ($pre_wit != var[$rollup]['wit_root_' || ($h - 1)]) bounce('bad pre wit');
 						}
@@ -281,39 +320,7 @@
 					if (!trigger.data.post_proof OR trigger.data.post_proof.index != $k OR trigger.data.post_proof.root != trigger.data.trace_root
 						OR !is_valid_merkle_proof($post_wit, trigger.data.post_proof))
 						bounce('bad post proof');
-					$acct = substring($op, 2, 64);
-					// op = 'c:' || 64-hex acct || ':' || 64-hex order id;
-					// the second colon sits at index 66, order hex at 67.
-					$order_hex = substring($op, 67, 64);
-					if (length($order_hex) != 64) bounce('bad op');
-					$pre_leaf = trigger.data.pre_leaf;
-					$post_leaf = trigger.data.post_leaf;
-					if (typeof($pre_leaf) == 'boolean'
-						OR !is_valid_merkle_proof($pre_leaf, trigger.data.pre_leaf_proof)
-						OR trigger.data.pre_leaf_proof.root != $pre_wit)
-						bounce('bad leaf proof');
-					if (substring($pre_leaf, 5, 64) != $acct) bounce('bad leaf');
-					if (typeof($post_leaf) == 'boolean'
-						OR !is_valid_merkle_proof($post_leaf, trigger.data.post_leaf_proof)
-						OR trigger.data.post_leaf_proof.root != $post_wit)
-						bounce('bad leaf proof');
-					if (substring($post_leaf, 5, 64) != $acct) bounce('bad leaf');
-					$tail0 = substring($pre_leaf, 70, length($pre_leaf));
-					$col0 = substring($tail0, 0, index_of($tail0, ':'));
-					$tail1 = substring($post_leaf, 70, length($post_leaf));
-					$col1 = substring($tail1, 0, index_of($tail1, ':'));
-					// The canceled order's escrow remainder, from its PRE ord
-					// leaf: order id must match the op, owner the op account.
-					$pre_ord = trigger.data.pre_ord;
-					if (typeof($pre_ord) == 'boolean'
-						OR !starts_with($pre_ord, 'ord:' || $order_hex || ':')
-						OR !is_valid_merkle_proof($pre_ord, trigger.data.pre_ord_proof)
-						OR trigger.data.pre_ord_proof.root != $pre_wit)
-						bounce('bad ord proof');
-					$O = split($pre_ord, ':');
-					if (array_length($O) != 10 OR $O[7] != $acct) bounce('bad ord');
-					$margin_left = $O[9] + 0;
-					if ($col0 + $margin_left == $col1) bounce('no fraud');
+					if (typeof($pre_wit) == 'boolean' OR $pre_wit == $post_wit) bounce('no fraud');
 					if (trigger.output[[asset=base]] < 20000) bounce('need fee');
 				}",
 				messages: [
@@ -369,8 +376,7 @@
 					if (trigger.data.trace_root != var[$rollup]['trace_root_' || $h]
 						OR trigger.data.ops_root != var[$rollup]['ops_root_' || $h]
 						OR trigger.data.units_root != var[$rollup]['units_root_' || $h]
-						OR trigger.data.units_set_root != var[$rollup]['units_set_root_' || $h]
-						OR trigger.data.fills_root != var[$rollup]['fills_root_' || $h])
+						OR trigger.data.units_set_root != var[$rollup]['units_set_root_' || $h])
 						bounce('stale roots');
 					$id = trigger.data.unit_id;
 					if (typeof($id) == 'boolean' OR length($id) != 64) bounce('bad unit_id');
@@ -384,254 +390,6 @@
 					// behavior — always 'no fraud', never a verdict — is
 					// unchanged).
 					bounce('no fraud');
-				}",
-				messages: [
-					{
-						app: "payment",
-						payload: {
-							asset: "base",
-							outputs: [
-								{
-									address: "{trigger.data.rollup}",
-									amount: 10000
-								}
-							]
-						}
-					},
-					{
-						app: "data",
-						payload: {
-							verdict: "fraud",
-							height: "{trigger.data.height}",
-							challenger: "{trigger.address}"
-						}
-					},
-					{
-						app: "state",
-						state: "{
-							var['fraud_' || trigger.data.height] = trigger.address;
-						}"
-					}
-				]
-			},
-			{
-				// P-ghost: the fill's maker order leaf is absent from pre_wit.
-				// Non-membership uses the three omit cases against wit_count.
-				if: "{trigger.data.pred == 'ghost'}",
-				init: "{
-					$h = trigger.data.height;
-					// The rollup address rides every challenge: this AA's
-					// address is hardcoded INTO the rollup (#13), so this
-					// definition must not hardcode the rollup back — mutual
-					// hardcoding is a chash cycle. State checks and the
-					// verdict payment use the same value, so a bogus address
-					// can only bounce here or deliver the verdict to itself.
-					if (typeof(trigger.data.rollup) == 'boolean' OR length(trigger.data.rollup) != 32 OR !is_valid_address(trigger.data.rollup))
-						bounce('bad rollup');
-					$rollup = trigger.data.rollup;
-					$n = var[$rollup]['unit_count_' || $h];
-					if (!$h OR !$n) bounce('no height');
-					if (var[$rollup]['frozen_' || $h] OR timestamp >= (var[$rollup]['submitted_at_' || $h] otherwise 0) + 3600)
-						bounce('challenge not possible');
-					if (trigger.data.trace_root != var[$rollup]['trace_root_' || $h]
-						OR trigger.data.fills_root != var[$rollup]['fills_root_' || $h]
-						OR trigger.data.ops_root != var[$rollup]['ops_root_' || $h]
-						OR trigger.data.units_root != var[$rollup]['units_root_' || $h])
-						bounce('stale roots');
-					$k = trigger.data.k;
-					if (!is_integer($k) OR $k < 0 OR $k >= $n)
-						bounce('bad k');
-					$fill = trigger.data.fill;
-					if (typeof($fill) == 'boolean'
-						OR !is_valid_merkle_proof($fill, trigger.data.fill_proof)
-						OR trigger.data.fill_proof.root != trigger.data.fills_root)
-						bounce('bad fill proof');
-					$F = split($fill, ':');
-					if (array_length($F) != 14) bounce('bad fill');
-					if (!trigger.data.units_proof OR trigger.data.units_proof.index != $k
-						OR trigger.data.units_proof.root != trigger.data.units_root
-						OR !is_valid_merkle_proof($F[1], trigger.data.units_proof))
-						bounce('bad unit');
-					$pre_wit = trigger.data.pre_wit;
-					if ($k == 0){
-						if ($h == 1){
-							if ($pre_wit != 'Lhz6grA1wmy7va5jLOoHBRTri3c/YWqur2aOLwvo8Q0=') bounce('bad pre wit');
-						} else {
-							if ($pre_wit != var[$rollup]['wit_root_' || ($h - 1)]) bounce('bad pre wit');
-						}
-					} else {
-						if (!trigger.data.pre_proof OR trigger.data.pre_proof.index != $k - 1 OR trigger.data.pre_proof.root != trigger.data.trace_root
-							OR !is_valid_merkle_proof($pre_wit, trigger.data.pre_proof))
-							bounce('bad pre proof');
-					}
-					// Maker order fields must mirror the fill: maker order
-					// id, market, maker acct, opposite side to the taker,
-					// and fill price == maker price.
-					$ord = trigger.data.maker_ord;
-					if (typeof($ord) == 'boolean') bounce('bad maker ord');
-					$O = split($ord, ':');
-					$exp_side = ($F[11] == '0') ? '1' : '0';
-					if (array_length($O) != 10 OR $O[1] != $F[6] OR $O[2] != $F[7]
-						OR $O[3] != $exp_side OR $O[4] != $F[8]
-						OR $O[7] != $F[4]) bounce('bad maker ord');
-					// Non-membership over the order-ID PREFIX range
-					// [$lo,$hi): ';' sorts after ':' so every leaf
-					// ord:{id}:... is < $hi. Grinding remaining/seq cannot
-					// move the leaf out of the range; an honest book entry
-					// inside the range breaks every straddle. Fail-closed
-					// toward 'no fraud'. The after-max branch needs the
-					// pre-tree leaf count: exact (wit_count_(h-1)) when
-					// k==0, unavailable when k>0 (trace stores roots only)
-					// — then only adjacent and before-min apply.
-					$lo = 'ord:' || $F[6] || ':';
-					$hi = 'ord:' || $F[6] || ';';
-					$hit1 = trigger.data.left AND is_valid_merkle_proof(trigger.data.left, trigger.data.left_proof)
-						AND trigger.data.left_proof.root == $pre_wit
-						AND trigger.data.right AND is_valid_merkle_proof(trigger.data.right, trigger.data.right_proof)
-						AND trigger.data.right_proof.root == $pre_wit
-						AND trigger.data.left_proof.index + 1 == trigger.data.right_proof.index
-						AND trigger.data.left < $lo AND $hi <= trigger.data.right;
-					$hit2 = trigger.data.left AND is_valid_merkle_proof(trigger.data.left, trigger.data.left_proof)
-						AND trigger.data.left_proof.root == $pre_wit
-						AND trigger.data.left_proof.index == 0
-						AND $hi <= trigger.data.left;
-					$hit3 = ($k == 0 AND $h > 1) AND trigger.data.left AND is_valid_merkle_proof(trigger.data.left, trigger.data.left_proof)
-						AND trigger.data.left_proof.root == $pre_wit
-						AND trigger.data.left_proof.index == (var[$rollup]['wit_count_' || ($h - 1)] otherwise 0) - 1
-						AND trigger.data.left < $lo;
-					if (!$hit1 AND !$hit2 AND !$hit3) bounce('no fraud');
-					if (trigger.output[[asset=base]] < 20000) bounce('need fee');
-				}",
-				messages: [
-					{
-						app: "payment",
-						payload: {
-							asset: "base",
-							outputs: [
-								{
-									address: "{trigger.data.rollup}",
-									amount: 10000
-								}
-							]
-						}
-					},
-					{
-						app: "data",
-						payload: {
-							verdict: "fraud",
-							height: "{trigger.data.height}",
-							challenger: "{trigger.address}"
-						}
-					},
-					{
-						app: "state",
-						state: "{
-							var['fraud_' || trigger.data.height] = trigger.address;
-						}"
-					}
-				]
-			},
-			{
-				// P-skip: a strictly better live order sat in pre_wit while
-				// the fill crossed a worse maker. Both orders prove member.
-				if: "{trigger.data.pred == 'skip'}",
-				init: "{
-					$h = trigger.data.height;
-					// The rollup address rides every challenge: this AA's
-					// address is hardcoded INTO the rollup (#13), so this
-					// definition must not hardcode the rollup back — mutual
-					// hardcoding is a chash cycle. State checks and the
-					// verdict payment use the same value, so a bogus address
-					// can only bounce here or deliver the verdict to itself.
-					if (typeof(trigger.data.rollup) == 'boolean' OR length(trigger.data.rollup) != 32 OR !is_valid_address(trigger.data.rollup))
-						bounce('bad rollup');
-					$rollup = trigger.data.rollup;
-					$n = var[$rollup]['unit_count_' || $h];
-					if (!$h OR !$n) bounce('no height');
-					if (var[$rollup]['frozen_' || $h] OR timestamp >= (var[$rollup]['submitted_at_' || $h] otherwise 0) + 3600)
-						bounce('challenge not possible');
-					if (trigger.data.trace_root != var[$rollup]['trace_root_' || $h]
-						OR trigger.data.fills_root != var[$rollup]['fills_root_' || $h]
-						OR trigger.data.ops_root != var[$rollup]['ops_root_' || $h]
-						OR trigger.data.units_root != var[$rollup]['units_root_' || $h])
-						bounce('stale roots');
-					$k = trigger.data.k;
-					if (!is_integer($k) OR $k < 0 OR $k >= $n)
-						bounce('bad k');
-					$fill = trigger.data.fill;
-					if (typeof($fill) == 'boolean'
-						OR !is_valid_merkle_proof($fill, trigger.data.fill_proof)
-						OR trigger.data.fill_proof.root != trigger.data.fills_root)
-						bounce('bad fill proof');
-					$F = split($fill, ':');
-					if (array_length($F) != 14) bounce('bad fill');
-					$side = $F[11];
-					if ($side != '0' AND $side != '1') bounce('bad fill');
-					if (!trigger.data.units_proof OR trigger.data.units_proof.index != $k
-						OR trigger.data.units_proof.root != trigger.data.units_root
-						OR !is_valid_merkle_proof($F[1], trigger.data.units_proof))
-						bounce('bad unit');
-					// #37-9: single-fill completeness (mirrors dispute_fill):
-					// without it an earlier fill in the SAME unit may already
-					// have consumed the "better" order, so the challenge is
-					// unprovable — fail closed on multi-fill units.
-					if ($F[2] != '0') bounce('no fraud');
-					$right_ok = trigger.data.right
-						AND is_valid_merkle_proof(trigger.data.right, trigger.data.right_proof)
-						AND trigger.data.right_proof.root == trigger.data.fills_root
-						AND trigger.data.right_proof.index == trigger.data.fill_proof.index + 1
-						AND !starts_with(trigger.data.right, 'f:' || $F[1] || ':');
-					if (!$right_ok) bounce('no fraud');
-					$pre_wit = trigger.data.pre_wit;
-					if ($k == 0){
-						if ($h == 1){
-							if ($pre_wit != 'Lhz6grA1wmy7va5jLOoHBRTri3c/YWqur2aOLwvo8Q0=') bounce('bad pre wit');
-						} else {
-							if ($pre_wit != var[$rollup]['wit_root_' || ($h - 1)]) bounce('bad pre wit');
-						}
-					} else {
-						if (!trigger.data.pre_proof OR trigger.data.pre_proof.index != $k - 1 OR trigger.data.pre_proof.root != trigger.data.trace_root
-							OR !is_valid_merkle_proof($pre_wit, trigger.data.pre_proof))
-							bounce('bad pre proof');
-					}
-					$maker_ord = trigger.data.maker_ord;
-					$better_ord = trigger.data.better_ord;
-					if (typeof($maker_ord) == 'boolean' OR typeof($better_ord) == 'boolean'
-						OR !is_valid_merkle_proof($maker_ord, trigger.data.maker_proof)
-						OR trigger.data.maker_proof.root != $pre_wit
-						OR !is_valid_merkle_proof($better_ord, trigger.data.better_proof)
-						OR trigger.data.better_proof.root != $pre_wit)
-						bounce('bad ord proof');
-					$MO = split($maker_ord, ':');
-					$BO = split($better_ord, ':');
-					if (array_length($MO) != 10 OR array_length($BO) != 10) bounce('bad ord');
-					if ($MO[2] != $F[7] OR $BO[2] != $F[7]) bounce('no fraud');
-					// Ordinal fields arrive as strings; Oscript forbids
-					// ordered comparison on strings (fatal, not false), so
-					// coerce via +0 (numeric strings -> Decimal) first.
-					$mo_price = $MO[4] + 0;
-					$mo_seq = $MO[5] + 0;
-					$bo_price = $BO[4] + 0;
-					$bo_seq = $BO[5] + 0;
-					$bo_rem = $BO[6] + 0;
-					$fill_price = $F[8] + 0;
-					if ($MO[1] != $F[6] OR $bo_rem <= 0) bounce('no fraud');
-					// #37-9: the "better" order must not be the TAKER's own
-					// live order. A taker's own better-priced order can never
-					// fill against itself (self-trade rules skip it by
-					// design), so waving it as a skipped better order
-					// verdicts honest fills. The MAKER's own better order
-					// skipped is still real fraud (no self-trade between a
-					// maker's resting orders), so only the taker leg is out.
-					if ($BO[7] == $F[3]) bounce('no fraud');
-					$bid_better = ($side == '0') AND $BO[3] == '1'
-						AND ($bo_price < $mo_price OR ($bo_price == $mo_price AND $bo_seq < $mo_seq))
-						AND !($bo_price > $fill_price);
-					$ask_better = ($side == '1') AND $BO[3] == '0'
-						AND ($bo_price > $mo_price OR ($bo_price == $mo_price AND $bo_seq < $mo_seq))
-						AND !($bo_price < $fill_price);
-					if (!$bid_better AND !$ask_better) bounce('no fraud');
-					if (trigger.output[[asset=base]] < 20000) bounce('need fee');
 				}",
 				messages: [
 					{

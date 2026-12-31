@@ -34,8 +34,6 @@ pub const MAX_WANT_IDS: usize = 64;
 pub const MAX_HAVE_UNITS: usize = 64;
 /// Min interval between responses to the same peer (doc 04 §2.4.3).
 pub const RESPONSE_RATE_LIMIT_MS: u64 = 100;
-/// Max nesting of Reveal ops accepted on decode (matches consensus intent).
-pub(crate) const MAX_REVEAL_DEPTH: u32 = 32;
 /// Hard cap on any inbound gossip message.
 pub(crate) const MAX_MESSAGE_BYTES: usize = 1 << 20;
 
@@ -150,7 +148,7 @@ pub fn decode_unit(bytes: &[u8]) -> Result<Unit, GossipError> {
     for _ in 0..nparents {
         parents.push(UnitId(r.arr32()?));
     }
-    let op = decode_op(&mut r, 0)?;
+    let op = decode_op(&mut r)?;
     let pubkey = r.arr32()?;
     let sig = r.arr::<64>()?;
     r.finish()?;
@@ -163,105 +161,26 @@ pub fn decode_unit(bytes: &[u8]) -> Result<Unit, GossipError> {
 }
 
 /// Tagged op decoder mirroring `minuend_dag::encode_op`, including the v2
-/// commit-reveal / external-price tags (ODX2 domain). Recursive for
-/// Reveal's inner payload.
-fn decode_op(r: &mut Reader, depth: u32) -> Result<minuend_dag::Op, GossipError> {
-    if depth >= MAX_REVEAL_DEPTH {
-        return Err(GossipError::Oversize);
-    }
+/// external-price tag (ODX2 domain).
+fn decode_op(r: &mut Reader) -> Result<minuend_dag::Op, GossipError> {
     use minuend_dag::Op;
-    use minuend_types::{AccountId, MarketId, OrderId, OrderType, Side, TimeInForce};
+    use minuend_types::{AccountId, AssetId};
     Ok(match r.u8()? {
-        1 => Op::Place {
-            account: AccountId(r.arr32()?),
-            market: MarketId(r.u32()?),
-            side: Side::from_u8(r.u8()?).ok_or(GossipError::Malformed)?,
-            typ: OrderType::from_u8(r.u8()?).ok_or(GossipError::Malformed)?,
-            tif: TimeInForce::from_u8(r.u8()?).ok_or(GossipError::Malformed)?,
-            price: r.i64()?,
-            qty: r.u64()?,
-            client_seq: r.u64()?,
-            isolated: match r.u8()? {
-                0 => false,
-                1 => true,
-                _ => return Err(GossipError::Malformed),
-            },
-            margin: r.u64()?,
-        },
-        2 => Op::Cancel {
-            account: AccountId(r.arr32()?),
-            order_id: OrderId(r.arr32()?),
-        },
-        3 => {
-            let account = AccountId(r.arr32()?);
-            let amount = r.i128()?;
-            let aa_unit = r.arr32()?;
-            let addr = r.string(minuend_dag::MAX_ADDR_LEN)?;
-            Op::Deposit {
-                account,
-                addr,
-                amount,
-                aa_unit,
-            }
-        }
-        4 => Op::Withdraw {
-            account: AccountId(r.arr32()?),
-            amount: r.i128()?,
-            nonce: r.u64()?,
-        },
-        6 => Op::ReportPrice {
+        minuend_types::REPORT_PRICE_TAG => Op::ReportPrice {
             oracle: AccountId(r.arr32()?),
-            market: MarketId(r.u32()?),
+            asset: AssetId(r.u32()?),
             price: r.i64()?,
         },
-        7 => Op::Liquidate {
+        minuend_types::LIQUIDATE_TAG => Op::Liquidate {
             caller: AccountId(r.arr32()?),
             target: AccountId(r.arr32()?),
-            market: MarketId(r.u32()?),
+            debt_asset: AssetId(r.u32()?),
+            seize_asset: AssetId(r.u32()?),
+            max_repay: r.u128()?,
         },
-        8 => {
-            let account = AccountId(r.arr32()?);
-            let amount = r.u128()?;
-            let aa_unit = r.arr32()?;
-            let addr = r.string(minuend_dag::MAX_ADDR_LEN)?;
-            Op::GovDeposit {
-                account,
-                addr,
-                amount,
-                aa_unit,
-            }
-        }
-        9 => Op::GovWithdraw {
-            account: AccountId(r.arr32()?),
-            amount: r.u128()?,
-            nonce: r.u64()?,
-        },
-        10 => Op::CreateMarket {
+        minuend_types::CREATE_PROPOSAL_TAG => Op::CreateProposal {
             creator: AccountId(r.arr32()?),
-            symbol: r.arr::<16>()?,
-            tick_size: r.i64()?,
-            im_bps: r.u64()?,
-            mm_bps: r.u64()?,
-            taker_fee_bps: r.u64()?,
-            keeper_reward_bps: r.u64()?,
-            spot_only: match r.u8()? {
-                0 => false,
-                1 => true,
-                _ => return Err(GossipError::Malformed),
-            },
-            funding_rate: match r.u8()? {
-                0 => false,
-                1 => true,
-                _ => return Err(GossipError::Malformed),
-            },
-            usd_per_unit: r.u64()?,
-            funding_cap_bps: r.u64()?,
-            min_price: r.i64()?,
-            max_price: r.i64()?,
-        },
-        11 => Op::CreateProposal {
-            creator: AccountId(r.arr32()?),
-            market: MarketId(r.u32()?),
+            asset: AssetId(r.u32()?),
             key: r.u8()?,
             value: r.u64()?,
         },
@@ -289,36 +208,131 @@ fn decode_op(r: &mut Reader, depth: u32) -> Result<minuend_dag::Op, GossipError>
         15 => Op::UnstakeOracle {
             account: AccountId(r.arr32()?),
         },
-        16 => Op::SlashOracle {
+        minuend_types::SLASH_ORACLE_TAG => Op::SlashOracle {
             challenger: AccountId(r.arr32()?),
             target: AccountId(r.arr32()?),
-            market: MarketId(r.u32()?),
+            asset: AssetId(r.u32()?),
+        },
+        minuend_types::ASSET_DEPOSIT_TAG => {
+            let account = AccountId(r.arr32()?);
+            let asset = AssetId(r.u32()?);
+            let amount = r.i128()?;
+            let aa_unit = r.arr32()?;
+            let addr = r.string(minuend_dag::MAX_ADDR_LEN)?;
+            Op::AssetDeposit {
+                account,
+                asset,
+                addr,
+                amount,
+                aa_unit,
+            }
+        }
+        minuend_types::ASSET_WITHDRAW_TAG => Op::AssetWithdraw {
+            account: AccountId(r.arr32()?),
+            asset: AssetId(r.u32()?),
+            amount: r.i128()?,
+            nonce: r.u64()?,
         },
         minuend_types::UPDATE_EXTERNAL_PRICE_TAG => Op::UpdateExternalPrice {
             source: AccountId(r.arr32()?),
-            market: MarketId(r.u32()?),
+            asset: AssetId(r.u32()?),
             price: r.i64()?,
             source_id: r.u8()?,
         },
-        minuend_types::COMMIT_TAG => Op::Commit {
-            account: AccountId(r.arr32()?),
-            commit: r.arr32()?,
-            ttl_height: r.u64()?,
+        minuend_types::CREATE_POOL_TAG => Op::CreatePool {
+            creator: AccountId(r.arr32()?),
+            asset: AssetId(r.u32()?),
+            rate: r.u64()?,
         },
-        minuend_types::REVEAL_TAG => {
-            let account = AccountId(r.arr32()?);
-            let commit_ref = r.arr32()?;
-            // Inner payload in the same tagged wire order (encode_op
-            // recursion in minuend-dag), followed by the 32-byte salt.
-            let inner = decode_op(r, depth + 1)?;
-            let salt = r.arr::<32>()?;
-            Op::Reveal {
-                account,
-                commit_ref,
-                op: Box::new(inner),
-                salt,
-            }
-        }
+        minuend_types::SET_CREDIT_LIMIT_TAG => Op::SetCreditLimit {
+            manager: AccountId(r.arr32()?),
+            asset: AssetId(r.u32()?),
+            borrower: AccountId(r.arr32()?),
+            limit: r.u128()?,
+        },
+        minuend_types::POOL_DEPOSIT_TAG => Op::PoolDeposit {
+            account: AccountId(r.arr32()?),
+            asset: AssetId(r.u32()?),
+            amount: r.i128()?,
+        },
+        minuend_types::POOL_WITHDRAW_TAG => Op::PoolWithdraw {
+            account: AccountId(r.arr32()?),
+            asset: AssetId(r.u32()?),
+            shares: r.u128()?,
+        },
+        minuend_types::BORROW_TAG => Op::Borrow {
+            account: AccountId(r.arr32()?),
+            asset: AssetId(r.u32()?),
+            amount: r.i128()?,
+        },
+        minuend_types::REPAY_TAG => Op::Repay {
+            account: AccountId(r.arr32()?),
+            asset: AssetId(r.u32()?),
+            amount: r.i128()?,
+        },
+        minuend_types::BOND_EXECUTOR_TAG => Op::BondExecutor {
+            account: AccountId(r.arr32()?),
+            amount: r.i128()?,
+        },
+        minuend_types::UNBOND_EXECUTOR_TAG => Op::UnbondExecutor {
+            account: AccountId(r.arr32()?),
+        },
+        minuend_types::SUBMIT_INTENT_TAG => Op::SubmitIntent {
+            account: AccountId(r.arr32()?),
+            id: r.u64()?,
+            executor: AccountId(r.arr32()?),
+            venue: r.u8()?,
+            market: r.u32()?,
+            buy: r.bool()?,
+            qty: r.u64()?,
+            limit: r.i64()?,
+        },
+        minuend_types::CANCEL_INTENT_TAG => Op::CancelIntent {
+            account: AccountId(r.arr32()?),
+            id: r.u64()?,
+        },
+        minuend_types::VENUE_REPORT_TAG => Op::VenueReport {
+            executor: AccountId(r.arr32()?),
+            account: AccountId(r.arr32()?),
+            venue: r.u8()?,
+            intent: r.u64()?,
+            fill_qty: r.u64()?,
+            fill_px: r.i64()?,
+            equity: r.i128()?,
+            mm: r.i128()?,
+        },
+        minuend_types::SET_TRIGGER_TAG => Op::SetTrigger {
+            account: AccountId(r.arr32()?),
+            id: r.u8()?,
+            below_bps: r.u64()?,
+            kind: r.u8()?,
+            a: r.u32()?,
+            b: r.u32()?,
+            c: r.u128()?,
+        },
+        minuend_types::CANCEL_TRIGGER_TAG => Op::CancelTrigger {
+            account: AccountId(r.arr32()?),
+            id: r.u8()?,
+        },
+        minuend_types::ISSUE_ASSET_TAG => Op::IssueAsset {
+            issuer: AccountId(r.arr32()?),
+            symbol: r.arr::<16>()?,
+            decimals: r.u8()?,
+            max_supply: r.u128()?,
+            mintable: r.bool()?,
+            initial: r.u128()?,
+        },
+        minuend_types::MINT_TAG => Op::Mint {
+            issuer: AccountId(r.arr32()?),
+            asset: AssetId(r.u32()?),
+            amount: r.u128()?,
+        },
+        minuend_types::TRANSFER_TAG => Op::Transfer {
+            from: AccountId(r.arr32()?),
+            to: AccountId(r.arr32()?),
+            asset: AssetId(r.u32()?),
+            amount: r.i128()?,
+        },
         _ => return Err(GossipError::Malformed),
     })
 }
@@ -365,6 +379,13 @@ impl<'a> Reader<'a> {
         let mut a = [0u8; 8];
         a.copy_from_slice(self.take(8)?);
         Ok(i64::from_le_bytes(a))
+    }
+    fn bool(&mut self) -> Result<bool, GossipError> {
+        match self.u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(GossipError::Malformed),
+        }
     }
     fn u128(&mut self) -> Result<u128, GossipError> {
         let mut a = [0u8; 16];
@@ -560,7 +581,7 @@ mod tests {
     use super::*;
     use ed25519_dalek::SigningKey;
     use minuend_dag::{genesis_id, Op};
-    use minuend_types::{account_id_from_pubkey, AccountId, MarketId, OrderId};
+    use minuend_types::{account_id_from_pubkey, AccountId};
 
     fn sk(n: u8) -> SigningKey {
         SigningKey::from_bytes(&[n; 32])
@@ -571,17 +592,11 @@ mod tests {
     fn signed(parents: Vec<UnitId>, secret: u8) -> Unit {
         let key = sk(secret);
         let account = account_id_from_pubkey(&key.verifying_key().to_bytes());
-        let op = Op::Place {
+        let op = Op::AssetWithdraw {
+            asset: minuend_types::COLLATERAL_ASSET,
             account,
-            market: MarketId(1),
-            side: minuend_types::Side::Bid,
-            typ: minuend_types::OrderType::Limit,
-            tif: minuend_types::TimeInForce::Gtc,
-            price: 100,
-            qty: 2,
-            client_seq: secret as u64,
-            isolated: false,
-            margin: 0,
+            amount: 2,
+            nonce: secret as u64,
         };
         minuend_dag::sign_unit(parents, op, &[secret; 32])
     }
@@ -589,7 +604,8 @@ mod tests {
     fn deposit_unit(parents: Vec<UnitId>, secret: u8, addr: &str) -> Unit {
         let key = sk(secret);
         let account = account_id_from_pubkey(&key.verifying_key().to_bytes());
-        let op = Op::Deposit {
+        let op = Op::AssetDeposit {
+            asset: minuend_types::COLLATERAL_ASSET,
             account,
             addr: addr.to_string(),
             amount: 5,
@@ -604,72 +620,47 @@ mod tests {
         let acct = AccountId(account_id_from_pubkey(&key.verifying_key().to_bytes()).0);
         let g = vec![genesis_id()];
         let ops = vec![
-            Op::Place {
-                account: acct,
-                market: MarketId(3),
-                side: minuend_types::Side::Ask,
-                typ: minuend_types::OrderType::Market,
-                tif: minuend_types::TimeInForce::Ioc,
-                price: i64::MAX,
-                qty: 7,
-                client_seq: 42,
-                isolated: false,
-                margin: 0,
-            },
-            Op::Cancel {
-                account: acct,
-                order_id: OrderId([1; 32]),
-            },
-            Op::Deposit {
+            Op::AssetDeposit {
+                asset: minuend_types::COLLATERAL_ASSET,
                 account: acct,
                 addr: "A".repeat(128),
                 amount: -123456789i128,
                 aa_unit: [2; 32],
             },
-            Op::Withdraw {
+            Op::AssetWithdraw {
+                asset: minuend_types::COLLATERAL_ASSET,
                 account: acct,
                 amount: 99i128,
                 nonce: u64::MAX,
             },
             Op::ReportPrice {
                 oracle: acct,
-                market: MarketId(u32::MAX),
+                asset: minuend_types::AssetId(u32::MAX),
                 price: 1,
             },
             Op::Liquidate {
                 caller: acct,
                 target: AccountId([3; 32]),
-                market: MarketId(2),
+                debt_asset: minuend_types::AssetId(2),
+                seize_asset: minuend_types::AssetId(5),
+                max_repay: u128::MAX,
             },
-            Op::GovDeposit {
+            Op::AssetDeposit {
+                asset: minuend_types::PERP_ASSET_ID,
                 account: acct,
                 addr: String::new(),
-                amount: u128::MAX,
+                amount: i128::MAX,
                 aa_unit: [4; 32],
             },
-            Op::GovWithdraw {
+            Op::AssetWithdraw {
+                asset: minuend_types::PERP_ASSET_ID,
                 account: acct,
-                amount: u128::MAX,
+                amount: i128::MAX,
                 nonce: 5,
-            },
-            Op::CreateMarket {
-                creator: acct,
-                symbol: *b"BTC-PERP-0000000",
-                tick_size: 10,
-                im_bps: 100,
-                mm_bps: 50,
-                taker_fee_bps: 5,
-                keeper_reward_bps: 1,
-                spot_only: false,
-                funding_rate: false,
-                usd_per_unit: 0,
-                funding_cap_bps: 0,
-                min_price: 0,
-                max_price: 0,
             },
             Op::CreateProposal {
                 creator: acct,
-                market: MarketId(1),
+                asset: minuend_types::AssetId(1),
                 key: 7,
                 value: u64::MAX,
             },
@@ -684,39 +675,108 @@ mod tests {
             },
             Op::StakeOracle { account: acct },
             Op::UnstakeOracle { account: acct },
+            Op::CreatePool {
+                creator: acct,
+                asset: minuend_types::AssetId(3),
+                rate: u64::MAX,
+            },
+            Op::SetCreditLimit {
+                manager: acct,
+                asset: minuend_types::AssetId(0),
+                borrower: AccountId([5; 32]),
+                limit: u128::MAX,
+            },
+            Op::PoolDeposit {
+                account: acct,
+                asset: minuend_types::AssetId(0),
+                amount: -1,
+            },
+            Op::PoolWithdraw {
+                account: acct,
+                asset: minuend_types::AssetId(0),
+                shares: u128::MAX - 1,
+            },
+            Op::Borrow {
+                account: acct,
+                asset: minuend_types::AssetId(2),
+                amount: i128::MIN,
+            },
+            Op::Repay {
+                account: acct,
+                asset: minuend_types::AssetId(2),
+                amount: 77,
+            },
+            Op::BondExecutor {
+                account: acct,
+                amount: 5,
+            },
+            Op::UnbondExecutor { account: acct },
+            Op::SubmitIntent {
+                account: acct,
+                id: u64::MAX,
+                executor: AccountId([6; 32]),
+                venue: 255,
+                market: 7,
+                buy: true,
+                qty: 3,
+                limit: i64::MIN,
+            },
+            Op::CancelIntent {
+                account: acct,
+                id: 1,
+            },
+            Op::VenueReport {
+                executor: acct,
+                account: AccountId([8; 32]),
+                venue: 1,
+                intent: 2,
+                fill_qty: 3,
+                fill_px: -4,
+                equity: -5,
+                mm: 6,
+            },
+            Op::SetTrigger {
+                account: acct,
+                id: 3,
+                below_bps: 12_000,
+                kind: 1,
+                a: 2,
+                b: u32::MAX,
+                c: u128::MAX,
+            },
+            Op::CancelTrigger {
+                account: acct,
+                id: 255,
+            },
+            Op::IssueAsset {
+                issuer: acct,
+                symbol: *b"ABCDEFGHIJKLMNOP",
+                decimals: 18,
+                max_supply: u128::MAX,
+                mintable: true,
+                initial: 1,
+            },
+            Op::Mint {
+                issuer: acct,
+                asset: minuend_types::AssetId(9),
+                amount: u128::MAX,
+            },
+            Op::Transfer {
+                from: acct,
+                to: AccountId([9; 32]),
+                asset: minuend_types::AssetId(0),
+                amount: i128::MAX,
+            },
             Op::SlashOracle {
                 challenger: acct,
                 target: AccountId([9; 32]),
-                market: MarketId(4),
+                asset: minuend_types::AssetId(4),
             },
             Op::UpdateExternalPrice {
                 source: acct,
-                market: MarketId(1),
+                asset: minuend_types::AssetId(1),
                 price: 55,
                 source_id: 2,
-            },
-            Op::Commit {
-                account: acct,
-                commit: [0xD; 32],
-                ttl_height: 100,
-            },
-            // Nested: Reveal wrapping an inner Place exercises recursion.
-            Op::Reveal {
-                account: acct,
-                commit_ref: [0xE; 32],
-                op: Box::new(Op::Place {
-                    account: acct,
-                    market: MarketId(9),
-                    side: minuend_types::Side::Bid,
-                    typ: minuend_types::OrderType::Limit,
-                    tif: minuend_types::TimeInForce::Gtc,
-                    price: 7,
-                    qty: 1,
-                    client_seq: 3,
-                    isolated: false,
-                    margin: 0,
-                }),
-                salt: [0xF; 32],
             },
         ];
         for (i, op) in ops.into_iter().enumerate() {
@@ -895,89 +955,10 @@ mod tests {
     }
 
     #[test]
-    fn decode_rejects_excessive_reveal_nesting() {
-        // 40 nested Reveals around a Place: over MAX_REVEAL_DEPTH.
-        let deep = (0..40).fold(
-            Op::Place {
-                account: AccountId([9; 32]),
-                market: MarketId(1),
-                side: minuend_types::Side::Bid,
-                typ: minuend_types::OrderType::Limit,
-                tif: minuend_types::TimeInForce::Gtc,
-                price: 1,
-                qty: 1,
-                client_seq: 0,
-                isolated: false,
-                margin: 0,
-            },
-            |inner, _| Op::Reveal {
-                account: AccountId([9; 32]),
-                commit_ref: [0xE; 32],
-                op: Box::new(inner),
-                salt: [0xF; 32],
-            },
-        );
-        let unit = minuend_dag::sign_unit(vec![genesis_id()], deep, &[1; 32]);
-        assert_eq!(decode_unit(&unit_wire(&unit)), Err(GossipError::Oversize));
-
-        // Shallow nesting still round-trips.
-        let shallow = Op::Reveal {
-            account: AccountId([9; 32]),
-            commit_ref: [0xE; 32],
-            op: Box::new(Op::StakeOracle {
-                account: AccountId([9; 32]),
-            }),
-            salt: [0xF; 32],
-        };
-        let u2 = minuend_dag::sign_unit(vec![genesis_id()], shallow, &[1; 32]);
-        assert_eq!(decode_unit(&unit_wire(&u2)).unwrap(), u2);
-    }
-
-    #[test]
     fn decode_rejects_messages_over_byte_cap() {
         let junk = vec![0xAB; MAX_MESSAGE_BYTES + 1];
         assert_eq!(GossipMessage::decode(&junk), Err(GossipError::Oversize));
         assert_eq!(decode_unit(&junk), Err(GossipError::Oversize));
-    }
-
-    #[test]
-    fn place_isolated_roundtrip() {
-        let key = sk(4);
-        let acct = AccountId(account_id_from_pubkey(&key.verifying_key().to_bytes()).0);
-        let op = Op::Place {
-            account: acct,
-            market: MarketId(1),
-            side: minuend_types::Side::Bid,
-            typ: minuend_types::OrderType::Limit,
-            tif: minuend_types::TimeInForce::Gtc,
-            price: 100,
-            qty: 2,
-            client_seq: 7,
-            isolated: true,
-            margin: 12_345,
-        };
-        let unit = minuend_dag::sign_unit(vec![genesis_id()], op, &[4u8; 32]);
-        let wire = unit_wire(&unit);
-        let decoded = decode_unit(&wire).unwrap();
-        match &decoded.op {
-            Op::Place {
-                isolated, margin, ..
-            } => {
-                assert!(*isolated);
-                assert_eq!(*margin, 12_345);
-            }
-            _ => panic!("expected Place"),
-        }
-        assert_eq!(decoded, unit);
-
-        // The isolated tail byte rejects values > 1. Offset: magic(4) +
-        // nparents(1) + one parent(32) + tag(1) + account(32) + market(4)
-        // + side/typ/tif(3) + price(8) + qty(8) + client_seq(8).
-        let iso_at = 4 + 1 + 32 + 1 + 32 + 4 + 3 + 8 + 8 + 8;
-        assert_eq!(wire[iso_at], 1, "isolated byte location");
-        let mut bad = wire.clone();
-        bad[iso_at] = 2;
-        assert_eq!(decode_unit(&bad), Err(GossipError::Malformed));
     }
 
     #[test]

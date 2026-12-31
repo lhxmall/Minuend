@@ -14,8 +14,7 @@ use minuend_dag::{genesis_id, sign_unit, unit_id, Op};
 use minuend_exec::{Engine, ExecEvent, RejectReason};
 use minuend_state::{ChainState, Withdrawal};
 use minuend_types::{
-    account_id_from_pubkey, genesis_params, AccountId, Height, BTC_USD, REPLAY_ACTIVATION_HEIGHT,
-    REPLAY_WINDOW, USD_SCALE,
+    account_id_from_pubkey, AccountId, Height, REPLAY_ACTIVATION_HEIGHT, REPLAY_WINDOW, USD_SCALE,
 };
 
 fn sk(n: u8) -> [u8; 32] {
@@ -31,9 +30,13 @@ fn acct_of(secret: &[u8; 32]) -> AccountId {
 /// kinds and seed the BTC_USD market, mirroring the unit-test harness.
 fn allow_all(eng: &mut Engine) {
     eng.state.deposits_allowed = (0u8..=255)
-        .flat_map(|b| [([b; 32], false), ([b; 32], true)])
+        .flat_map(|b| {
+            [
+                ([b; 32], minuend_types::COLLATERAL_ASSET),
+                ([b; 32], minuend_types::PERP_ASSET_ID),
+            ]
+        })
         .collect();
-    eng.state.markets.insert(BTC_USD, genesis_params());
 }
 
 /// 32-char uppercase [A-Z2-7] Obyte-style test address.
@@ -51,7 +54,8 @@ fn deposit(
 ) -> minuend_dag::Unit {
     sign_unit(
         parents,
-        Op::Deposit {
+        Op::AssetDeposit {
+            asset: minuend_types::COLLATERAL_ASSET,
             account: acct_of(secret),
             addr: test_addr(aa),
             amount,
@@ -69,7 +73,8 @@ fn withdraw(
 ) -> minuend_dag::Unit {
     sign_unit(
         parents,
-        Op::Withdraw {
+        Op::AssetWithdraw {
+            asset: minuend_types::COLLATERAL_ASSET,
             account: acct_of(secret),
             amount,
             nonce,
@@ -81,12 +86,13 @@ fn withdraw(
 fn gov_dep(
     parents: Vec<minuend_types::UnitId>,
     secret: &[u8; 32],
-    amount: u128,
+    amount: i128,
     aa: u8,
 ) -> minuend_dag::Unit {
     sign_unit(
         parents,
-        Op::GovDeposit {
+        Op::AssetDeposit {
+            asset: minuend_types::PERP_ASSET_ID,
             account: acct_of(secret),
             addr: test_addr(aa),
             amount,
@@ -99,12 +105,13 @@ fn gov_dep(
 fn gov_with(
     parents: Vec<minuend_types::UnitId>,
     secret: &[u8; 32],
-    amount: u128,
+    amount: i128,
     nonce: u64,
 ) -> minuend_dag::Unit {
     sign_unit(
         parents,
-        Op::GovWithdraw {
+        Op::AssetWithdraw {
+            asset: minuend_types::PERP_ASSET_ID,
             account: acct_of(secret),
             amount,
             nonce,
@@ -226,7 +233,7 @@ fn gov_nonce_watermark_survives_restart_without_snapshot() {
     let tip = unit_id(&d);
     eng.ingest(d).unwrap();
 
-    // GovWithdraw nonce=5: buffered at ingest, persisted to the journal at
+    // withdraw nonce=5: buffered at ingest, persisted to the journal at
     // BATCH COMMIT (`from_applied`) — an uncommitted batch never burns a
     // nonce (H2), so the commit must happen before the simulated crash.
     let w = gov_with(vec![tip], &alice, 100, 5);
@@ -244,7 +251,7 @@ fn gov_nonce_watermark_survives_restart_without_snapshot() {
     let mut eng2 = Engine::load_or_genesis(&dir).unwrap();
     allow_all(&mut eng2);
     assert_eq!(
-        eng2.state.seen_gov_nonces.get(&acct_of(&alice)).copied(),
+        eng2.state.withdraw_nonces.get(&acct_of(&alice)).copied(),
         Some(5),
         "watermark must survive a snapshot-less crash via the journal"
     );
@@ -258,7 +265,7 @@ fn gov_nonce_watermark_survives_restart_without_snapshot() {
     assert_eq!(rejected(&evs), Some(&RejectReason::DuplicateNonce));
     // A strictly higher nonce applies and re-journals... (PERP balances live
     // in the snapshot, not the journal — with no snapshot they come from
-    // temp_data replay; here a fresh GovDeposit re-funds the account.)
+    // temp_data replay; here a fresh PERP AssetDeposit re-funds the account.)
     let evs = eng2.ingest(gov_dep(vec![g], &alice, 500, 8)).unwrap();
     assert!(
         evs.iter().any(|e| matches!(e, ExecEvent::Applied { .. })),
@@ -275,7 +282,7 @@ fn gov_nonce_watermark_survives_restart_without_snapshot() {
     // ...and survives yet another restart.
     let eng3 = Engine::load_or_genesis(&dir).unwrap();
     assert_eq!(
-        eng3.state.seen_gov_nonces.get(&acct_of(&alice)).copied(),
+        eng3.state.withdraw_nonces.get(&acct_of(&alice)).copied(),
         Some(6)
     );
 }
@@ -319,7 +326,7 @@ fn aa_unit_reused_after_300h_still_rejected_after_restart() {
         "reused aa_unit after 300h + restart must be rejected"
     );
 
-    // Same holds on the GovDeposit path.
+    // Same holds on the PERP AssetDeposit path.
     let dup = gov_dep(vec![g], &bob, 500, 9);
     let evs = eng2.ingest(dup).unwrap();
     assert_eq!(rejected(&evs), Some(&RejectReason::DuplicateDeposit));
@@ -337,6 +344,7 @@ fn activation_gate_selects_window_by_height() {
         st.withdrawals.insert(
             (AccountId(raw), 1),
             Withdrawal {
+                asset: minuend_types::COLLATERAL_ASSET,
                 amount: 1,
                 pending: true,
                 height: h0,
@@ -384,6 +392,7 @@ fn prune_still_bounds_memory() {
         st.withdrawals.insert(
             (AccountId(raw), i),
             Withdrawal {
+                asset: minuend_types::COLLATERAL_ASSET,
                 amount: 1,
                 pending: true,
                 height: h0 + i,
@@ -413,7 +422,7 @@ fn restart_midstream_recovered_via_validate_against_no_double_apply() {
 
     let alice = acct_of(&sk(1));
     // Seed collateral directly (test harness); keeps the batch free of
-    // Deposit/GovDeposit ops, whose evidence checks are gap-9 territory.
+    // AssetDeposit ops, whose evidence checks are gap-9 territory.
     eng.state
         .accounts
         .entry(alice)
@@ -482,7 +491,7 @@ fn failed_validate_against_does_not_persist_gov_nonce() {
     eng.state.height = 50;
 
     let alice = acct_of(&sk(1));
-    eng.state.perp_balances.insert(alice, 1_000);
+    eng.state.set_perp_balance(alice, 1_000);
     eng.state.perp_supply = 1_000;
     let prev = eng.state.clone();
 
@@ -497,29 +506,69 @@ fn failed_validate_against_does_not_persist_gov_nonce() {
     eng.ingest(w).unwrap();
     let mut batch = minuend_settle::Batch::from_applied(&prev, &mut eng, &[wid]).unwrap();
     // Producer committed: its own watermark carries nonce 5.
-    assert_eq!(eng.state.seen_gov_nonces.get(&alice).copied(), Some(5));
+    assert_eq!(eng.state.withdraw_nonces.get(&alice).copied(), Some(5));
 
     // Corrupt the checkpoint so validation fails AFTER replaying the batch.
-    batch.checkpoint.fills_hash = [0xAA; 32];
+    batch.checkpoint.state_root = [0xAA; 32];
     let err = batch
         .validate_against(prev.state_root(), &mut validator)
         .unwrap_err();
-    assert!(matches!(err, SettleError::FillsMismatch), "got {err:?}");
+    assert!(matches!(err, SettleError::RootMismatch), "got {err:?}");
 
     // #14: validation ran on a scratch clone — the failed replay must not
     // advance the CALLER's watermark (the pre-#14 behavior mutated it).
     assert_eq!(
-        validator.state.seen_gov_nonces.get(&alice).copied(),
+        validator.state.withdraw_nonces.get(&alice).copied(),
         None,
         "failed validation must leave the caller's watermark untouched"
     );
     // ...and restart rebuilds from snapshot + journal: nonce 5 stays GONE.
     let eng3 = Engine::load_or_genesis(&validator_dir).unwrap();
     assert_eq!(
-        eng3.state.seen_gov_nonces.get(&alice).copied(),
+        eng3.state.withdraw_nonces.get(&alice).copied(),
         None,
         "failed validation must not burn the nonce on the validator node"
     );
     let _ = std::fs::remove_dir_all(&producer_dir);
     let _ = std::fs::remove_dir_all(&validator_dir);
+}
+
+#[test]
+fn versioned_recovery_preserves_legacy_and_never_falls_back_to_it() {
+    use minuend_exec::runtime::{Recovery, Runtime};
+    let root = temp_store("explicit-route");
+    let pinned = Recovery::SignedUsdcV2 {
+        height: 0,
+        commitment: "untrusted",
+    };
+    assert!(Engine::open_versioned(&root, pinned).is_err());
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+    let Runtime::Legacy(mut legacy) = Engine::open_versioned(&root, Recovery::LegacyObyte).unwrap()
+    else {
+        panic!("wrong ledger")
+    };
+    commit_step(&mut legacy, 1);
+    let expected = legacy.state.state_root();
+    let path = legacy.flush_snapshot().unwrap().unwrap();
+    let original = std::fs::read(&path).unwrap();
+    assert!(Engine::open_versioned(
+        &root,
+        Recovery::SignedUsdcV2 {
+            height: 1,
+            commitment: "invalid"
+        }
+    )
+    .is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    assert_eq!(
+        Engine::load_or_genesis(&root).unwrap().state.state_root(),
+        expected
+    );
+    let separate = temp_store("refuse-fallback");
+    std::fs::create_dir_all(separate.join("usdc-v2/signed")).unwrap();
+    assert!(Engine::load_or_genesis(&separate).is_err());
+    assert!(Engine::load_or_genesis(&separate.join("usdc-v2/signed")).is_err());
+    assert!(stored(&separate).flush_snapshot().is_err());
+    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(separate).unwrap();
 }

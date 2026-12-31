@@ -13,7 +13,8 @@
 // the dispute/vault sources BEFORE Network.create — a single network start.
 //
 // Scenarios:
-//  1.  bind dispute + fill → rollup dispute_aa/_fill set; double bind bounces
+//  1.  bind dispute → rollup dispute_aa set; double bind and the unbound
+//      second dispute slot (set_dispute2) bounce
 //  2.  pool gate: no pool → 'need pool'; {pool:1} funds standing pool
 //  3.  combined submit height 1 (10000 fee) → last_submitted=1; resubmit 'bad submit'
 //  4.  {lock:1} / {challenge:1} have NO cases → auto-bounce, nothing frozen
@@ -23,12 +24,16 @@
 //  7. dishonest post collateral → verdict fires: frozen=2, last_submitted
 //      rolls back, slash_reward_ 500000000000 claimable, pool slashed 5e11
 //  8. honest deposit → 'no fraud', height stays live
-//  9-13. fill_math/ghost/skip predicates on h3 chain (unit-bound via
-//      units_proof; a fake unit hex bounces 'bad unit')
+//  9-10. finalize h2, submit h3 (fill_math/ghost/skip predicates and the
+//      fill dispute AA were removed in the unified-account refactor)
 //  14. two-package (gzip) height deposit fraud → frozen=3
 //  15. re-submit + finalize after fraud works
 //  16. pipeline h4+h5 with no inter-finalize, then finalize in order
 //  17. pool claim: 'pool busy' while live, full claim when idle
+//  ... (18-34 inline below)
+//  35-40. deposit/withdraw on an 18-digit row: exact string math (honest
+//      +1/-1 bounce, off-by-one and a W left behind are verdicts, a
+//      27-digit amount is 'out of range')
 
 // Windows: aa-testkit's runChild replaces the child env wholesale and never
 // sets APPDATA, which ocore's desktop_app reads on win32 — the genesis node
@@ -55,7 +60,7 @@ const { Network } = Testkit({
 const objectHash = require("ocore/object_hash.js");
 const parseOjson = require("ocore/formula/parse_ojson").parse;
 
-const PERP_ASSET = "base"; // devnet: no issued asset; deposit_perp branch keyed by data, not asset
+const PERP_ASSET = "base"; // devnet: no issued asset; the vault refuses asset 1 when it maps to base
 
 function sha256Hex(s) {
   return crypto.createHash("sha256").update(s, "utf8").digest("hex");
@@ -87,17 +92,16 @@ function writeResolved(file, subs, out) {
 }
 
 // Precompute the rollup address from its definition (no placeholders).
-// #13: the rollup hardcodes both dispute addresses (anti-hijack), so they
-// hash FIRST. Dispute/fill carry no rollup address in their definitions —
+// #13: the rollup hardcodes the dispute address (anti-hijack), so it
+// hashes FIRST. The dispute AA carries no rollup address in its definition —
 // binds and challenges pass it in trigger data — which is what breaks the
 // chash cycle (each address would otherwise be a hash input of the other).
 const DISPUTE_SRC = writeResolved("minuend_dispute.aa", {}, ".e2e_dispute.aa");
-const FILL_SRC = writeResolved("minuend_dispute_fill.aa", {}, ".e2e_fill.aa");
 const DISPUTE_ADDR = chashOf(fs.readFileSync(DISPUTE_SRC, "utf8"));
-const FILL_ADDR = chashOf(fs.readFileSync(FILL_SRC, "utf8"));
 const ROLLUP_SRC = writeResolved("minuend_rollup.aa", {
   DISPUTE_AA_HERE: DISPUTE_ADDR,
-  DISPUTE_FILL_AA_HERE: FILL_ADDR,
+  // Second dispute slot: unbound (invalid all-zero address, no signer).
+  DISPUTE2_AA_HERE: "00000000000000000000000000000000",
 }, ".e2e_rollup.aa");
 const ROLLUP_ADDR = chashOf(fs.readFileSync(ROLLUP_SRC, "utf8"));
 const VAULT_SRC = writeResolved("minuend_vault.aa", { ROLLUP_AA_HERE: ROLLUP_ADDR, PERP_ASSET_ID_HERE: PERP_ASSET }, ".e2e_vault.aa");
@@ -156,32 +160,27 @@ function bounceDetail(res) {
 
 // Genesis witness tree: the height-1 submit commits WIT_ROOT, so every
 // k==0 predicate (pre_wit == wit_root_1) proves leaves against this tree.
-// Deposit scenario uses DEP_ACCT (old account, pre col 1000000); fill
-// scenarios use FILL_TAKER (flat) + META1. All proofs below are real
+// Deposit scenario uses DEP_ACCT (old account, pre col 1000000); the h3
+// filler tree uses FILL_TAKER (flat) + META1. All proofs below are real
 // merkle.getMerkleProof paths — no dummy self-proofs.
 const DEP_ACCT = "a".repeat(64);
-const DEP_PRE = `acct:${DEP_ACCT}:1000000:0:0`;
+const DEP_PRE = `bal:${DEP_ACCT}:0:1000000:0`;
 const FILL_TAKER = "b".repeat(64);
-const FILL_TAKER_PRE = `acct:${FILL_TAKER}:0:0:0`;
+const FILL_TAKER_PRE = `bal:${FILL_TAKER}:0:0:0`;
 const META1 = `meta:1:1:1000:500:5:100:0:100:0:0`;
 const META2 = `meta:2:1:1000:500:5:100:0:100:0:0`;
-const POS2 = `pos:${FILL_TAKER}:2:50000000:90000000:0:0`;
+const POS2 = `pos:${FILL_TAKER}:2:50000000:90000000`;
 const GENESIS_LEAVES = [DEP_PRE, FILL_TAKER_PRE, META1, META2, POS2].sort();
 const WIT_ROOT = merkle.getMerkleRoot(GENESIS_LEAVES);
 const GEN_WIT_COUNT = GENESIS_LEAVES.length;
 // ocore canonical JSON bans empty arrays: a single-leaf merkle proof has
 // `"siblings":[]` and the whole trigger is uncomposable. Pad every proof
 // array to >= 2 leaves so every proof carries >= 1 sibling. 'pad:' sorts
-// after all leaf domains (acct/f/meta/ord), keeping after-max geometry.
+// after all leaf domains (acct/meta/pos), keeping after-max geometry.
 function pad2(arr, tag) {
   if (arr.length >= 2) return arr;
   return arr.concat([`pad:${tag}:${"z".repeat(16)}`]);
 }
-// fills_root tree (mirrors Rust fills_root_elements): the raw fills plus
-// one trailing length sentinel `n:{len}` — the trailing fill's right
-// neighbor. The sentinel also guarantees >= 2 leaves, so fills proofs
-// always carry >= 1 sibling (canonical JSON bans empty sibling arrays).
-const fillsTree = (a) => a.concat("n:" + a.length);
 function b6444(seed) {
   const h = crypto.createHash("sha256").update(seed, "utf8").digest("base64");
   return h; // exactly 44 chars
@@ -191,7 +190,6 @@ const TRACE_ROOT = b6444("trace-root");
 const UNITS_ROOT = b6444("units-root");
 const UNITS_SET_ROOT = b6444("units-set-root");
 const OPS_ROOT = b6444("ops-root");
-const FILLS_ROOT = b6444("fills-root");
 const COUNTS_ROOT = b6444("counts-root");
 const STATE_ROOT = sha256Hex("state-1");
 const PREV_ROOT = sha256Hex("genesis");
@@ -213,11 +211,9 @@ function submitData(height, stateRoot, prev) {
     units_root: UNITS_ROOT,
     units_set_root: UNITS_SET_ROOT,
     ops_root: OPS_ROOT,
-    fills_root: FILLS_ROOT,
     counts_root: COUNTS_ROOT,
     unit_count: 1,
     wit_count: GEN_WIT_COUNT,
-    fill_count: 0,
   };
 }
 // Single-package inline DA: full header scalars + frames_blob (gzip of the
@@ -236,8 +232,6 @@ function headerFromSubmit(sd, frameOp) {
     aa_shard_roots: Array(16).fill(sha256Hex("shard")),
     last_unit: sha256Hex("last"),
     seq: sd.height,
-    fill_count: sd.fill_count || 0,
-    fills_hash: sha256Hex("fills"),
     assertion_version: sd.assertion_version || 1,
     wit_root: sd.wit_root,
     trace_root: sd.trace_root,
@@ -246,7 +240,6 @@ function headerFromSubmit(sd, frameOp) {
     unit_count: sd.unit_count,
     wit_count: sd.wit_count,
     ops_root: sd.ops_root,
-    fills_root: sd.fills_root,
     counts_root: sd.counts_root,
     frames_blob: blob,
     data_root: crypto.createHash("sha256").update(raw).digest("hex"),
@@ -288,12 +281,10 @@ async function sendCombinedSubmit(wallet, height, stateRoot, prev) {
 async function main() {
   console.log("rollup address (precomputed):", ROLLUP_ADDR);
   console.log("dispute address (precomputed):", DISPUTE_ADDR);
-  console.log("fill address (precomputed):", FILL_ADDR);
 
   network = await Network.create()
     .with.agent({ rollup: ROLLUP_SRC })
     .with.agent({ dispute: DISPUTE_SRC })
-    .with.agent({ fill: FILL_SRC })
     .with.agent({ vault: VAULT_SRC })
     .with.wallet({ operator: 2e14 })
     .with.wallet({ challenger: 1e13 })
@@ -301,22 +292,20 @@ async function main() {
   const { operator, challenger } = network.wallet;
   const rollup = network.agent.rollup;
   const dispute = network.agent.dispute;
-  const fill = network.agent.fill;
   const vault = network.agent.vault;
   if (rollup !== ROLLUP_ADDR) throw new Error(`rollup address mismatch: ${rollup} != ${ROLLUP_ADDR}`);
-  console.log("network up:", { rollup, dispute, fill, vault });
+  console.log("network up:", { rollup, dispute, vault });
 
-  // ---- 1. bind dispute + fill ------------------------------------------------
+  // ---- 1. bind dispute ------------------------------------------------------
   await trigger(operator, dispute, { bind: 1, rollup: ROLLUP_ADDR }, 20000);
-  await trigger(operator, fill, { bind_fill: 1, rollup: ROLLUP_ADDR }, 20000);
   let st = await vars(rollup);
   if (String(st.dispute_aa) !== dispute) throw new Error("dispute_aa not set: " + JSON.stringify(st.dispute_aa));
-  if (String(st.dispute_fill_aa) !== fill) throw new Error("dispute_fill_aa not set: " + JSON.stringify(st.dispute_fill_aa));
-  console.log("1. bind ok — dispute_aa + dispute_fill_aa set");
+  if (st.dispute2_aa) throw new Error("second dispute slot must stay unbound: " + JSON.stringify(st.dispute2_aa));
+  console.log("1. bind ok — dispute_aa set, dispute2_aa unbound");
   // #13: a foreign sender (wallet or any other AA) cannot set_dispute —
   // the rollup only accepts the two addresses hardcoded into its def.
   await triggerBounce(operator, rollup, { set_dispute: 1 }, 20000, "not authorized");
-  await triggerBounce(operator, rollup, { set_dispute_fill: 1 }, 20000, "not authorized");
+  await triggerBounce(operator, rollup, { set_dispute2: 1 }, 20000, "not authorized");
   // A second bind succeeds on the dispute AA (it just re-forwards), but the
   // rollup bounces the secondary 'not authorized' verdict — dispute_aa var
   // must be unchanged afterwards.
@@ -367,9 +356,9 @@ async function main() {
   // All proofs are real merkle.getMerkleProof paths. post_wit commits a
   // single-leaf post tree [postLeaf]; pre leaves prove in GENESIS_LEAVES.
   const acct = DEP_ACCT;
-  const opD = "d:" + acct + ":100000";
+  const opD = "d:" + acct + ":0:100000";
   const preLeaf = DEP_PRE;
-  const postLeaf = `acct:${acct}:1100000:0:0`;
+  const postLeaf = `bal:${acct}:0:1100000:0`;
   const OPS1 = pad2([opD], "ops1");
   const POST1 = pad2([postLeaf], "post1");
   const POST_WIT1 = merkle.getMerkleRoot(POST1);
@@ -381,13 +370,12 @@ async function main() {
   // same live height bounces 'height taken' and the AA keeps the ORIGINAL
   // committed roots, so every predicate would stale-root. Pattern: submit →
   // prove fraud (frozen=2, height reopens) → next scenario re-submits.
-  async function submitH2(opsRoot, traceRoot, unitsSetRoot, fillsRoot, witRoot, witCount) {
+  async function submitH2(opsRoot, traceRoot, unitsSetRoot, witRoot, witCount) {
     const sd = submitData(2, STATE_ROOT, STATE_ROOT);
     sd.ops_root = opsRoot;
     sd.trace_root = traceRoot;
     sd.units_root = UNITS_SET_ROOT;
     sd.units_set_root = unitsSetRoot;
-    sd.fills_root = fillsRoot;
     sd.unit_count = 1;
     sd.wit_root = witRoot || WIT_ROOT;
     sd.wit_count = witCount || GEN_WIT_COUNT;
@@ -405,16 +393,15 @@ async function main() {
     if (res && res.response && res.response.bounced)
       throw new Error("h2 submit bounced: " + bounceDetail(res));
   }
-  // H3 pre-tree (genesis leaves + two live orders) is hoisted here because
+  // H3 pre-tree (genesis leaves + one padding account) is hoisted here because
   // scenario 8's honest h2 submit must ALREADY commit it as wit_root_2:
   // every h3 k=0 predicate anchors pre_wit on wit_root_2.
-  const MAKER_ORD = `ord:${"d".repeat(64)}:1:1:100000000:7:5:${"c".repeat(64)}:0:0`;
-  const BETTER_ORD = `ord:${"e".repeat(63)}f:1:1:90000000:6:9:${"c".repeat(64)}:0:0`;
-  const H3_PRE = [DEP_PRE, FILL_TAKER_PRE, META1, META2, POS2, MAKER_ORD, BETTER_ORD].sort();
+  const PAD_ACCT = `bal:${"c".repeat(64)}:0:5:0`;
+  const H3_PRE = [DEP_PRE, FILL_TAKER_PRE, META1, META2, POS2, PAD_ACCT].sort();
   const H3_PRE_WIT = merkle.getMerkleRoot(H3_PRE);
   const H3_PRE_IDX = {};
   H3_PRE.forEach((l, i) => { H3_PRE_IDX[l] = i; });
-  // h3 commits ONE real unit: fill predicates bind $F[1] to units_root via
+  // h3 commits ONE real unit: predicates bind a unit to units_root via
   // units_proof (index == k), so the committed root must be a genuine
   // merkle root over a unit-hex array, not a seed hash.
   const H3_UNIT_HEX = sha256Hex("h3-unit");
@@ -438,18 +425,17 @@ async function main() {
   // ---- 6. omit: force empty hole (#23) → 'no fraud', height stays live ----
   // The LIAR trace commits here once: scenario 6 cannot freeze, and 7 must
   // not re-submit the same live height ('height taken').
-  const LIAR_POST1 = pad2([`acct:${acct}:1000000:0:0`], "liar1");
+  const LIAR_POST1 = pad2([`bal:${acct}:0:1000000:0`], "liar1");
   const LIAR_WIT1 = merkle.getMerkleRoot(LIAR_POST1);
   const LIAR_TRACE1 = pad2([LIAR_WIT1], "liartrace1");
   const LIAR_TRACE_ROOT1 = merkle.getMerkleRoot(LIAR_TRACE1);
-  await submitH2(OPS_ROOT1, LIAR_TRACE_ROOT1, SET_ROOT1, FILLS_ROOT);
+  await submitH2(OPS_ROOT1, LIAR_TRACE_ROOT1, SET_ROOT1);
   const omitProof = {
     rollup: ROLLUP_ADDR,
     trace_root: LIAR_TRACE_ROOT1,
     ops_root: OPS_ROOT1,
     units_root: UNITS_SET_ROOT,
     units_set_root: SET_ROOT1,
-    fills_root: FILLS_ROOT,
     unit_id: forcedOmit,
     left: otherId,
     left_proof: merkle.getMerkleProof(SET1, 0),
@@ -471,7 +457,6 @@ async function main() {
     ops_root: OPS_ROOT1,
     units_root: UNITS_SET_ROOT,
     units_set_root: SET_ROOT1,
-    fills_root: FILLS_ROOT,
     pre_wit: WIT_ROOT,
     post_wit: LIAR_WIT1,
     post_proof: merkle.getMerkleProof(LIAR_TRACE1, 0),
@@ -490,7 +475,6 @@ async function main() {
     sd.trace_root = LIAR_TRACE_ROOT1;
     sd.units_root = UNITS_SET_ROOT;
     sd.units_set_root = SET_ROOT1;
-    sd.fills_root = FILLS_ROOT;
     sd.wit_root = WIT_ROOT;
     sd.wit_count = GEN_WIT_COUNT;
     const header = headerFromSubmit(sd);
@@ -522,7 +506,7 @@ async function main() {
   // ---- 8. honest deposit → 'no fraud' (height stays live) ------------------
   // This assertion ALSO commits wit_root_2 = H3_PRE_WIT: every h3 k=0
   // predicate anchors pre_wit on it.
-  await submitH2(OPS_ROOT1, TRACE_ROOT1, SET_ROOT1, FILLS_ROOT, H3_PRE_WIT, H3_PRE.length);
+  await submitH2(OPS_ROOT1, TRACE_ROOT1, SET_ROOT1, H3_PRE_WIT, H3_PRE.length);
   const honestProof = {
     rollup: ROLLUP_ADDR,
     k: 0,
@@ -532,7 +516,6 @@ async function main() {
     ops_root: OPS_ROOT1,
     units_root: UNITS_SET_ROOT,
     units_set_root: SET_ROOT1,
-    fills_root: FILLS_ROOT,
     pre_wit: WIT_ROOT, // k=0, h=2 -> wit_root_1 (genesis tree)
     post_wit: POST_WIT1,
     post_proof: merkle.getMerkleProof(TRACE1, 0),
@@ -551,24 +534,16 @@ async function main() {
   await trigger(operator, rollup, { finalize: 1, height: 2 }, 20000);
   st = await vars(rollup);
   // ---- 10. submit h3 committing the honest post tree (taker col -500) ----
-  // exp = -500 (flat pre col 0, 5 bps fee on the 1e6 notional): a negative
-  // expected post is exactly the claw-bail shape — a committed lie at this
-  // shape is deliberately unchallengeable (an honest loser can stay
-  // negative when the winner cannot pay the claw); verdict coverage for
-  // provable lies moved to 19a (isolated) and 19b (cross, empty range).
+  // h3 commits the H3_PRE wit tree; scenario 14 (h4, k=0) anchors its
+  // pre_wit on it.
   const takerH = FILL_TAKER;
-  const fillStr = `f:${H3_UNIT_HEX}:0:${takerH}:${"c".repeat(64)}:${"d".repeat(64)}:${"e".repeat(64)}:1:100000000:100000000:9:0:0:0`;
-  const FILLS1 = [fillStr];
-  const FILLS1_TREE = fillsTree(FILLS1);
-  const FILLS_ROOT1 = merkle.getMerkleRoot(FILLS1_TREE);
-  // h3 heights commit a PLACE op at k (cross): the fill_math taker leg
-  // proves the unit op is this fill's own p: Place and reads its isolated
-  // flag; deposit heights (h2) keep OPS_ROOT1's d: op.
-  const FILL_OP = `p:${takerH}:1:0:100000000:100000000:0:0:0`;
-  const OPS3 = pad2([FILL_OP], "ops3");
+  // h3 commits a non-financial op at k (x:); deposit heights (h2) keep
+  // OPS_ROOT1's d: op.
+  const H3_OP = `x:${H3_UNIT_HEX}`;
+  const OPS3 = pad2([H3_OP], "ops3");
   const OPS3_ROOT = merkle.getMerkleRoot(OPS3);
   const OPS3_PROOF = merkle.getMerkleProof(OPS3, 0);
-  const POST_H = [`acct:${takerH}:-500:0:0`, META1, `pos:${takerH}:1:100000000:100000000:0:0`].sort();
+  const POST_H = [`bal:${takerH}:0:-500:0`, META1, `pos:${takerH}:1:100000000:100000000`].sort();
   const POST_H_WIT = merkle.getMerkleRoot(POST_H);
   const TRACE_H = pad2([POST_H_WIT], "traceh");
   const TRACE_H_ROOT = merkle.getMerkleRoot(TRACE_H);
@@ -576,10 +551,8 @@ async function main() {
   sd3.wit_root = H3_PRE_WIT;
   sd3.wit_count = H3_PRE.length;
   sd3.trace_root = TRACE_H_ROOT;
-  sd3.fills_root = FILLS_ROOT1;
   sd3.ops_root = OPS3_ROOT;
   sd3.units_root = UNITS3_ROOT;
-  sd3.fill_count = 1;
   {
     const h3data = { chain_id: "minuend-v2", height: 3 };
     const r = await operator.sendMulti({
@@ -599,212 +572,17 @@ async function main() {
       throw new Error("h3 submit bounced: " + bounceDetail(res));
   }
 
-  // ---- 11. fill_math honest cross (bail: exp < 0) ------------------------
-  // price=1e8 qty=1e8 -> notional 1e6, fee 5bps=500 -> exp col -500.
-  // The committed leaves are honest AND the shape is the claw-bail one:
-  // the AA bounces 'no fraud' before any identity comparison (an honest
-  // loser can remain negative when the winner cannot pay the claw —
-  // minuend-state::claw_cannot_cover_leaves_both_negative).
-  const fillBase = {
-    rollup: ROLLUP_ADDR,
-    k: 0,
-    trace_root: TRACE_H_ROOT,
-    fills_root: FILLS_ROOT1,
-    ops_root: OPS3_ROOT,
-    units_root: UNITS3_ROOT,
-    units_proof: UNITS3_PROOF,
-    fill: fillStr,
-    fill_proof: merkle.getMerkleProof(FILLS1_TREE, 0),
-    op: FILL_OP,
-    ops_proof: OPS3_PROOF,
-    right: FILLS1_TREE[1],
-    right_proof: merkle.getMerkleProof(FILLS1_TREE, 1),
-    pre_wit: H3_PRE_WIT,
-    post_wit: POST_H_WIT,
-    post_proof: merkle.getMerkleProof(TRACE_H, 0),
-    pre_acct: FILL_TAKER_PRE,
-    pre_acct_proof: merkle.getMerkleProof(H3_PRE, H3_PRE_IDX[FILL_TAKER_PRE]),
-    post_acct: `acct:${takerH}:-500:0:0`, // engine identity: 0 - 500 fee
-    post_acct_proof: merkle.getMerkleProof(POST_H, POST_H.indexOf(`acct:${takerH}:-500:0:0`)),
-    post_pos: `pos:${takerH}:1:100000000:100000000:0:0`,
-    post_pos_proof: merkle.getMerkleProof(POST_H, POST_H.indexOf(`pos:${takerH}:1:100000000:100000000:0:0`)),
-    pre_meta: META1,
-    pre_meta_proof: merkle.getMerkleProof(H3_PRE, H3_PRE_IDX[META1]),
-    pos_absent: true,
-    // Claimed-absent pre pos (market 1): prefix-range neighbors over H3_PRE —
-    // BETTER_ORD < pos:{taker}:1: < POS2(market 2)? No: ord < pos always
-    // ('o'<'p'), and the pos range sits between BETTER_ORD and POS2.
-    pleft: BETTER_ORD,
-    pleft_proof: merkle.getMerkleProof(H3_PRE, H3_PRE_IDX[BETTER_ORD]),
-    pright: POS2,
-    pright_proof: merkle.getMerkleProof(H3_PRE, H3_PRE_IDX[POS2]),
-    who: "taker",
-  };
-  await triggerBounce(challenger, fill, Object.assign({ pred: "fill_math", height: 3 }, fillBase), 20000, "no fraud");
-  st = await vars(rollup);
-  if (Number(st.frozen_3 || 0) !== 0) throw new Error("honest fill_math froze h3!");
-  console.log("11. fill_math (exp<0) bounced 'no fraud' — height live");
-
-  async function submitH3(traceRoot, fillsRoot) {
-    const s = submitData(3, STATE_ROOT, STATE_ROOT);
-    s.wit_root = H3_PRE_WIT;
-    s.wit_count = H3_PRE.length;
-    s.trace_root = traceRoot;
-    s.fills_root = fillsRoot;
-    s.ops_root = OPS3_ROOT;
-    s.units_root = UNITS3_ROOT;
-    s.fill_count = 1;
-    const h3header = headerFromSubmit(s);
-    const r = await operator.sendMulti({
-      messages: [
-        tempDataMsg(h3header),
-        { app: "data", payload: s },
-      ],
-      base_outputs: [{ address: rollup, amount: SUBMIT_FEE }],
-    });
-    if (r.error) throw new Error("h3 submit failed: " + r.error);
-    await network.witnessUntilStable(r.unit);
-    const res = await network.getAaResponseToUnit(r.unit).catch(() => null);
-    if (res && res.response && res.response.bounced)
-      throw new Error("h3 submit bounced: " + bounceDetail(res));
-  }
-  // k=1 two-unit submit: unit 0 is a padding unit (its trace entry carries
-  // the pre tree), unit 1 is the challenged unit. Lets batch C+D scenarios
-  // run on fresh heights past the h3 window: k=1 predicates anchor pre_wit
-  const K1_PAD_HEX = sha256Hex("k1-pad-unit-2"); // sorts AFTER H3_UNIT_HEX: the challenged unit sits at index 1 == k
-  const K1_UNITS = [K1_PAD_HEX, H3_UNIT_HEX].sort();
-  const K1_UNITS_ROOT = merkle.getMerkleRoot(K1_UNITS);
-  const K1_UNITS_PROOF = merkle.getMerkleProof(K1_UNITS, K1_UNITS.indexOf(H3_UNIT_HEX));
-  async function submitK1(hh, preWit, postWit, fillsRoot, opsRoot) {
-    const trace = [preWit, postWit];
-    const traceRoot = merkle.getMerkleRoot(trace);
-    const s = submitData(hh, STATE_ROOT, STATE_ROOT);
-    s.wit_root = preWit;
-    s.wit_count = 2;
-    s.trace_root = traceRoot;
-    s.fills_root = fillsRoot;
-    s.ops_root = opsRoot;
-    s.units_root = K1_UNITS_ROOT;
-    s.unit_count = 2;
-    s.fill_count = 1;
-    const header = headerFromSubmit(s);
-    const r = await operator.sendMulti({
-      messages: [tempDataMsg(header), { app: "data", payload: s }],
-      base_outputs: [{ address: rollup, amount: SUBMIT_FEE }],
-    });
-    if (r.error) throw new Error(`h${hh} k1 submit failed: ` + r.error);
-    await network.witnessUntilStable(r.unit);
-    const res = await network.getAaResponseToUnit(r.unit).catch(() => null);
-    if (res && res.response && res.response.bounced)
-      throw new Error(`h${hh} k1 submit bounced: ` + bounceDetail(res));
-    return { trace, traceRoot };
-  }
-  // ---- 12. ghost: maker order absent → fraud -------------------------------
-  // maker id "e"*64 has no ord leaf in H3_PRE. Sorted H3_PRE runs
-  // ... MAKER_ORD(ord:d, idx4), BETTER_ORD(ord:eee..f, idx5), POS2(idx6):
-  // the whole ord:{e*64}: range sits between MAKER_ORD and BETTER_ORD.
-  const ghostOrd = `ord:${"e".repeat(64)}:1:1:100000000:9:3:${"c".repeat(64)}:0:0`;
-  const gSorted = H3_PRE;
-  const gMaker = gSorted.indexOf(MAKER_ORD);
-  const gBetter = gSorted.indexOf(BETTER_ORD);
-  if (gBetter !== gMaker + 1) throw new Error("ghost fixture not adjacent");
-  const ghostLo = `ord:${"e".repeat(64)}:`;
-  const ghostHi = `ord:${"e".repeat(64)};`;
-  if (!(gSorted[gMaker] < ghostLo && ghostHi <= gSorted[gBetter])) throw new Error("ghost fixture not straddling");
-  const ghostProof = {
-    rollup: ROLLUP_ADDR,
-    k: 0,
-    trace_root: TRACE_H_ROOT,
-    fills_root: FILLS_ROOT1,
-    ops_root: OPS3_ROOT,
-    units_root: UNITS3_ROOT,
-    units_proof: UNITS3_PROOF,
-    fill: fillStr,
-    fill_proof: merkle.getMerkleProof(FILLS1_TREE, 0),
-    pre_wit: H3_PRE_WIT,
-    maker_ord: ghostOrd,
-    left: gSorted[gMaker],
-    left_proof: merkle.getMerkleProof(gSorted, gMaker),
-    right: gSorted[gBetter],
-    right_proof: merkle.getMerkleProof(gSorted, gBetter),
-  };
-  await triggerVerdict(challenger, dispute, Object.assign({ pred: "ghost", height: 3 }, ghostProof), 20000, "ghost predicate");
-  st = await vars(rollup);
-  if (Number(st.frozen_3) !== 2) throw new Error("ghost fraud did not freeze height");
-  console.log("12. ghost (absent maker) → frozen=3");
-
-  // ---- 13. skip: better live order ignored → fraud -------------------------
-  const SKIP_TRACE4 = pad2([`skip-post-wit`], "skiptrace4");
-  const SKIP_TRACE4_ROOT = merkle.getMerkleRoot(SKIP_TRACE4);
-  const SKIP_FILLS = [`f:${H3_UNIT_HEX}:0:${FILL_TAKER}:${"c".repeat(64)}:${"d".repeat(64)}:${"d".repeat(64)}:1:100000000:50000000:7:0:0:0`];
-  const SKIP_FILLS_TREE = fillsTree(SKIP_FILLS);
-  const SKIP_FILLS_ROOT = merkle.getMerkleRoot(SKIP_FILLS_TREE);
-  // h3 was frozen by ghost: re-submit carrying the skip assertion's roots.
-  await submitH3(SKIP_TRACE4_ROOT, SKIP_FILLS_ROOT);
-  const skipProof = {
-    rollup: ROLLUP_ADDR,
-    k: 0,
-    trace_root: SKIP_TRACE4_ROOT,
-    fills_root: SKIP_FILLS_ROOT,
-    ops_root: OPS3_ROOT,
-    units_root: UNITS3_ROOT,
-    units_proof: UNITS3_PROOF,
-    fill: SKIP_FILLS[0],
-    fill_proof: merkle.getMerkleProof(SKIP_FILLS_TREE, 0),
-    // #37-9: single-fill completeness — the sole fill's right neighbor
-    // is the fills_root length sentinel.
-    right: SKIP_FILLS_TREE[1],
-    right_proof: merkle.getMerkleProof(SKIP_FILLS_TREE, 1),
-    pre_wit: H3_PRE_WIT,
-    maker_ord: MAKER_ORD,
-    maker_proof: merkle.getMerkleProof(H3_PRE, H3_PRE.indexOf(MAKER_ORD)),
-    better_ord: BETTER_ORD,
-    better_proof: merkle.getMerkleProof(H3_PRE, H3_PRE.indexOf(BETTER_ORD)),
-  };
-  await triggerVerdict(challenger, dispute, Object.assign({ pred: "skip", height: 3 }, skipProof), 20000, "skip predicate");
-  st = await vars(rollup);
-  if (Number(st.frozen_3) !== 2) throw new Error("skip fraud did not freeze height");
-  console.log("13. skip (better order ignored) → frozen=3");
-  // ---- 13a. fill with a FAKE unit hex → 'bad unit', no verdict (#1) -------
-  // NEG_FILL's unit hex is u*64, not the h3 unit committed in units_root:
-  // units_proof cannot verify it, so the predicate must bounce before any
-  // math. This is the exact class the old AA let through to a verdict.
-  const NEG_FILL = `f:${"u".repeat(64)}:0:${takerH}:${"c".repeat(64)}:${"d".repeat(64)}:${"e".repeat(64)}:1:-100000000:100000000:9:0:0:0`;
-  const NEG_FILLS = [NEG_FILL];
-  const NEG_FILLS_TREE = fillsTree(NEG_FILLS);
-  const NEG_FILLS_ROOT = merkle.getMerkleRoot(NEG_FILLS_TREE);
-  const NEG_POST_LIAR = [`acct:${takerH}:-499:0:0`, META1, `pos:${takerH}:1:100000000:-100000000:0:0`].sort();
-  const NEG_POST_LIAR_WIT = merkle.getMerkleRoot(NEG_POST_LIAR);
-  const NEG_TRACE = pad2([NEG_POST_LIAR_WIT], "negtrace");
-  const NEG_TRACE_ROOT = merkle.getMerkleRoot(NEG_TRACE);
-  await submitH3(NEG_TRACE_ROOT, NEG_FILLS_ROOT);
-  const negBase = Object.assign({}, fillBase, {
-    trace_root: NEG_TRACE_ROOT,
-    fills_root: NEG_FILLS_ROOT,
-    fill: NEG_FILL,
-    fill_proof: merkle.getMerkleProof(NEG_FILLS_TREE, 0),
-    right: NEG_FILLS_TREE[1],
-    right_proof: merkle.getMerkleProof(NEG_FILLS_TREE, 1),
-    post_wit: NEG_POST_LIAR_WIT,
-    post_proof: merkle.getMerkleProof(NEG_TRACE, 0),
-    post_acct: `acct:${takerH}:-499:0:0`,
-    post_acct_proof: merkle.getMerkleProof(NEG_POST_LIAR, NEG_POST_LIAR.indexOf(`acct:${takerH}:-499:0:0`)),
-    post_pos: `pos:${takerH}:1:100000000:-100000000:0:0`,
-    post_pos_proof: merkle.getMerkleProof(NEG_POST_LIAR, NEG_POST_LIAR.indexOf(`pos:${takerH}:1:100000000:-100000000:0:0`)),
-  });
-  await triggerBounce(challenger, fill, Object.assign({ pred: "fill_math", height: 3 }, negBase), 20000, "bad unit");
-  console.log("13a. fake unit hex bounced 'bad unit' — no verdict");
   // ---- 14. two-package height: deposit-fraud predicate fires, height fails --
-  // 13a's NEG submit left last_submitted=3 (a bounce rolls nothing back), so
-  // the two-package assertion goes to h4: prev=STATE_ROOT == state_root_3.
+  // Scenario 10 left last_submitted=3 (live), so the two-package assertion
+  // goes to h4: prev=STATE_ROOT == state_root_3.
   // Two 1-unit packages post first (JS join+base64, no helper binary), then
   // the da_unit header nails the real package hashes + data_root. The fraud
   // verdict proves the multi-package DA reveal feeds the same predicate path
   // as single-package inline.
-  const PKG_OP = "d:" + DEP_ACCT + ":100000";
+  const PKG_OP = "d:" + DEP_ACCT + ":0:100000";
   const PKG_OPS = pad2([PKG_OP], "pkgops");
   const PKG_OPS_ROOT = merkle.getMerkleRoot(PKG_OPS);
-  const PKG_POST = pad2([`acct:${DEP_ACCT}:1000000:0:0`], "pkgpost");
+  const PKG_POST = pad2([`bal:${DEP_ACCT}:0:1000000:0`], "pkgpost");
   const PKG_WIT = merkle.getMerkleRoot(PKG_POST);
   const PKG_TRACE = pad2([PKG_WIT], "pkgtrace");
   const PKG_TRACE_ROOT = merkle.getMerkleRoot(PKG_TRACE);
@@ -866,7 +644,6 @@ async function main() {
     ops_root: PKG_OPS_ROOT,
     units_root: UNITS_SET_ROOT,
     units_set_root: SET_ROOT1,
-    fills_root: FILLS_ROOT,
     pre_wit: H3_PRE_WIT,
     post_wit: PKG_WIT,
     post_proof: merkle.getMerkleProof(PKG_TRACE, 0),
@@ -882,8 +659,8 @@ async function main() {
   // ---- 15. re-submit + finalize after fraud works -------------------------
   await sendCombinedSubmit(operator, 4, STATE_ROOT, STATE_ROOT);
   await network.timetravel({ shift: "3600s" });
-  // Heights finalize in order: h3 (the NEG-submit height, never frauded
-  // away) first, then the re-submitted h4.
+  // Heights finalize in order: h3 (never frauded away) first, then the
+  // re-submitted h4.
   await trigger(operator, rollup, { finalize: 1, height: 3 }, 20000);
   await trigger(operator, rollup, { finalize: 1, height: 4 }, 20000);
   st = await vars(rollup);
@@ -928,198 +705,12 @@ async function main() {
   if (Number(st.last_submitted) !== 8) throw new Error("re-submit after pool top-up failed");
   console.log("18. depleted pool bounces 'need pool'; top-up reopens submit");
 
-  // ---- 19. PR 33 residuals: exact identity + sentinel right neighbor ----
-  // Fresh heights 9-11 (k=0, pre_wit anchored on wit_root_8 = WIT_ROOT):
-  //  19a. isolated taker open that escrowed margin, INFLATED post col
-  //       -> verdict (the old >= branch accepted any larger post);
-  //  19b. cross taker, post range proven empty, post col = exp + 1
-  //       -> verdict (exact empty-range identity);
-  //  19c. honest isolated open -> 'no fraud': single-fill completeness
-  //       rides the right neighbor, which for the sole fill is the
-  //       fills_root length sentinel `n:1`.
-  const isoUnit = sha256Hex("iso-unit");
-  const isoTOrd = "7".repeat(64);
-  const isoMOrd = "3".repeat(64);
-  const isoPos = `pos:${DEP_ACCT}:1:100000000:100000000:1:500000`;
-  // Engine identity for the isolated open: 1000000 (pre col) - 500000
-  // (margin escrowed at place, moved to the bucket, never returned to
-  // collateral) - 500 (5bps taker fee on the 1e6 notional) = 499500.
-  const isoFill = `f:${isoUnit}:0:${DEP_ACCT}:${"c".repeat(64)}:${isoTOrd}:${isoMOrd}:1:100000000:100000000:9:0:0:500000`;
-  const ISO_FILLS = [isoFill];
-  const ISO_FILLS_TREE = fillsTree(ISO_FILLS);
-  const ISO_FILLS_ROOT = merkle.getMerkleRoot(ISO_FILLS_TREE);
-  const isoOp = `p:${DEP_ACCT}:1:0:100000000:100000000:1:500000:0`;
-  const ISO_OPS = pad2([isoOp], "isoops");
-  const ISO_OPS_ROOT = merkle.getMerkleRoot(ISO_OPS);
-  const ISO_UNITS = pad2([isoUnit], "isounits");
-  const ISO_UNITS_ROOT = merkle.getMerkleRoot(ISO_UNITS);
-  const ISO_UNITS_PROOF = merkle.getMerkleProof(ISO_UNITS, 0);
-  const isoPostTree = (col) => [`acct:${DEP_ACCT}:${col}:0:0`, META1, isoPos].sort();
-  const ISO_POST = isoPostTree(499500);
-  const ISO_POST_WIT = merkle.getMerkleRoot(ISO_POST);
-  const ISO_TRACE = pad2([ISO_POST_WIT], "isotrace");
-  const ISO_TRACE_ROOT = merkle.getMerkleRoot(ISO_TRACE);
-  const ISO_LIAR = isoPostTree(499501);
-  const ISO_LIAR_WIT = merkle.getMerkleRoot(ISO_LIAR);
-  const ISO_LIAR_TRACE = pad2([ISO_LIAR_WIT], "isoliartrace");
-  const ISO_LIAR_TRACE_ROOT = merkle.getMerkleRoot(ISO_LIAR_TRACE);
-  // Isolated open payload: single-fill completeness rides the right
-  // neighbor — for this sole fill the fills_root length sentinel `n:1` —
-  // plus op + ord absence proofs over the post tree.
-  const isoFillPayload = (traceRoot, traceArr, postWit, postTree, col) => {
-    const acctLeaf = `acct:${DEP_ACCT}:${col}:0:0`;
-    return {
-      rollup: ROLLUP_ADDR,
-      k: 0,
-      trace_root: traceRoot,
-      fills_root: ISO_FILLS_ROOT,
-      ops_root: ISO_OPS_ROOT,
-      units_root: ISO_UNITS_ROOT,
-      units_proof: ISO_UNITS_PROOF,
-      fill: isoFill,
-      fill_proof: merkle.getMerkleProof(ISO_FILLS_TREE, 0),
-      right: ISO_FILLS_TREE[1],
-      right_proof: merkle.getMerkleProof(ISO_FILLS_TREE, 1),
-      op: isoOp,
-      ops_proof: merkle.getMerkleProof(ISO_OPS, 0),
-      pre_wit: WIT_ROOT,
-      post_wit: postWit,
-      post_proof: merkle.getMerkleProof(traceArr, 0),
-      pre_acct: DEP_PRE,
-      pre_acct_proof: merkle.getMerkleProof(GENESIS_LEAVES, GENESIS_LEAVES.indexOf(DEP_PRE)),
-      post_acct: acctLeaf,
-      post_acct_proof: merkle.getMerkleProof(postTree, postTree.indexOf(acctLeaf)),
-      post_pos: isoPos,
-      post_pos_proof: merkle.getMerkleProof(postTree, postTree.indexOf(isoPos)),
-      pre_meta: META1,
-      pre_meta_proof: merkle.getMerkleProof(GENESIS_LEAVES, GENESIS_LEAVES.indexOf(META1)),
-      pos_absent: true,
-      pleft: META2,
-      pleft_proof: merkle.getMerkleProof(GENESIS_LEAVES, GENESIS_LEAVES.indexOf(META2)),
-      pright: POS2,
-      pright_proof: merkle.getMerkleProof(GENESIS_LEAVES, GENESIS_LEAVES.indexOf(POS2)),
-      // Taker-ord absence: META1 < ord:7*64: < isoPos straddle post tree.
-      oleft: META1,
-      oleft_proof: merkle.getMerkleProof(postTree, postTree.indexOf(META1)),
-      oright: isoPos,
-      oright_proof: merkle.getMerkleProof(postTree, postTree.indexOf(isoPos)),
-      who: "taker",
-    };
-  };
-  // A fraud verdict rolls last_submitted back (h-1), so all three run as
-  // re-submits of height 9: liar → verdict, cross → verdict, honest →
-  // bounce (the only shape that leaves the height live).
-  async function submitIsoH(traceRoot, fillsRoot, opsRoot, witCount) {
-    const s = submitData(9, STATE_ROOT, STATE_ROOT);
-    s.wit_root = WIT_ROOT; // k=0 pre anchors on wit_root_8 (scenario 18)
-    s.wit_count = witCount;
-    s.trace_root = traceRoot;
-    s.fills_root = fillsRoot;
-    s.ops_root = opsRoot;
-    s.units_root = ISO_UNITS_ROOT;
-    s.fill_count = 1;
-    const hdr = headerFromSubmit(s);
-    const r = await operator.sendMulti({
-      messages: [tempDataMsg(hdr), { app: "data", payload: s }],
-      base_outputs: [{ address: rollup, amount: SUBMIT_FEE }],
-    });
-    if (r.error) throw new Error("h9 submit failed: " + r.error);
-    await network.witnessUntilStable(r.unit);
-    const res = await network.getAaResponseToUnit(r.unit).catch(() => null);
-    if (res && res.response && res.response.bounced)
-      throw new Error("h9 submit bounced: " + bounceDetail(res));
-  }
-  // 19a. LIAR isolated open: col 499501 (identity + 1) -> verdict.
-  await submitIsoH(ISO_LIAR_TRACE_ROOT, ISO_FILLS_ROOT, ISO_OPS_ROOT, 3);
-  await triggerVerdict(
-    challenger,
-    fill,
-    Object.assign(
-      { pred: "fill_math", height: 9 },
-      isoFillPayload(ISO_LIAR_TRACE_ROOT, ISO_LIAR_TRACE, ISO_LIAR_WIT, ISO_LIAR, 499501)
-    ),
-    20000,
-    "isolated exact-identity predicate"
-  );
+  // ---- 19. plain h9 submit (the fill_math exact-identity drills that used
+  // h9 were removed with the fill dispute AA) -----------------------------
+  await sendCombinedSubmit(operator, 9, STATE_ROOT, STATE_ROOT);
   st = await vars(rollup);
-  if (Number(st.frozen_9) !== 2) throw new Error("inflated isolated post col did not freeze h9");
-  console.log("19a. isolated escrow identity: inflated post col -> frozen=9");
-
-  // 19b. Cross taker, empty range, post col = exp + 1 -> verdict.
-  const crossFill = `f:${isoUnit}:0:${DEP_ACCT}:${"c".repeat(64)}:${"8".repeat(64)}:${isoMOrd}:1:100000000:100000000:9:0:0:0`;
-  const CROSS_FILLS = [crossFill];
-  const CROSS_FILLS_TREE = fillsTree(CROSS_FILLS);
-  const CROSS_FILLS_ROOT = merkle.getMerkleRoot(CROSS_FILLS_TREE);
-  const crossOp = `p:${DEP_ACCT}:1:0:100000000:100000000:0:0:0`;
-  const CROSS_OPS = pad2([crossOp], "crossops");
-  const CROSS_OPS_ROOT = merkle.getMerkleRoot(CROSS_OPS);
-  const CROSS_POST = [`acct:${DEP_ACCT}:999501:0:0`, META1].sort();
-  const CROSS_POST_WIT = merkle.getMerkleRoot(CROSS_POST);
-  const CROSS_TRACE = pad2([CROSS_POST_WIT], "crosstrace");
-  const CROSS_TRACE_ROOT = merkle.getMerkleRoot(CROSS_TRACE);
-  await submitIsoH(CROSS_TRACE_ROOT, CROSS_FILLS_ROOT, CROSS_OPS_ROOT, 2);
-  const crossPayload = {
-    rollup: ROLLUP_ADDR,
-    k: 0,
-    trace_root: CROSS_TRACE_ROOT,
-    fills_root: CROSS_FILLS_ROOT,
-    ops_root: CROSS_OPS_ROOT,
-    units_root: ISO_UNITS_ROOT,
-    units_proof: ISO_UNITS_PROOF,
-    fill: crossFill,
-    fill_proof: merkle.getMerkleProof(CROSS_FILLS_TREE, 0),
-    right: CROSS_FILLS_TREE[1],
-    right_proof: merkle.getMerkleProof(CROSS_FILLS_TREE, 1),
-    op: crossOp,
-    ops_proof: merkle.getMerkleProof(CROSS_OPS, 0),
-    pre_wit: WIT_ROOT,
-    post_wit: CROSS_POST_WIT,
-    post_proof: merkle.getMerkleProof(CROSS_TRACE, 0),
-    pre_acct: DEP_PRE,
-    pre_acct_proof: merkle.getMerkleProof(GENESIS_LEAVES, GENESIS_LEAVES.indexOf(DEP_PRE)),
-    post_acct: `acct:${DEP_ACCT}:999501:0:0`,
-    post_acct_proof: merkle.getMerkleProof(CROSS_POST, CROSS_POST.indexOf(`acct:${DEP_ACCT}:999501:0:0`)),
-    pre_meta: META1,
-    pre_meta_proof: merkle.getMerkleProof(GENESIS_LEAVES, GENESIS_LEAVES.indexOf(META1)),
-    pos_absent: true,
-    pleft: META2,
-    pleft_proof: merkle.getMerkleProof(GENESIS_LEAVES, GENESIS_LEAVES.indexOf(META2)),
-    pright: POS2,
-    pright_proof: merkle.getMerkleProof(GENESIS_LEAVES, GENESIS_LEAVES.indexOf(POS2)),
-    // Empty post range (final tree, k+1==n): only a left neighbor below.
-    eleft: META1,
-    eleft_proof: merkle.getMerkleProof(CROSS_POST, CROSS_POST.indexOf(META1)),
-    who: "taker",
-  };
-  await triggerVerdict(
-    challenger,
-    fill,
-    Object.assign({ pred: "fill_math", height: 9 }, crossPayload),
-    20000,
-    "cross exact-identity predicate"
-  );
-  st = await vars(rollup);
-  if (Number(st.frozen_9) !== 2) throw new Error("cross exp+1 empty-range col did not freeze h9");
-  console.log("19b. cross empty-range exact identity: exp+1 -> frozen=9");
-
-  // 19c. HONEST isolated open: same payload shape, matching post col —
-  // completeness rides the `n:1` sentinel right neighbor, then the exact
-  // identity bounces 'no fraud'.
-  await submitIsoH(ISO_TRACE_ROOT, ISO_FILLS_ROOT, ISO_OPS_ROOT, 3);
-  await triggerBounce(
-    challenger,
-    fill,
-    Object.assign(
-      { pred: "fill_math", height: 9 },
-      isoFillPayload(ISO_TRACE_ROOT, ISO_TRACE, ISO_POST_WIT, ISO_POST, 499500)
-    ),
-    20000,
-    "no fraud"
-  );
-  st = await vars(rollup);
-  if (Number(st.frozen_9 || 0) !== 0) throw new Error("honest isolated open froze h9!");
-  if (Number(st.last_submitted) !== 9) throw new Error("honest h9 re-submit did not land");
-  console.log("19c. honest isolated open bounced 'no fraud' via sentinel right neighbor");
+  if (Number(st.last_submitted) !== 9) throw new Error("h9 submit did not land");
+  console.log("19. h9 submitted");
 
   // ===== Batch B (#37): 4 aa_root binding / 6 slash debt cap / 7 ls pins //
   // ===== + pool drain / 11 vault balance formula + freshness lock       //
@@ -1146,16 +737,16 @@ async function main() {
 
   // ---- 21. slash debt is bounded by the ACTUALLY-seized pool (#37-6) ----
   // Verdict credit must be exactly min(5e11, pool-before-verdict):
-  //  21a. pool 49e12 → v(h11) seizes 5e11 (debt 5e11, pool 48.5e12);
+  //  21a. pool 50e12 → v(h11) seizes 5e11 (debt 5e11, pool 49.5e12);
   //  21b. drain-by-claim: resubmit h11 honestly (frozen branch), finalize
   //       8..11 so the chain turns idle, {claim:'pool'} drains to 0;
   //  21c. partial-seize needle: pool = 1.4e12; verdicts at h12/h13 seize
   //       5e11 each; verdict at h14 hits a 4e11 pool and must move the
   //       debt by EXACTLY 4e11 (pre-fix credited the fixed 5e11 — the
   //       delta 1e11 = the very overpayment that drained honest pools).
-  // Challenger debt baseline: 5 unclaimed earlier verdicts = 2.5e12.
-  let debt = 2.5e12;
-  let pool = 49e12;
+  // Challenger debt baseline: 1 unclaimed earlier verdict (scenario 14) = 5e11.
+  let debt = 5e11;
+  let pool = 50e12;
   async function oneFraud(hh, preDebt, prePool) {
     await submitLiarAt(hh);
     await triggerVerdict(
@@ -1199,7 +790,7 @@ async function main() {
     return [afterDebt, afterPool];
   }
 
-  [debt, pool] = await oneFraud(11, debt, 49e12);
+  [debt, pool] = await oneFraud(11, debt, 50e12);
   // 21b. resubmit h11 honestly, finalize 8..11, claim the pool to 0.
   await sendCombinedSubmit(operator, 11, STATE_ROOT, STATE_ROOT);
   st = await vars(rollup);
@@ -1226,7 +817,7 @@ async function main() {
   [debt, pool] = await oneVerdictOnly(12, debt, pool);
   [debt, pool] = await oneVerdictOnly(13, debt, pool);
   [debt, pool] = await oneVerdictOnly(14, debt, pool);
-  if (pool !== 0 || debt !== 3e12 + 5e11 + 5e11)
+  if (pool !== 0 || debt !== 1e12 + 5e11 + 5e11)
     throw new Error(`empty-pool debt wrong: pool=${pool} debt=${debt}`);
   console.log("21. empty-pool verdict credits zero; debt == cumulative seizure");
   // Close out: bank the challenger debt (== cumulative seizure).
@@ -1285,23 +876,24 @@ async function main() {
   console.log("22. failed top pins ls, blocks pool drain and forward submits; resubmit recovers");
   // Scenario 22 drained the pool to 0 — fund the floor for 24..32.
   await trigger(operator, rollup, { pool: 1 }, POOL_FUND_GROSS);
-  // ---- 24. honest GovDeposit batches never freeze (#37-5) -----------------
-  // D: moves PERP (col pinned): the pre-fix AA judged it by collateral
-  // math and verdict-froze the honest height. Post-fix the gov arm
-  // compares the PERP column and bounces 'no fraud'.
-  // Fixture: DEP_ACCT pre (col=1000000, perp=0) → post (col=1000000,
-  // perp=50000) with op D:{acct}:50000, committed at fresh h16.
+  // ---- 24. honest PERP deposits never freeze (#37-5) ----------------------
+  // d:{acct}:1:{amount} moves PERP = asset 1, a separate bal: row. DEP_ACCT has no asset-1
+  // row in the genesis tree, so the pre leg is a pre_absent proof: the
+  // row key `bal:{acct}:1:` sorts between the ADJACENT genesis members
+  // DEP_PRE (index 0) and FILL_TAKER_PRE (index 1).
+  // Fixture: no PERP row → post bal:{acct}:1:50000:0 with op
+  // d:{acct}:1:50000, committed at fresh h16.
   // LIAR first (verdict freezes h16), honest second (frozen-branch
   // resubmit, then 'no fraud'): a live height cannot be submitted twice.
   const govAcct = DEP_ACCT;
-  const govOp = "D:" + govAcct + ":50000";
+  const govOp = "d:" + govAcct + ":1:50000";
   const GOV_OPS = pad2([govOp], "govops");
   const GOV_OPS_ROOT = merkle.getMerkleRoot(GOV_OPS);
-  const GOV_POST = pad2([`acct:${govAcct}:1000000:50000:0`], "govpost");
+  const GOV_POST = pad2([`bal:${govAcct}:1:50000:0`], "govpost");
   const GOV_WIT = merkle.getMerkleRoot(GOV_POST);
   const GOV_TRACE = pad2([GOV_WIT], "govtrace");
   const GOV_TRACE_ROOT = merkle.getMerkleRoot(GOV_TRACE);
-  const GOV_LIAR = pad2([`acct:${govAcct}:1000000:50001:0`], "govliar");
+  const GOV_LIAR = pad2([`bal:${govAcct}:1:50001:0`], "govliar");
   const GOV_LIAR_WIT = merkle.getMerkleRoot(GOV_LIAR);
   const GOV_LIAR_TRACE = pad2([GOV_LIAR_WIT], "govliartrace");
   const GOV_LIAR_TRACE_ROOT = merkle.getMerkleRoot(GOV_LIAR_TRACE);
@@ -1311,7 +903,6 @@ async function main() {
     sd.trace_root = traceRoot;
     sd.units_root = UNITS_SET_ROOT;
     sd.units_set_root = SET_ROOT1;
-    sd.fills_root = FILLS_ROOT;
     sd.wit_root = WIT_ROOT;
     sd.wit_count = GEN_WIT_COUNT;
     const header = headerFromSubmit(sd);
@@ -1334,18 +925,34 @@ async function main() {
     ops_root: GOV_OPS_ROOT,
     units_root: UNITS_SET_ROOT,
     units_set_root: SET_ROOT1,
-    fills_root: FILLS_ROOT,
     pre_wit: WIT_ROOT,
     post_wit: GOV_WIT,
     post_proof: merkle.getMerkleProof(GOV_TRACE, 0),
-    pre_leaf: DEP_PRE,
+    pre_absent: true,
+    left: GENESIS_LEAVES[GENESIS_LEAVES.indexOf(DEP_PRE)],
+    left_proof: merkle.getMerkleProof(GENESIS_LEAVES, GENESIS_LEAVES.indexOf(DEP_PRE)),
+    right: GENESIS_LEAVES[GENESIS_LEAVES.indexOf(DEP_PRE) + 1],
+    right_proof: merkle.getMerkleProof(GENESIS_LEAVES, GENESIS_LEAVES.indexOf(DEP_PRE) + 1),
     post_leaf: GOV_POST[0],
-    pre_leaf_proof: merkle.getMerkleProof(GENESIS_LEAVES, GENESIS_LEAVES.indexOf(DEP_PRE)),
     post_leaf_proof: merkle.getMerkleProof(GOV_POST, 0),
   };
+  if (GENESIS_LEAVES.indexOf(DEP_PRE) !== 0 || GENESIS_LEAVES[1] !== FILL_TAKER_PRE)
+    throw new Error("gov fixture expects DEP_PRE, FILL_TAKER_PRE adjacent at 0,1");
   // ---- 25. forged gov leg verdicts (#37-5) --------------------------------
   // The LIAR commitment goes first: proven post PERP 50001 (off by one).
   await submitGovAt(GOV_LIAR_TRACE_ROOT);
+  // A non-adjacent "absence" pair (index 0 and 2) proves nothing: the
+  // challenger cannot fake a fresh row to frame an honest leg.
+  await triggerBounce(challenger, dispute, Object.assign({ pred: "deposit", height: 16 }, govHonest, {
+    trace_root: GOV_LIAR_TRACE_ROOT,
+    post_wit: GOV_LIAR_WIT,
+    post_proof: merkle.getMerkleProof(GOV_LIAR_TRACE, 0),
+    post_leaf: GOV_LIAR[0],
+    post_leaf_proof: merkle.getMerkleProof(GOV_LIAR, 0),
+    right: GENESIS_LEAVES[2],
+    right_proof: merkle.getMerkleProof(GENESIS_LEAVES, 2),
+  }), 20000, "no fraud");
+  console.log("25a. non-adjacent absence pair bounces 'no fraud'");
   await triggerVerdict(challenger, dispute, Object.assign({ pred: "deposit", height: 16 }, govHonest, {
     trace_root: GOV_LIAR_TRACE_ROOT,
     post_wit: GOV_LIAR_WIT,
@@ -1356,264 +963,27 @@ async function main() {
   st = await vars(rollup);
   if (Number(st.frozen_16) !== 2) throw new Error("forged gov PERP did not freeze h16");
   console.log("25. forged gov PERP (+1) → frozen=16");
-  // ---- 24. honest GovDeposit resubmit never freezes (#37-5) ---------------
+  // ---- 24. honest PERP deposit resubmit never freezes (#37-5) ------------
   // Frozen-branch resubmit of the honest roots, then the same proof shape
-  // bounces 'no fraud' — the pre-fix AA judged D: by collateral math and
+  // bounces 'no fraud' — the pre-fix AA judged PERP ops by collateral math and
   // froze this height.
   await submitGovAt(GOV_TRACE_ROOT);
   await triggerBounce(challenger, dispute, Object.assign({ pred: "deposit", height: 16 }, govHonest), 20000, "no fraud");
   st = await vars(rollup);
   if (Number(st.frozen_16 || 0) !== 0) throw new Error("honest gov deposit froze h16!");
-  console.log("24. honest GovDeposit bounces 'no fraud' — gov arm compares PERP");
-  // ---- 26-31 on fresh heights via k=1 two-unit submits --------------------
-  // h3 is long finalized: k=1 predicates anchor pre_wit through pre_proof
-  // (trace[0] membership), so the H3_PRE tree rides fresh heights 17..22.
-  // Each verdict freezes its height; bounce scenarios resubmit cleanly.
-  // K1 ops tree: [pad-op, FILL_OP] — the challenged unit (k=1) carries the
-  // Place op the taker leg models.
-  const K1_PAD_OP = "x";
-  const K1_OPS = [K1_PAD_OP, FILL_OP];
-  const K1_OPS_ROOT = merkle.getMerkleRoot(K1_OPS);
-  const K1_OPS_PROOF = merkle.getMerkleProof(K1_OPS, 1);
-  // Fixtures for the k=1 drills (same shapes as the h3-window originals).
-  const SELF_BETTER = `ord:${"e".repeat(63)}f:1:1:90000000:6:9:${FILL_TAKER}:0:0`;
-  const SELF_PRE = [DEP_PRE, FILL_TAKER_PRE, META1, META2, POS2, MAKER_ORD, SELF_BETTER].sort();
-  const SELF_PRE_WIT = merkle.getMerkleRoot(SELF_PRE);
-  const SELF_PRE_IDX = {};
-  SELF_PRE.forEach((l, i) => { SELF_PRE_IDX[l] = i; });
-  const MFILL0 = SKIP_FILLS[0];
-  const MFILL1 = `f:${H3_UNIT_HEX}:1:${FILL_TAKER}:${"c".repeat(64)}:${"d".repeat(64)}:${"d".repeat(64)}:1:100000000:50000000:7:0:0:0`;
-  const MFILLS = [MFILL0, MFILL1];
-  const MFILLS_TREE = fillsTree(MFILLS);
-  const MFILLS_ROOT = merkle.getMerkleRoot(MFILLS_TREE);
-  const ADL_FILL = `f:${H3_UNIT_HEX}:0:${takerH}:${"c".repeat(64)}:${"d".repeat(64)}:${"e".repeat(64)}:1:100000000:100000000:9:0:2:0`;
-  const ADL_FILLS = [ADL_FILL];
-  const ADL_TREE = fillsTree(ADL_FILLS);
-  const ADL_ROOT = merkle.getMerkleRoot(ADL_TREE);
-  const k1fillBase = (hh, traceRoot, trace, fillsRoot, fillsTree, fill, postWit, postTree, postLeaf, posLeaf) => ({
-    rollup: ROLLUP_ADDR,
-    k: 1,
-    trace_root: traceRoot,
-    fills_root: fillsRoot,
-    ops_root: K1_OPS_ROOT,
-    units_root: K1_UNITS_ROOT,
-    units_proof: K1_UNITS_PROOF,
-    fill,
-    fill_proof: merkle.getMerkleProof(fillsTree, 0),
-    op: FILL_OP,
-    ops_proof: K1_OPS_PROOF,
-    right: fillsTree[1],
-    right_proof: merkle.getMerkleProof(fillsTree, 1),
-    pre_wit: H3_PRE_WIT,
-    pre_proof: merkle.getMerkleProof(trace, 0),
-    post_wit: postWit,
-    post_proof: merkle.getMerkleProof(trace, 1),
-    pre_acct: FILL_TAKER_PRE,
-    pre_acct_proof: merkle.getMerkleProof(H3_PRE, H3_PRE_IDX[FILL_TAKER_PRE]),
-    post_acct: postLeaf,
-    post_acct_proof: merkle.getMerkleProof(postTree, postTree.indexOf(postLeaf)),
-    post_pos: posLeaf,
-    post_pos_proof: posLeaf ? merkle.getMerkleProof(postTree, postTree.indexOf(posLeaf)) : { root: postWit, siblings: ["x"], index: 0 },
-    pre_meta: META1,
-    pre_meta_proof: merkle.getMerkleProof(H3_PRE, H3_PRE_IDX[META1]),
-    pos_absent: true,
-    pleft: BETTER_ORD,
-    pleft_proof: merkle.getMerkleProof(H3_PRE, H3_PRE_IDX[BETTER_ORD]),
-    pright: POS2,
-    pright_proof: merkle.getMerkleProof(H3_PRE, H3_PRE_IDX[POS2]),
-    who: "taker",
-  });
-  // 26/27. PERP-only / withdrawn-only post tamper verdicts (#37-17).
-  // Isolated-open shape (honest post col 499500, expectation non-negative
-  // so the claw-bail gate stays shut): the proven post leaf drifts ONLY in
-  // perp (26: perp 7) or ONLY in W (27: W 9). Collateral/pos math is
-  // untouched, yet the fill AA must verdict — pre-fix it compared
-  // collateral alone and bounced 'no fraud'.
-  // k=1 on fresh heights: pre side anchors on the GENESIS tree through
-  // pre_proof (trace[0]); the iso unit rides its own K1 units root with
-  // the challenged unit at index 1.
-  const K1_ISO_PAD = sha256Hex("k1-pad-unit-2"); // sorts before iso-unit: ISO at index 1
-  const K1_ISO_UNITS = [K1_ISO_PAD, isoUnit].sort();
-  const K1_ISO_ROOT = merkle.getMerkleRoot(K1_ISO_UNITS);
-  const K1_ISO_PROOF = merkle.getMerkleProof(K1_ISO_UNITS, K1_ISO_UNITS.indexOf(isoUnit));
-  const K1_ISO_OPS = [K1_PAD_OP, isoOp];
-  const K1_ISO_OPS_ROOT = merkle.getMerkleRoot(K1_ISO_OPS);
-  const K1_ISO_OPS_PROOF = merkle.getMerkleProof(K1_ISO_OPS, 1);
-  const k1isoBase = (traceRoot, trace, postWit, postTree, postLeaf) => ({
-    rollup: ROLLUP_ADDR,
-    k: 1,
-    trace_root: traceRoot,
-    fills_root: ISO_FILLS_ROOT,
-    ops_root: K1_ISO_OPS_ROOT,
-    units_root: K1_ISO_ROOT,
-    units_proof: K1_ISO_PROOF,
-    fill: isoFill,
-    fill_proof: merkle.getMerkleProof(ISO_FILLS_TREE, 0),
-    op: isoOp,
-    ops_proof: K1_ISO_OPS_PROOF,
-    right: ISO_FILLS_TREE[1],
-    right_proof: merkle.getMerkleProof(ISO_FILLS_TREE, 1),
-    pre_wit: WIT_ROOT,
-    pre_proof: merkle.getMerkleProof(trace, 0),
-    post_wit: postWit,
-    post_proof: merkle.getMerkleProof(trace, 1),
-    pre_acct: DEP_PRE,
-    pre_acct_proof: merkle.getMerkleProof(GENESIS_LEAVES, GENESIS_LEAVES.indexOf(DEP_PRE)),
-    post_acct: postLeaf,
-    post_acct_proof: merkle.getMerkleProof(postTree, postTree.indexOf(postLeaf)),
-    post_pos: isoPos,
-    post_pos_proof: merkle.getMerkleProof(postTree, postTree.indexOf(isoPos)),
-    pre_meta: META1,
-    pre_meta_proof: merkle.getMerkleProof(GENESIS_LEAVES, GENESIS_LEAVES.indexOf(META1)),
-    pos_absent: true,
-    pleft: META2,
-    pleft_proof: merkle.getMerkleProof(GENESIS_LEAVES, GENESIS_LEAVES.indexOf(META2)),
-    pright: POS2,
-    pright_proof: merkle.getMerkleProof(GENESIS_LEAVES, GENESIS_LEAVES.indexOf(POS2)),
-    oleft: META1,
-    oleft_proof: merkle.getMerkleProof(postTree, postTree.indexOf(META1)),
-    oright: isoPos,
-    oright_proof: merkle.getMerkleProof(postTree, postTree.indexOf(isoPos)),
-    who: "taker",
-  });
-  async function submitK1Iso(hh, preWit, postWit, fillsRoot) {
-    const trace = [preWit, postWit];
-    const traceRoot = merkle.getMerkleRoot(trace);
-    const s = submitData(hh, STATE_ROOT, STATE_ROOT);
-    s.wit_root = preWit;
-    s.wit_count = 2;
-    s.trace_root = traceRoot;
-    s.fills_root = fillsRoot;
-    s.ops_root = K1_ISO_OPS_ROOT;
-    s.units_root = K1_ISO_ROOT;
-    s.unit_count = 2;
-    s.fill_count = 1;
-    const header = headerFromSubmit(s);
-    const r = await operator.sendMulti({
-      messages: [tempDataMsg(header), { app: "data", payload: s }],
-      base_outputs: [{ address: rollup, amount: SUBMIT_FEE }],
-    });
-    if (r.error) throw new Error(`h${hh} k1-iso submit failed: ` + r.error);
-    await network.witnessUntilStable(r.unit);
-    const res = await network.getAaResponseToUnit(r.unit).catch(() => null);
-    if (res && res.response && res.response.bounced)
-      throw new Error(`h${hh} k1-iso submit bounced: ` + bounceDetail(res));
-    return { trace, traceRoot };
-  }
-  // A verdict freezes its height: the next forward height cannot submit
-  // past a failed top, so resurrect h17 honestly before drilling h18.
-  const ISO_HONEST = [`acct:${DEP_ACCT}:499500:0:0`, META1, isoPos].sort();
-  const ISO_HONEST_WIT = merkle.getMerkleRoot(ISO_HONEST);
-  for (const [tag, hh, perp, w] of [["26-perp", 17, 7, 0], ["27-wd", 18, 0, 9]]) {
-    const leaf = `acct:${DEP_ACCT}:499500:${perp}:${w}`;
-    const tree = [leaf, META1, isoPos].sort();
-    const wit = merkle.getMerkleRoot(tree);
-    const { trace, traceRoot } = await submitK1Iso(hh, WIT_ROOT, wit, ISO_FILLS_ROOT);
-    await triggerVerdict(challenger, fill, Object.assign({ pred: "fill_math", height: hh }, k1isoBase(traceRoot, trace, wit, tree, leaf)), 20000, tag + " tamper predicate");
-    st = await vars(rollup);
-    if (Number(st["frozen_" + hh]) !== 2) throw new Error(tag + " tamper did not freeze h" + hh);
-    console.log(tag + ": perp/W-only post drift → frozen=" + hh);
-    // Resurrect honestly (frozen branch) so the next height can submit.
-    await submitK1Iso(hh, WIT_ROOT, ISO_HONEST_WIT, ISO_FILLS_ROOT);
-    st = await vars(rollup);
-    if (Number(st["frozen_" + hh] || 0) !== 0) throw new Error(tag + " honest resubmit did not un-freeze h" + hh);
-  }
-  // 28. self-owned better-order skip → 'no fraud' (#37-9).
-  {
-    const hh = 19;
-    const { trace, traceRoot } = await submitK1(hh, SELF_PRE_WIT, SELF_PRE_WIT, SKIP_FILLS_ROOT, K1_OPS_ROOT);
-    await triggerBounce(challenger, dispute, Object.assign({ pred: "skip", height: hh }, {
-      rollup: ROLLUP_ADDR,
-      k: 1,
-      trace_root: traceRoot,
-      fills_root: SKIP_FILLS_ROOT,
-      ops_root: K1_OPS_ROOT,
-      units_root: K1_UNITS_ROOT,
-      units_proof: K1_UNITS_PROOF,
-      fill: SKIP_FILLS[0],
-      fill_proof: merkle.getMerkleProof(SKIP_FILLS_TREE, 0),
-      right: SKIP_FILLS_TREE[1],
-      right_proof: merkle.getMerkleProof(SKIP_FILLS_TREE, 1),
-      pre_wit: SELF_PRE_WIT,
-      pre_proof: merkle.getMerkleProof(trace, 0),
-      maker_ord: MAKER_ORD,
-      maker_proof: merkle.getMerkleProof(SELF_PRE, SELF_PRE_IDX[MAKER_ORD]),
-      better_ord: SELF_BETTER,
-      better_proof: merkle.getMerkleProof(SELF_PRE, SELF_PRE_IDX[SELF_BETTER]),
-    }), 20000, "no fraud");
-    st = await vars(rollup);
-    if (Number(st["frozen_" + hh] || 0) !== 0) throw new Error("self-owned skip froze h" + hh + "!");
-    console.log("28. self-owned better order bounces 'no fraud' — height live");
-  }
-  // 29. multi-fill skip → 'no fraud' (#37-9, fail closed).
-  {
-    const hh = 20;
-    const { trace, traceRoot } = await submitK1(hh, H3_PRE_WIT, H3_PRE_WIT, MFILLS_ROOT, K1_OPS_ROOT);
-    await triggerBounce(challenger, dispute, Object.assign({ pred: "skip", height: hh }, {
-      rollup: ROLLUP_ADDR,
-      k: 1,
-      trace_root: traceRoot,
-      fills_root: MFILLS_ROOT,
-      ops_root: K1_OPS_ROOT,
-      units_root: K1_UNITS_ROOT,
-      units_proof: K1_UNITS_PROOF,
-      fill: MFILL0,
-      fill_proof: merkle.getMerkleProof(MFILLS_TREE, 0),
-      right: MFILLS_TREE[1],
-      right_proof: merkle.getMerkleProof(MFILLS_TREE, 1),
-      pre_wit: H3_PRE_WIT,
-      pre_proof: merkle.getMerkleProof(trace, 0),
-      maker_ord: MAKER_ORD,
-      maker_proof: merkle.getMerkleProof(H3_PRE, H3_PRE_IDX[MAKER_ORD]),
-      better_ord: BETTER_ORD,
-      better_proof: merkle.getMerkleProof(H3_PRE, H3_PRE_IDX[BETTER_ORD]),
-    }), 20000, "no fraud");
-    st = await vars(rollup);
-    if (Number(st["frozen_" + hh] || 0) !== 0) throw new Error("multi-fill skip froze h" + hh + "!");
-    console.log("29. multi-fill unit skip bounces 'no fraud' — fail closed");
-  }
-  // 30. honest ADL → 'no fraud'; 31. liar ADL → verdict (#37-10).
-  // Honest post tree has NO pos leaf (flat close): prove the empty range
-  // with eleft over the post tree.
-  {
-    const hh = 21;
-    const tree = [`acct:${takerH}:0:0:0`, META1].sort();
-    const wit = merkle.getMerkleRoot(tree);
-    const { trace, traceRoot } = await submitK1(hh, H3_PRE_WIT, wit, ADL_ROOT, K1_OPS_ROOT);
-    const leaf = `acct:${takerH}:0:0:0`;
-    const payload = Object.assign(k1fillBase(hh, traceRoot, trace, ADL_ROOT, ADL_TREE, ADL_FILL, wit, tree, leaf, null), {
-      eleft: META1,
-      eleft_proof: merkle.getMerkleProof(tree, tree.indexOf(META1)),
-    });
-    delete payload.post_pos;
-    delete payload.post_pos_proof;
-    await triggerBounce(challenger, fill, Object.assign({ pred: "fill_math", height: hh }, payload), 20000, "no fraud");
-    st = await vars(rollup);
-    if (Number(st["frozen_" + hh] || 0) !== 0) throw new Error("honest ADL froze h" + hh + "!");
-    console.log("30. honest kind-2 ADL bounces 'no fraud' (fee 0, math arm open)");
-  }
-  {
-    const hh = 22;
-    const tree = [`acct:${takerH}:1:0:0`, META1, `pos:${takerH}:1:100000000:100000000:0:0`].sort();
-    const wit = merkle.getMerkleRoot(tree);
-    const { trace, traceRoot } = await submitK1(hh, H3_PRE_WIT, wit, ADL_ROOT, K1_OPS_ROOT);
-    const leaf = `acct:${takerH}:1:0:0`;
-    const posLeaf = `pos:${takerH}:1:100000000:100000000:0:0`;
-    await triggerVerdict(challenger, fill, Object.assign({ pred: "fill_math", height: hh }, k1fillBase(hh, traceRoot, trace, ADL_ROOT, ADL_TREE, ADL_FILL, wit, tree, leaf, posLeaf)), 20000, "adl liar predicate");
-    st = await vars(rollup);
-    if (Number(st["frozen_" + hh]) !== 2) throw new Error("liar ADL did not freeze h" + hh);
-    console.log("31. liar kind-2 ADL (+1) → frozen=" + hh);
-  }
+  console.log("24. honest PERP deposit bounces 'no fraud' — the arm reads the op's asset-1 row");
+  // ---- 26-31: plain submits at h17..h22 (the k=1 fill_math/skip drills
+  // that used these heights were removed with the fill predicates) --------
+  for (let hh = 17; hh <= 22; hh++) await sendCombinedSubmit(operator, hh, STATE_ROOT, STATE_ROOT);
+  st = await vars(rollup);
+  if (Number(st.last_submitted) !== 22) throw new Error("h17..h22 submits failed: " + st.last_submitted);
+  console.log("26-31. h17..h22 submitted");
   // ---- 32. adjacent heights fraud in turn, then recover in order (#37-8) --
   // h23/h24 pipeline LIAR submits, verdicts top-down (h23 then h24):
   // last_submitted pins at each failed height, then both resubmit honestly
   // bottom-up and finalize in order. Pre-fix the rollback left ls on a
   // zeroed root and the resubmit bounced, stalling finalize forever.
-  // 31 left h22 frozen: resurrect it honestly first so h23 can submit.
   await trigger(operator, rollup, { pool: 1 }, POOL_FUND_GROSS);
-  await sendCombinedSubmit(operator, 22, STATE_ROOT, STATE_ROOT);
-  st = await vars(rollup);
-  if (Number(st.frozen_22 || 0) !== 0) throw new Error("h22 resurrect did not un-freeze");
   await submitLiarAt(23);
   await submitLiarAt(24);
   await triggerVerdict(challenger, dispute, Object.assign({ pred: "deposit", height: 23 }, fraudProof), 20000, "h23 verdict");
@@ -1634,8 +1004,8 @@ async function main() {
   st = await vars(rollup);
   if (Number(st.frozen_24 || 0) !== 0) throw new Error("h24 resubmit did not un-freeze");
   await network.timetravel({ shift: "3600s" });
-  // Heights 16..22 were never finalized (the drills only froze/resurrected
-  // them): advance last_finalized in order before 23/24 can finalize.
+  // Heights 16..22 were never finalized: advance last_finalized in order
+  // before 23/24 can finalize.
   for (let fh = 16; fh <= 22; fh++) {
     await trigger(operator, rollup, { finalize: 1, height: fh }, 20000);
   }
@@ -1644,6 +1014,141 @@ async function main() {
   st = await vars(rollup);
   if (Number(st.last_finalized) !== 24) throw new Error("post-recovery finalize stalled at " + st.last_finalized);
   console.log("32. resubmit bottom-up + finalize in order — chain recovers");
+  // ---- 33. P-reject: a rejected ('R:') unit must leave the wit tree as is --
+  // h25 honest: post wit == pre wit (wit_root_24 = WIT_ROOT) → 'no fraud'.
+  // h26 liar: the R: unit's trace entry differs from wit_root_25 → verdict.
+  const R_OP = "R:" + sha256Hex("rejected-unit");
+  const R_OPS = pad2([R_OP], "rops");
+  async function submitRejectAt(hh, traceArr) {
+    const sd = submitData(hh, STATE_ROOT, STATE_ROOT);
+    sd.ops_root = merkle.getMerkleRoot(R_OPS);
+    sd.trace_root = merkle.getMerkleRoot(traceArr);
+    const header = headerFromSubmit(sd, R_OP);
+    const r = await operator.sendMulti({
+      messages: [tempDataMsg(header), { app: "data", payload: sd }],
+      base_outputs: [{ address: rollup, amount: SUBMIT_FEE }],
+    });
+    if (r.error) throw new Error(`h${hh} reject submit failed: ` + r.error);
+    await network.witnessUntilStable(r.unit);
+    const res = await network.getAaResponseToUnit(r.unit).catch(() => null);
+    if (res && res.response && res.response.bounced)
+      throw new Error(`h${hh} reject submit bounced: ` + bounceDetail(res));
+  }
+  const rejectProof = (traceArr) => ({
+    rollup: ROLLUP_ADDR,
+    k: 0,
+    op: R_OP,
+    ops_proof: merkle.getMerkleProof(R_OPS, 0),
+    trace_root: merkle.getMerkleRoot(traceArr),
+    ops_root: merkle.getMerkleRoot(R_OPS),
+    pre_wit: WIT_ROOT,
+    post_wit: traceArr[0],
+    post_proof: merkle.getMerkleProof(traceArr, 0),
+  });
+  const R_HONEST = pad2([WIT_ROOT], "rtrace");
+  await submitRejectAt(25, R_HONEST);
+  await triggerBounce(challenger, dispute, Object.assign({ pred: "reject", height: 25 }, rejectProof(R_HONEST)), 20000, "no fraud");
+  st = await vars(rollup);
+  if (Number(st.frozen_25 || 0) !== 0) throw new Error("honest rejected unit froze h25!");
+  console.log("33. honest R: unit (wit unchanged) bounces 'no fraud'");
+  const R_LIAR = pad2([b6444("moved-by-rejected-unit")], "rtrace");
+  await submitRejectAt(26, R_LIAR);
+  await triggerVerdict(challenger, dispute, Object.assign({ pred: "reject", height: 26 }, rejectProof(R_LIAR)), 20000, "reject fraud predicate");
+  st = await vars(rollup);
+  if (Number(st.frozen_26) !== 2) throw new Error("reject verdict did not freeze h26: " + st.frozen_26);
+  console.log("34. R: unit that moved the wit tree → reject verdict, h26 frozen");
+  // ---- 35-40. deposit/withdraw math beyond Oscript's 15 digits -----------
+  // An 18-digit row: the old arm compared floats, so a post balance off by
+  // one passed as honest. Every height from h26 commits BIG_ROOT as its
+  // wit_root, so each k==0 claim at h27+ proves its pre row there.
+  const BIG_ACCT = "d".repeat(64);
+  const BIG_PRE = `bal:${BIG_ACCT}:0:123456789012345678:5`;
+  const BIG_LEAVES = [BIG_PRE, DEP_PRE].sort();
+  const BIG_ROOT = merkle.getMerkleRoot(BIG_LEAVES);
+  async function submitBigAt(hh, opsArr, traceArr) {
+    const sd = submitData(hh, STATE_ROOT, STATE_ROOT);
+    sd.ops_root = merkle.getMerkleRoot(opsArr);
+    sd.trace_root = merkle.getMerkleRoot(traceArr);
+    sd.wit_root = BIG_ROOT;
+    sd.wit_count = BIG_LEAVES.length;
+    const header = headerFromSubmit(sd, opsArr[0]);
+    const r = await operator.sendMulti({
+      messages: [tempDataMsg(header), { app: "data", payload: sd }],
+      base_outputs: [{ address: rollup, amount: SUBMIT_FEE }],
+    });
+    if (r.error) throw new Error(`h${hh} big submit failed: ` + r.error);
+    await network.witnessUntilStable(r.unit);
+    const res = await network.getAaResponseToUnit(r.unit).catch(() => null);
+    if (res && res.response && res.response.bounced)
+      throw new Error(`h${hh} big submit bounced: ` + bounceDetail(res));
+  }
+  // Submit op at hh with the post row postLeaf; returns the claim.
+  async function bigAt(hh, op, postLeaf, tag) {
+    const ops = pad2([op], "bops" + tag);
+    const post = pad2([postLeaf], "bpost" + tag);
+    const trace = pad2([merkle.getMerkleRoot(post)], "btrace" + tag);
+    await submitBigAt(hh, ops, trace);
+    return {
+      rollup: ROLLUP_ADDR,
+      height: hh,
+      k: 0,
+      op,
+      ops_proof: merkle.getMerkleProof(ops, 0),
+      trace_root: merkle.getMerkleRoot(trace),
+      ops_root: merkle.getMerkleRoot(ops),
+      units_root: UNITS_ROOT,
+      units_set_root: UNITS_SET_ROOT,
+      pre_wit: BIG_ROOT,
+      pre_leaf: BIG_PRE,
+      pre_leaf_proof: merkle.getMerkleProof(BIG_LEAVES, BIG_LEAVES.indexOf(BIG_PRE)),
+      post_wit: trace[0],
+      post_proof: merkle.getMerkleProof(trace, 0),
+      post_leaf: postLeaf,
+      post_leaf_proof: merkle.getMerkleProof(post, 0),
+    };
+  }
+  async function expectFrozen(hh, what) {
+    st = await vars(rollup);
+    if (Number(st["frozen_" + hh]) !== 2) {
+      failures++;
+      console.error(`FAIL: ${what}: h${hh} not frozen (${st["frozen_" + hh]})`);
+    }
+  }
+  async function expectLive(hh, what) {
+    st = await vars(rollup);
+    if (Number(st["frozen_" + hh] || 0) !== 0) {
+      failures++;
+      console.error(`FAIL: ${what}: h${hh} frozen`);
+    }
+  }
+  // h26 (frozen by 34) re-submits as the anchor that commits BIG_ROOT.
+  await submitBigAt(26, R_OPS, R_HONEST);
+  const bigDep = "d:" + BIG_ACCT + ":0:1";
+  let c = await bigAt(27, bigDep, `bal:${BIG_ACCT}:0:123456789012345679:5`, "35");
+  await triggerBounce(challenger, dispute, Object.assign({ pred: "deposit" }, c), 20000, "no fraud");
+  await expectLive(27, "honest big deposit");
+  console.log("35. honest +1 deposit on an 18-digit row bounces 'no fraud'");
+  c = await bigAt(28, bigDep, BIG_PRE, "36");
+  await triggerVerdict(challenger, dispute, Object.assign({ pred: "deposit" }, c), 20000, "big deposit liar");
+  await expectFrozen(28, "big deposit liar");
+  console.log("36. 18-digit row unchanged after +1 deposit → verdict, h28 frozen");
+  const bigWd = "w:" + BIG_ACCT + ":0:1:1";
+  c = await bigAt(28, bigWd, `bal:${BIG_ACCT}:0:123456789012345677:6`, "37");
+  await triggerBounce(challenger, dispute, Object.assign({ pred: "withdraw" }, c), 20000, "no fraud");
+  await expectLive(28, "honest big withdraw");
+  console.log("37. honest -1 withdraw (W 5→6) on an 18-digit row bounces 'no fraud'");
+  c = await bigAt(29, bigWd, `bal:${BIG_ACCT}:0:123456789012345676:6`, "38");
+  await triggerVerdict(challenger, dispute, Object.assign({ pred: "withdraw" }, c), 20000, "big withdraw liar");
+  await expectFrozen(29, "big withdraw liar");
+  console.log("38. 18-digit withdraw off by one → verdict, h29 frozen");
+  c = await bigAt(29, bigWd, `bal:${BIG_ACCT}:0:123456789012345677:5`, "39");
+  await triggerVerdict(challenger, dispute, Object.assign({ pred: "withdraw" }, c), 20000, "withdraw W liar");
+  await expectFrozen(29, "withdraw W liar");
+  console.log("39. withdraw that leaves W behind → verdict, h29 frozen");
+  c = await bigAt(29, "w:" + BIG_ACCT + ":0:" + "1".repeat(27) + ":2", `bal:${BIG_ACCT}:0:0:5`, "40");
+  await triggerBounce(challenger, dispute, Object.assign({ pred: "withdraw" }, c), 20000, "out of range");
+  await expectLive(29, "27-digit amount");
+  console.log("40. 27-digit amount bounces 'out of range' (no verdict either way)");
   // Scenario 23 (vault W-watermark drill, #37-11) lives in the standalone
   // test_vault_withdraw_aa.js: its own short chain (h1..h3 with REAL
   // forests) keeps this suite inside the 20-minute CI job.

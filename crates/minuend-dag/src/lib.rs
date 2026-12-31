@@ -1,114 +1,50 @@
+pub mod v2;
 use ed25519_dalek::{Signature, VerifyingKey};
 use minuend_types::{
-    account_id_from_pubkey, sha256, AccountId, Bps, Height, MarketId, OrderId, OrderType, Price,
-    Qty, Side, TimeInForce, UnitId, Usd, COMMIT_TAG, MAX_PARENTS, REVEAL_TAG,
-    UPDATE_EXTERNAL_PRICE_TAG,
+    account_id_from_pubkey, sha256, AccountId, AssetId, Price, UnitId, Usd, ASSET_DEPOSIT_TAG,
+    ASSET_WITHDRAW_TAG, BOND_EXECUTOR_TAG, BORROW_TAG, CANCEL_INTENT_TAG, CANCEL_TRIGGER_TAG,
+    CREATE_POOL_TAG, CREATE_PROPOSAL_TAG, ISSUE_ASSET_TAG, LIQUIDATE_TAG, MAX_PARENTS, MINT_TAG,
+    POOL_DEPOSIT_TAG, POOL_WITHDRAW_TAG, REPAY_TAG, REPORT_PRICE_TAG, SET_CREDIT_LIMIT_TAG,
+    SET_TRIGGER_TAG, SLASH_ORACLE_TAG, SUBMIT_INTENT_TAG, TRANSFER_TAG, UNBOND_EXECUTOR_TAG,
+    UPDATE_EXTERNAL_PRICE_TAG, VENUE_REPORT_TAG,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Op {
-    Place {
+    /// Deposit of a registered vault-held asset, mirrored from the vault
+    /// AA. `aa_unit` is the Obyte unit that paid the vault (replay-
+    /// protected); `amount` is in the asset's ledger units (> 0).
+    AssetDeposit {
         account: AccountId,
-        market: MarketId,
-        side: Side,
-        typ: OrderType,
-        tif: TimeInForce,
-        price: Price,
-        qty: Qty,
-        client_seq: u64,
-        /// Per-order margin mode: `true` = isolated (losses stop at `margin`),
-        /// `false` = cross (today's pooled behavior). Old JSON parses as `false`.
-        #[serde(default)]
-        isolated: bool,
-        /// Escrowed margin for an isolated order, in `USD_SCALE` units.
-        /// Old JSON parses as `0`.
-        #[serde(default)]
-        margin: u64,
-    },
-    Cancel {
-        account: AccountId,
-        order_id: OrderId,
-    },
-    Deposit {
-        account: AccountId,
+        asset: AssetId,
         /// Obyte withdrawal address bound to this deposit (leaf-key domain).
         addr: String,
         amount: Usd,
         aa_unit: [u8; 32],
     },
-    Withdraw {
+    /// Merkle-proof withdrawal of `asset` via the vault AA. `nonce` is a
+    /// strictly increasing per-account watermark shared by every asset.
+    AssetWithdraw {
         account: AccountId,
+        asset: AssetId,
         amount: Usd,
         nonce: u64,
     },
     /// Bonded-oracle price report: writes/updates the reporter's latest quote
-    /// for `market`; the effective mark is the median across reporters.
+    /// for `asset` (USD per whole token, scaled by `PRICE_SCALE`); the
+    /// effective price is the banded median across reporters.
     ReportPrice {
         oracle: AccountId,
-        market: MarketId,
+        asset: AssetId,
         price: Price,
     },
-    /// Deposit of the PERP governance asset, mirrored from the vault AA.
-    /// `aa_unit` is the AA unit that paid the asset; replay-protected.
-    GovDeposit {
-        account: AccountId,
-        /// Obyte withdrawal address bound to this deposit (leaf-key domain).
-        addr: String,
-        amount: u128,
-        aa_unit: [u8; 32],
-    },
-    /// Merkle-proof withdrawal of PERP via the vault AA.
-    GovWithdraw {
-        account: AccountId,
-        amount: u128,
-        nonce: u64,
-    },
-    /// Permissionless market creation. Burns `CREATE_MARKET_FEE_PERP` from
-    /// the creator's PERP balance and registers per-market risk parameters.
-    CreateMarket {
-        creator: AccountId,
-        symbol: [u8; 16],
-        tick_size: Price,
-        im_bps: Bps,
-        mm_bps: Bps,
-        taker_fee_bps: Bps,
-        keeper_reward_bps: Bps,
-        /// Meme/contract-only market: rejects all price reports, never funds.
-        /// Fixed at creation. Old JSON without this field parses as `false`.
-        #[serde(default)]
-        spot_only: bool,
-        /// Funding-rate market: book price is an encoded external funding
-        /// rate; reports write the index only, fills write the mark.
-        /// Fixed at creation. Old JSON without this field parses as `false`.
-        #[serde(default)]
-        funding_rate: bool,
-        /// Dollars per 1.0 qty for funding-rate money math; 0 unless
-        /// `funding_rate`. Fixed at creation.
-        #[serde(default)]
-        usd_per_unit: u64,
-        /// Per-window peg cap bps for this funding-rate market; 0 unless
-        /// `funding_rate`. Fixed at creation.
-        #[serde(default)]
-        funding_cap_bps: u64,
-        /// Tradeable price floor for this market (signed price grid); 0 =
-        /// unbounded below. For a `spot_only` market — no oracle, so the mark
-        /// freezes — a listing price range bounds a long's worst-case loss
-        /// (which can exceed the notional when prices may go negative) to
-        /// `qty × (max_price − min_price)`. Fixed at creation; old JSON
-        /// parses as 0.
-        #[serde(default)]
-        min_price: Price,
-        /// Tradeable price ceiling for this market (signed price grid); 0 =
-        /// unbounded above. Fixed at creation; old JSON parses as 0.
-        #[serde(default)]
-        max_price: Price,
-    },
-    /// On-chain parameter proposal for `market`; `key` is a `ParamKey` u8.
+    /// On-chain proposal to change a risk parameter of `asset`; `key` is
+    /// a `ParamKey` u8 (0 haircut bps, 1 collateral flag).
     CreateProposal {
         creator: AccountId,
-        market: MarketId,
+        asset: AssetId,
         key: u8,
         value: u64,
     },
@@ -120,12 +56,15 @@ pub enum Op {
     },
     /// Finalize a proposal once past its deadline; anyone may call.
     FinalizeProposal { caller: AccountId, proposal_id: u64 },
-    /// Keeper-initiated liquidation. `caller` is the keeper requesting it and
-    /// receives the keeper reward; signature must belong to `caller`.
+    /// Liquidation of an unhealthy `target`: repay up to `max_repay` of its
+    /// `debt_asset` loan from its `seize_asset` collateral (netting when
+    /// the two are equal, else `caller` buys the collateral at a bonus).
     Liquidate {
         caller: AccountId,
         target: AccountId,
-        market: MarketId,
+        debt_asset: AssetId,
+        seize_asset: AssetId,
+        max_repay: u128,
     },
     /// Stake PERP bond to become a price reporter.
     StakeOracle { account: AccountId },
@@ -135,30 +74,123 @@ pub enum Op {
     SlashOracle {
         challenger: AccountId,
         target: AccountId,
-        market: MarketId,
-    },
-    /// v2 commit-reveal (doc 03 §2.3): registers `sha256(op_bytes(inner) ||
-    /// salt)` until `ttl_height`. Carries no content MEV; ordered salted.
-    Commit {
-        account: AccountId,
-        commit: [u8; 32],
-        ttl_height: Height,
-    },
-    /// v2 commit-reveal reveal half: proves the preimage of a prior Commit
-    /// and executes the inner operation. Must parent its Commit unit.
-    Reveal {
-        account: AccountId,
-        commit_ref: [u8; 32],
-        op: Box<Op>,
-        salt: [u8; 32],
+        asset: AssetId,
     },
     /// External price tick posted by an allowlisted keeper (doc 06 §2.6).
     /// Gated on `funding_source == AggregatedExternal`; rejected otherwise.
     UpdateExternalPrice {
         source: AccountId,
-        market: MarketId,
+        asset: AssetId,
         price: Price,
         source_id: u8,
+    },
+    /// Open the lending pool of `asset` at a fixed per-height `rate`
+    /// (scaled by `lending::RATE_SCALE`); the creator manages it.
+    CreatePool {
+        creator: AccountId,
+        asset: AssetId,
+        rate: u64,
+    },
+    /// Pool manager sets `borrower`'s credit line in `asset` (0 removes it).
+    SetCreditLimit {
+        manager: AccountId,
+        asset: AssetId,
+        borrower: AccountId,
+        limit: u128,
+    },
+    /// LP deposit of `amount` units into the `asset` pool for shares.
+    PoolDeposit {
+        account: AccountId,
+        asset: AssetId,
+        amount: Usd,
+    },
+    /// LP withdrawal: burn `shares` of the `asset` pool for their value.
+    PoolWithdraw {
+        account: AccountId,
+        asset: AssetId,
+        shares: u128,
+    },
+    /// Borrow `amount` of `asset` from its pool into the account balance.
+    Borrow {
+        account: AccountId,
+        asset: AssetId,
+        amount: Usd,
+    },
+    /// Repay up to `amount` of the `asset` loan from the account balance.
+    Repay {
+        account: AccountId,
+        asset: AssetId,
+        amount: Usd,
+    },
+    /// Lock `amount` of asset 0 as executor bond.
+    BondExecutor { account: AccountId, amount: Usd },
+    /// Stop executing; the bond returns after the unbonding delay.
+    UnbondExecutor { account: AccountId },
+    /// User-signed intent `id`: `executor` may trade `qty` of venue
+    /// `market` on `venue`, buying (`buy`) or selling, no worse than
+    /// `limit` (`PRICE_SCALE`).
+    SubmitIntent {
+        account: AccountId,
+        id: u64,
+        executor: AccountId,
+        venue: u8,
+        market: u32,
+        buy: bool,
+        qty: u64,
+        limit: Price,
+    },
+    /// Withdraw an intent.
+    CancelIntent { account: AccountId, id: u64 },
+    /// Executor-signed report of `account`'s venue account, citing intent
+    /// `intent`: a fill of `fill_qty` at `fill_px` (0 = no fill) plus the
+    /// venue account's equity and maintenance margin (USD).
+    VenueReport {
+        executor: AccountId,
+        account: AccountId,
+        venue: u8,
+        intent: u64,
+        fill_qty: u64,
+        fill_px: Price,
+        equity: Usd,
+        mm: Usd,
+    },
+    /// Register (or replace) the account's trigger `id`: when its health
+    /// ratio (bps) is below `below_bps` at an end-of-height pass, run the
+    /// action — kind 0: repay up to `c` of the loan in asset `a`; kind 1:
+    /// reduce venue `a`'s market `b` position by up to `c` (one-shot).
+    SetTrigger {
+        account: AccountId,
+        id: u8,
+        below_bps: u64,
+        kind: u8,
+        a: u32,
+        b: u32,
+        c: u128,
+    },
+    /// Remove trigger `id`.
+    CancelTrigger { account: AccountId, id: u8 },
+    /// Issue a native asset: `symbol` (right-zero-padded), `decimals`,
+    /// supply cap, whether more may be minted, `initial` to the issuer.
+    IssueAsset {
+        issuer: AccountId,
+        symbol: [u8; 16],
+        decimals: u8,
+        max_supply: u128,
+        mintable: bool,
+        initial: u128,
+    },
+    /// Issuer mints `amount` more of a mintable native asset.
+    Mint {
+        issuer: AccountId,
+        asset: AssetId,
+        amount: u128,
+    },
+    /// Move `amount` of `asset` from `from` to `to`.
+    Transfer {
+        from: AccountId,
+        to: AccountId,
+        asset: AssetId,
+        amount: Usd,
     },
 }
 
@@ -188,7 +220,7 @@ pub enum DagError {
     RetryMismatch,
 }
 
-/// Hard cap on the Obyte withdrawal address bound by Deposit/GovDeposit ops.
+/// Hard cap on the Obyte withdrawal address bound by AssetDeposit ops.
 /// Enforced before signature checks so even the orphan-buffer path rejects
 /// oversized payloads.
 pub const MAX_ADDR_LEN: usize = 128;
@@ -199,10 +231,10 @@ pub fn genesis_id() -> UnitId {
 
 pub fn canonical_bytes(unit: &Unit) -> Vec<u8> {
     let mut b = Vec::new();
-    // v2 commit-reveal / external-price ops hash under the ODX2 domain so
-    // their unit ids can never collide with a legacy ODX1 id (doc 03 §2.3.2).
+    // v2 external-price ops hash under the ODX2 domain so their unit ids
+    // can never collide with a legacy ODX1 id.
     b.extend_from_slice(match &unit.op {
-        Op::Commit { .. } | Op::Reveal { .. } | Op::UpdateExternalPrice { .. } => &b"ODX2"[..],
+        Op::UpdateExternalPrice { .. } => &b"ODX2"[..],
         _ => &b"ODX1"[..],
     });
     b.push(unit.parents.len() as u8);
@@ -214,134 +246,55 @@ pub fn canonical_bytes(unit: &Unit) -> Vec<u8> {
     b
 }
 
-/// Op payload encoding shared by `canonical_bytes` and the commit-reveal
-/// hash: tag byte followed by the op's fields in fixed wire order.
+/// Op payload encoding used by `canonical_bytes`: tag byte followed by the op's fields in fixed wire order.
 fn encode_op(b: &mut Vec<u8>, op: &Op) {
     match op {
-        Op::Place {
+        Op::AssetDeposit {
             account,
-            market,
-            side,
-            typ,
-            tif,
-            price,
-            qty,
-            client_seq,
-            isolated,
-            margin,
-        } => {
-            b.push(1);
-            b.extend_from_slice(&account.0);
-            b.extend_from_slice(&market.0.to_le_bytes());
-            b.push(side.as_u8());
-            b.push(typ.as_u8());
-            b.push(tif.as_u8());
-            b.extend_from_slice(&price.to_le_bytes());
-            b.extend_from_slice(&qty.to_le_bytes());
-            b.extend_from_slice(&client_seq.to_le_bytes());
-            b.push(*isolated as u8);
-            b.extend_from_slice(&margin.to_le_bytes());
-        }
-        Op::Cancel { account, order_id } => {
-            b.push(2);
-            b.extend_from_slice(&account.0);
-            b.extend_from_slice(&order_id.0);
-        }
-        Op::Deposit {
-            account,
+            asset,
             addr,
             amount,
             aa_unit,
         } => {
-            b.push(3);
+            b.push(ASSET_DEPOSIT_TAG);
             b.extend_from_slice(&account.0);
+            b.extend_from_slice(&asset.0.to_le_bytes());
             b.extend_from_slice(&amount.to_le_bytes());
             b.extend_from_slice(aa_unit);
             b.extend_from_slice(&(addr.len() as u32).to_le_bytes());
             b.extend_from_slice(addr.as_bytes());
         }
-        Op::Withdraw {
+        Op::AssetWithdraw {
             account,
+            asset,
             amount,
             nonce,
         } => {
-            b.push(4);
+            b.push(ASSET_WITHDRAW_TAG);
             b.extend_from_slice(&account.0);
+            b.extend_from_slice(&asset.0.to_le_bytes());
             b.extend_from_slice(&amount.to_le_bytes());
             b.extend_from_slice(&nonce.to_le_bytes());
         }
         Op::ReportPrice {
             oracle,
-            market,
+            asset,
             price,
         } => {
-            b.push(6);
+            b.push(REPORT_PRICE_TAG);
             b.extend_from_slice(&oracle.0);
-            b.extend_from_slice(&market.0.to_le_bytes());
+            b.extend_from_slice(&asset.0.to_le_bytes());
             b.extend_from_slice(&price.to_le_bytes());
-        }
-        Op::GovDeposit {
-            account,
-            addr,
-            amount,
-            aa_unit,
-        } => {
-            b.push(8);
-            b.extend_from_slice(&account.0);
-            b.extend_from_slice(&amount.to_le_bytes());
-            b.extend_from_slice(aa_unit);
-            b.extend_from_slice(&(addr.len() as u32).to_le_bytes());
-            b.extend_from_slice(addr.as_bytes());
-        }
-        Op::GovWithdraw {
-            account,
-            amount,
-            nonce,
-        } => {
-            b.push(9);
-            b.extend_from_slice(&account.0);
-            b.extend_from_slice(&amount.to_le_bytes());
-            b.extend_from_slice(&nonce.to_le_bytes());
-        }
-        Op::CreateMarket {
-            creator,
-            symbol,
-            tick_size,
-            im_bps,
-            mm_bps,
-            taker_fee_bps,
-            keeper_reward_bps,
-            spot_only,
-            funding_rate,
-            usd_per_unit,
-            funding_cap_bps,
-            min_price,
-            max_price,
-        } => {
-            b.push(10);
-            b.extend_from_slice(&creator.0);
-            b.extend_from_slice(symbol);
-            b.extend_from_slice(&tick_size.to_le_bytes());
-            b.extend_from_slice(&im_bps.to_le_bytes());
-            b.extend_from_slice(&mm_bps.to_le_bytes());
-            b.extend_from_slice(&taker_fee_bps.to_le_bytes());
-            b.extend_from_slice(&keeper_reward_bps.to_le_bytes());
-            b.push(*spot_only as u8);
-            b.push(*funding_rate as u8);
-            b.extend_from_slice(&usd_per_unit.to_le_bytes());
-            b.extend_from_slice(&funding_cap_bps.to_le_bytes());
-            b.extend_from_slice(&min_price.to_le_bytes());
-            b.extend_from_slice(&max_price.to_le_bytes());
         }
         Op::CreateProposal {
             creator,
-            market,
+            asset,
             key,
             value,
         } => {
-            b.push(11);
+            b.push(CREATE_PROPOSAL_TAG);
             b.extend_from_slice(&creator.0);
-            b.extend_from_slice(&market.0.to_le_bytes());
+            b.extend_from_slice(&asset.0.to_le_bytes());
             b.push(*key);
             b.extend_from_slice(&value.to_le_bytes());
         }
@@ -366,12 +319,16 @@ fn encode_op(b: &mut Vec<u8>, op: &Op) {
         Op::Liquidate {
             caller,
             target,
-            market,
+            debt_asset,
+            seize_asset,
+            max_repay,
         } => {
-            b.push(7);
+            b.push(LIQUIDATE_TAG);
             b.extend_from_slice(&caller.0);
             b.extend_from_slice(&target.0);
-            b.extend_from_slice(&market.0.to_le_bytes());
+            b.extend_from_slice(&debt_asset.0.to_le_bytes());
+            b.extend_from_slice(&seize_asset.0.to_le_bytes());
+            b.extend_from_slice(&max_repay.to_le_bytes());
         }
         Op::StakeOracle { account } => {
             b.push(14);
@@ -384,58 +341,201 @@ fn encode_op(b: &mut Vec<u8>, op: &Op) {
         Op::SlashOracle {
             challenger,
             target,
-            market,
+            asset,
         } => {
-            b.push(16);
+            b.push(SLASH_ORACLE_TAG);
             b.extend_from_slice(&challenger.0);
             b.extend_from_slice(&target.0);
-            b.extend_from_slice(&market.0.to_le_bytes());
+            b.extend_from_slice(&asset.0.to_le_bytes());
         }
         Op::UpdateExternalPrice {
             source,
-            market,
+            asset,
             price,
             source_id,
         } => {
             b.push(UPDATE_EXTERNAL_PRICE_TAG);
             b.extend_from_slice(&source.0);
-            b.extend_from_slice(&market.0.to_le_bytes());
+            b.extend_from_slice(&asset.0.to_le_bytes());
             b.extend_from_slice(&price.to_le_bytes());
             b.push(*source_id);
         }
-        Op::Commit {
-            account,
-            commit,
-            ttl_height,
+        Op::CreatePool {
+            creator,
+            asset,
+            rate,
         } => {
-            b.push(COMMIT_TAG);
-            b.extend_from_slice(&account.0);
-            b.extend_from_slice(commit);
-            b.extend_from_slice(&ttl_height.to_le_bytes());
+            b.push(CREATE_POOL_TAG);
+            b.extend_from_slice(&creator.0);
+            b.extend_from_slice(&asset.0.to_le_bytes());
+            b.extend_from_slice(&rate.to_le_bytes());
         }
-        Op::Reveal {
-            account,
-            commit_ref,
-            op,
-            salt,
+        Op::SetCreditLimit {
+            manager,
+            asset,
+            borrower,
+            limit,
         } => {
-            b.push(REVEAL_TAG);
+            b.push(SET_CREDIT_LIMIT_TAG);
+            b.extend_from_slice(&manager.0);
+            b.extend_from_slice(&asset.0.to_le_bytes());
+            b.extend_from_slice(&borrower.0);
+            b.extend_from_slice(&limit.to_le_bytes());
+        }
+        Op::PoolDeposit {
+            account,
+            asset,
+            amount,
+        } => encode_acct_asset_amount(b, POOL_DEPOSIT_TAG, account, asset, *amount),
+        Op::PoolWithdraw {
+            account,
+            asset,
+            shares,
+        } => {
+            b.push(POOL_WITHDRAW_TAG);
             b.extend_from_slice(&account.0);
-            b.extend_from_slice(commit_ref);
-            // Inner payload in the same tagged wire order, so the commit
-            // hash (encode_op(inner) || salt) is derivable from bytes alone.
-            encode_op(b, op);
-            b.extend_from_slice(salt);
+            b.extend_from_slice(&asset.0.to_le_bytes());
+            b.extend_from_slice(&shares.to_le_bytes());
+        }
+        Op::Borrow {
+            account,
+            asset,
+            amount,
+        } => encode_acct_asset_amount(b, BORROW_TAG, account, asset, *amount),
+        Op::Repay {
+            account,
+            asset,
+            amount,
+        } => encode_acct_asset_amount(b, REPAY_TAG, account, asset, *amount),
+        Op::BondExecutor { account, amount } => {
+            b.push(BOND_EXECUTOR_TAG);
+            b.extend_from_slice(&account.0);
+            b.extend_from_slice(&amount.to_le_bytes());
+        }
+        Op::UnbondExecutor { account } => {
+            b.push(UNBOND_EXECUTOR_TAG);
+            b.extend_from_slice(&account.0);
+        }
+        Op::SubmitIntent {
+            account,
+            id,
+            executor,
+            venue,
+            market,
+            buy,
+            qty,
+            limit,
+        } => {
+            b.push(SUBMIT_INTENT_TAG);
+            b.extend_from_slice(&account.0);
+            b.extend_from_slice(&id.to_le_bytes());
+            b.extend_from_slice(&executor.0);
+            b.push(*venue);
+            b.extend_from_slice(&market.to_le_bytes());
+            b.push(u8::from(*buy));
+            b.extend_from_slice(&qty.to_le_bytes());
+            b.extend_from_slice(&limit.to_le_bytes());
+        }
+        Op::CancelIntent { account, id } => {
+            b.push(CANCEL_INTENT_TAG);
+            b.extend_from_slice(&account.0);
+            b.extend_from_slice(&id.to_le_bytes());
+        }
+        Op::VenueReport {
+            executor,
+            account,
+            venue,
+            intent,
+            fill_qty,
+            fill_px,
+            equity,
+            mm,
+        } => {
+            b.push(VENUE_REPORT_TAG);
+            b.extend_from_slice(&executor.0);
+            b.extend_from_slice(&account.0);
+            b.push(*venue);
+            b.extend_from_slice(&intent.to_le_bytes());
+            b.extend_from_slice(&fill_qty.to_le_bytes());
+            b.extend_from_slice(&fill_px.to_le_bytes());
+            b.extend_from_slice(&equity.to_le_bytes());
+            b.extend_from_slice(&mm.to_le_bytes());
+        }
+        Op::SetTrigger {
+            account,
+            id,
+            below_bps,
+            kind,
+            a,
+            b: tb,
+            c,
+        } => {
+            b.push(SET_TRIGGER_TAG);
+            b.extend_from_slice(&account.0);
+            b.push(*id);
+            b.extend_from_slice(&below_bps.to_le_bytes());
+            b.push(*kind);
+            b.extend_from_slice(&a.to_le_bytes());
+            b.extend_from_slice(&tb.to_le_bytes());
+            b.extend_from_slice(&c.to_le_bytes());
+        }
+        Op::CancelTrigger { account, id } => {
+            b.push(CANCEL_TRIGGER_TAG);
+            b.extend_from_slice(&account.0);
+            b.push(*id);
+        }
+        Op::IssueAsset {
+            issuer,
+            symbol,
+            decimals,
+            max_supply,
+            mintable,
+            initial,
+        } => {
+            b.push(ISSUE_ASSET_TAG);
+            b.extend_from_slice(&issuer.0);
+            b.extend_from_slice(symbol);
+            b.push(*decimals);
+            b.extend_from_slice(&max_supply.to_le_bytes());
+            b.push(u8::from(*mintable));
+            b.extend_from_slice(&initial.to_le_bytes());
+        }
+        Op::Mint {
+            issuer,
+            asset,
+            amount,
+        } => {
+            b.push(MINT_TAG);
+            b.extend_from_slice(&issuer.0);
+            b.extend_from_slice(&asset.0.to_le_bytes());
+            b.extend_from_slice(&amount.to_le_bytes());
+        }
+        Op::Transfer {
+            from,
+            to,
+            asset,
+            amount,
+        } => {
+            b.push(TRANSFER_TAG);
+            b.extend_from_slice(&from.0);
+            b.extend_from_slice(&to.0);
+            b.extend_from_slice(&asset.0.to_le_bytes());
+            b.extend_from_slice(&amount.to_le_bytes());
         }
     }
 }
 
-/// Commit-reveal binding (doc 03 §2.3.1): sha256(op_bytes(inner) || salt).
-pub fn reveal_commit_hash(inner: &Op, salt: &[u8; 32]) -> [u8; 32] {
-    let mut buf = Vec::new();
-    encode_op(&mut buf, inner);
-    buf.extend_from_slice(salt);
-    sha256(&buf)
+fn encode_acct_asset_amount(
+    b: &mut Vec<u8>,
+    tag: u8,
+    account: &AccountId,
+    asset: &AssetId,
+    amount: Usd,
+) {
+    b.push(tag);
+    b.extend_from_slice(&account.0);
+    b.extend_from_slice(&asset.0.to_le_bytes());
+    b.extend_from_slice(&amount.to_le_bytes());
 }
 
 pub fn unit_id(unit: &Unit) -> UnitId {
@@ -496,21 +596,30 @@ impl SigVerifier {
 fn account_matches(unit: &Unit) -> bool {
     let expected = account_id_from_pubkey(&unit.pubkey);
     match &unit.op {
-        Op::Place { account, .. }
-        | Op::Cancel { account, .. }
-        | Op::Deposit { account, .. }
-        | Op::Withdraw { account, .. }
-        | Op::GovDeposit { account, .. }
-        | Op::GovWithdraw { account, .. } => *account == expected,
+        Op::AssetDeposit { account, .. } | Op::AssetWithdraw { account, .. } => {
+            *account == expected
+        }
         Op::StakeOracle { account } | Op::UnstakeOracle { account } => *account == expected,
         Op::SlashOracle { challenger, .. } => *challenger == expected,
-        Op::Commit { account, .. } | Op::Reveal { account, .. } => *account == expected,
         Op::UpdateExternalPrice { source, .. } => *source == expected,
         Op::Liquidate { caller, .. } | Op::FinalizeProposal { caller, .. } => *caller == expected,
         Op::ReportPrice { oracle, .. } => *oracle == expected,
-        Op::CreateMarket { creator, .. } => *creator == expected,
         Op::CreateProposal { creator, .. } => *creator == expected,
         Op::Vote { voter, .. } => *voter == expected,
+        Op::CreatePool { creator, .. } => *creator == expected,
+        Op::SetCreditLimit { manager, .. } => *manager == expected,
+        Op::PoolDeposit { account, .. }
+        | Op::PoolWithdraw { account, .. }
+        | Op::Borrow { account, .. }
+        | Op::Repay { account, .. } => *account == expected,
+        Op::BondExecutor { account, .. }
+        | Op::UnbondExecutor { account }
+        | Op::SubmitIntent { account, .. }
+        | Op::CancelIntent { account, .. } => *account == expected,
+        Op::VenueReport { executor, .. } => *executor == expected,
+        Op::SetTrigger { account, .. } | Op::CancelTrigger { account, .. } => *account == expected,
+        Op::IssueAsset { issuer, .. } | Op::Mint { issuer, .. } => *issuer == expected,
+        Op::Transfer { from, .. } => *from == expected,
     }
 }
 
@@ -630,10 +739,10 @@ impl Dag {
             return Err(DagError::TooManyParents);
         }
         // Address-length gate BEFORE signature verification / buffering: a
-        // Deposit/GovDeposit with an oversized withdrawal addr must be
+        // AssetDeposit with an oversized withdrawal addr must be
         // rejected on every path, including the orphan buffer.
         match &unit.op {
-            Op::Deposit { addr, .. } | Op::GovDeposit { addr, .. } if addr.len() > MAX_ADDR_LEN => {
+            Op::AssetDeposit { addr, .. } if addr.len() > MAX_ADDR_LEN => {
                 return Err(DagError::AddrTooLong);
             }
             _ => {}
@@ -870,7 +979,8 @@ mod tests {
         );
         sign_unit(
             parents,
-            Op::Deposit {
+            Op::AssetDeposit {
+                asset: minuend_types::COLLATERAL_ASSET,
                 account,
                 addr: test_addr(aa),
                 amount: USD_SCALE as i128,
@@ -946,7 +1056,8 @@ mod tests {
         );
         let u = sign_unit(
             vec![g, g, g],
-            Op::Deposit {
+            Op::AssetDeposit {
+                asset: minuend_types::COLLATERAL_ASSET,
                 account,
                 addr: test_addr(1),
                 amount: 1,
@@ -960,7 +1071,8 @@ mod tests {
         ));
         let u2 = sign_unit(
             vec![],
-            Op::Deposit {
+            Op::AssetDeposit {
+                asset: minuend_types::COLLATERAL_ASSET,
                 account,
                 addr: test_addr(2),
                 amount: 1,
@@ -1031,7 +1143,8 @@ mod tests {
         let mk = |addr: String| {
             sign_unit(
                 vec![genesis_id()],
-                Op::GovDeposit {
+                Op::AssetDeposit {
+                    asset: minuend_types::PERP_ASSET_ID,
                     account,
                     addr,
                     amount: 7,
@@ -1058,7 +1171,8 @@ mod tests {
         let long = "A".repeat(129);
         let u = sign_unit(
             vec![genesis_id()],
-            Op::Deposit {
+            Op::AssetDeposit {
+                asset: minuend_types::COLLATERAL_ASSET,
                 account,
                 addr: long.clone(),
                 amount: 1,
@@ -1067,10 +1181,11 @@ mod tests {
             &sk(6),
         );
         assert_eq!(dag_insert_check(u), Err(DagError::AddrTooLong));
-        // GovDeposit is bound by the same cap.
+        // PERP AssetDeposit is bound by the same cap.
         let ug = sign_unit(
             vec![genesis_id()],
-            Op::GovDeposit {
+            Op::AssetDeposit {
+                asset: minuend_types::PERP_ASSET_ID,
                 account,
                 addr: long,
                 amount: 1,
@@ -1082,7 +1197,8 @@ mod tests {
         // Boundary: exactly 128 chars is legal.
         let ok = sign_unit(
             vec![genesis_id()],
-            Op::Deposit {
+            Op::AssetDeposit {
+                asset: minuend_types::COLLATERAL_ASSET,
                 account,
                 addr: "A".repeat(MAX_ADDR_LEN),
                 amount: 1,
@@ -1116,7 +1232,8 @@ mod tests {
         );
         let impostor = sign_unit(
             vec![fake],
-            Op::Deposit {
+            Op::AssetDeposit {
+                asset: minuend_types::COLLATERAL_ASSET,
                 account,
                 addr: test_addr(1),
                 amount: 2 * USD_SCALE as i128,
