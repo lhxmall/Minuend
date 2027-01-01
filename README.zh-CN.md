@@ -2,14 +2,16 @@
 
 > **USDC V2 开发检查点（非生产）：** [最新实现范围和验收门槛](docs/USDC-V2-STATUS.md) · [文档目录](docs/README.md) · [统一账户方案](UNIFIED-ACCOUNT.md)。旧第一阶段协议与 USDC V2 隔离，实验路径禁止真实入账和最终化。
 
-# MINUEND — 结算到 Obyte 的统一账户链
+# Coalesce — 结算到 Obyte 的统一账户链
+
+Coalesce 原名 Minuend。命令、Rust 包名和协议标识保持不变，例如 `minuend-watch` 和 `minuend-v2`。
 
 > [V2 USDC 独立账本、离线演练与只读探测](tools/ua/README.md) 从零余额启动。下文的第一阶段链仍使用 Obyte 原生币，并保留借贷。
 
-> **主仓库在 [Radicle](https://app.radicle.xyz/nodes/iris.radicle.network/rad:zAs3weuZxWLfezSjKYcdsyXuEGKY)：** `rad:zAs3weuZxWLfezSjKYcdsyXuEGKY`——issue、patch 和 CI 都在那里，GitHub 只是镜像。
+> **主仓库在 [Radicle](https://app.radicle.xyz/nodes/iris.radicle.network/rad:zAs3weuZxWLfezSjKYcdsyXuEGKY)：** `rad:zAs3weuZxWLfezSjKYcdsyXuEGKY`——issue、patch 和 CI 都在那里，[GitHub](https://github.com/lhxmall/coalesce) 是镜像。
 > 克隆：`rad clone rad:zAs3weuZxWLfezSjKYcdsyXuEGKY`
 
-MINUEND 是一条**统一账户链**的研究实现：一条乐观 DAG 侧链，每个账户在
+Coalesce 是一条**统一账户链**的研究实现：一条乐观 DAG 侧链，每个账户在
 同一张资产负债表里持有多种资产——从 Obyte 存进来的资产、链上自己发行的
 资产、从借贷池借的钱，以及由押了保证金的执行器上报的外部场所
 （Hyperliquid、Lighter）仓位——由一个健康度决定账户能做什么。状态根定期

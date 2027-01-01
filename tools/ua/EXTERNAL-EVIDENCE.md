@@ -1,6 +1,6 @@
 # 外部到账证据审查
 
-[PR 61](https://github.com/lhxmall/Minuend/pull/61) 的 [方案](https://github.com/lhxmall/Minuend/blob/8524c4d/UNIFIED-ACCOUNT.md) 与 [验收](https://github.com/lhxmall/Minuend/blob/8524c4d/UNIFIED-ACCOUNT-START.md) 要求争议能独立判定。当前真实入口 crates/minuend-dag/src/v2.rs 不接受外部入金。旧 Obyte 凭证、执行者签名和 API 都不能启用余额。
+[PR 61](https://github.com/lhxmall/coalesce/pull/61) 的 [方案](https://github.com/lhxmall/coalesce/blob/8524c4d/UNIFIED-ACCOUNT.md) 与 [验收](https://github.com/lhxmall/coalesce/blob/8524c4d/UNIFIED-ACCOUNT-START.md) 要求争议能独立判定。当前真实入口 crates/minuend-dag/src/v2.rs 不接受外部入金。旧 Obyte 凭证、执行者签名和 API 都不能启用余额。
 
 ## 逐笔核对能排除什么
 

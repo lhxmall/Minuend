@@ -37,7 +37,7 @@ Ed25519 与 secp256k1 均不是抗量子签名。建议为新实例设计签名 
 
 - ML-DSA： [NIST FIPS 204](https://csrc.nist.gov/pubs/fips/204/final)。备选哈希签名标准：[FIPS 205](https://csrc.nist.gov/pubs/fips/205/final)。
 - AA： [Oscript 参考](https://developer.obyte.org/autonomous-agents/oscript-language-reference) 原生验签不支持 ML-DSA。研究平台原生支持、可验证的抗量子有效性证明或基于审查过的哈希签名方案及 Merkle 承诺；验证计算、消息大小、一次性状态管理及恢复安全。不自行创造签名算法，不把单纯 Merkle 成员证明当签名。
-- Obyte 主网及外部 HL/Lighter 的账户、签名和最终性安全不由 Minuend 单独控制。即使 Rust 双签完成，也不能宣称整网、外部资产或 AA 结算端到端抗量子。
+- Obyte 主网及外部 HL/Lighter 的账户、签名和最终性安全不由 Coalesce 单独控制。即使 Rust 双签完成，也不能宣称整网、外部资产或 AA 结算端到端抗量子。
 - 启用前必须在 Rust 与 AA 强制同一套授权，拒绝缺签、跨域、跨实例、套件降级、旧签迁移及密钥替换攻击，并审计权威状态、持久化、争议和退出路径。
 
 ## 5. 下一步

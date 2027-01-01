@@ -2,14 +2,16 @@ English | [简体中文](README.zh-CN.md)
 
 > **USDC V2 development checkpoint (not production):** [current scope and release gates](docs/USDC-V2-STATUS.md), [documentation index](docs/README.md), [unified account design](UNIFIED-ACCOUNT.md). Legacy phase-one protocol remains separate; no external funds or finalization are enabled in the experimental V2 path.
 
-# MINUEND — a unified-account chain settling to Obyte
+# Coalesce — a unified-account chain settling to Obyte
+
+Coalesce was previously called Minuend. Existing commands, crate names and protocol identifiers such as `minuend-watch` and `minuend-v2` remain unchanged.
 
 > [V2 USDC simulation and read-only probes](tools/ua/README.md) use an isolated ledger. The phase-one chain described below still uses Obyte base and lending.
 
-> **Primary repository is on [Radicle](https://app.radicle.xyz/nodes/iris.radicle.network/rad:zAs3weuZxWLfezSjKYcdsyXuEGKY):** `rad:zAs3weuZxWLfezSjKYcdsyXuEGKY` — issues, patches and CI live there; GitHub is a mirror.
+> **Primary repository is on [Radicle](https://app.radicle.xyz/nodes/iris.radicle.network/rad:zAs3weuZxWLfezSjKYcdsyXuEGKY):** `rad:zAs3weuZxWLfezSjKYcdsyXuEGKY` — issues, patches and CI live there; [GitHub](https://github.com/lhxmall/coalesce) is a mirror.
 > Clone: `rad clone rad:zAs3weuZxWLfezSjKYcdsyXuEGKY`
 
-MINUEND is a research implementation of a **unified-account chain**: an
+Coalesce is a research implementation of a **unified-account chain**: an
 optimistic DAG sidechain where every account holds many assets in one
 balance sheet — deposits from Obyte, assets issued on the chain itself,
 loans from lending pools and positions held at external venues

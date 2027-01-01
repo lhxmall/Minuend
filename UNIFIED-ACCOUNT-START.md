@@ -1,19 +1,19 @@
-# Minuend 统一账户：从哪开始
+# Coalesce 统一账户：从哪开始
 
 > **2026-12-27：开发检查点而非主网验收。** 当前分支为 `dev/usdc-v2-hl-lighter`，基于 6537a502 并整合原设计文档。已经有真实 V2 原生运行入口；模拟仅提供测试事件。下文原始启动步骤保留为阶段一研究基线记录，不是当前分支的最新运行说明。
 >
 > 从当前分支复现离线测试：
 >
 > ```sh
-> git clone --recurse-submodules --branch dev/usdc-v2-hl-lighter https://github.com/lhxmall/Minuend.git Minuend-v2
-> cd Minuend-v2
+> git clone --recurse-submodules --branch dev/usdc-v2-hl-lighter https://github.com/lhxmall/coalesce.git coalesce-v2
+> cd coalesce-v2
 > cargo test --locked -p minuend-usdc-v2
 > node --test tools/ua/*.test.mjs obyte-local/test_usdc_v2.js
 > ```
 >
 > 完整运行参数见 [真实入口与演练](tools/ua/README.md)，实验 AA 的固定依赖见 [离线复现](obyte-local/experimental/README.md)。不得使用真实资金、私钥或部署；最终准入条件见 [当前状态](docs/USDC-V2-STATUS.md)。
 
-[账户设计](UNIFIED-ACCOUNT.md) · 研究基线：[unified-account-phase1](https://github.com/lhxmall/Minuend/tree/unified-account-phase1)（`6537a502`）· 2026-12-20
+[账户设计](UNIFIED-ACCOUNT.md) · 研究基线：[unified-account-phase1](https://github.com/lhxmall/coalesce/tree/unified-account-phase1)（`6537a502`）· 2026-12-20
 
 **第一件事：让一笔 USDC 从用户的智能账户进场，再退回同一个账户，账上始终只有一份钱。** 先改账本，再在 Hyperliquid（HL）和 Lighter 分别做这个实验。能进不能出，就先不做自动开仓；两端都能进出，也不等于能跨链共用保证金。
 
@@ -24,8 +24,8 @@
 在自己的 GitHub 仓库开发，**建分支，不用 Fork**。下面在新目录复现基线，不改现有工作区。用装有 Rust stable、Node.js 20 和原生编译工具的 Linux 环境跑 AA 测试。
 
 ```sh
-git clone --recurse-submodules --branch unified-account-phase1 https://github.com/lhxmall/Minuend.git Minuend-v2
-cd Minuend-v2
+git clone --recurse-submodules --branch unified-account-phase1 https://github.com/lhxmall/coalesce.git coalesce-v2
+cd coalesce-v2
 git switch -c unified-account-v2 6537a502
 cargo test --workspace
 npm install --prefix vendor/aa-testkit --no-audit --no-fund
@@ -37,7 +37,7 @@ node obyte-local/test_dispute_risk_aa.js
 
 首个改动通过验收并提交后，执行 `git push -u origin unified-account-v2`。先对照 `unified-account-phase1` 审查增量，不把整条研究线顺带合入 `main`。
 
-其他账号需要独立副本时，才在 [GitHub 点 Fork](https://docs.github.com/zh/pull-requests/collaborating-with-pull-requests/working-with-forks/fork-a-repo)，选不同的所有者，取消「只复制默认分支」，从副本里的 `unified-account-phase1` 开发。若只复制了 `main`，可在副本的本地仓库执行 `git fetch https://github.com/lhxmall/Minuend.git refs/heads/unified-account-phase1`，再从 `6537a502` 建分支。
+其他账号需要独立副本时，才在 [GitHub 点 Fork](https://docs.github.com/zh/pull-requests/collaborating-with-pull-requests/working-with-forks/fork-a-repo)，选不同的所有者，取消「只复制默认分支」，从副本里的 `unified-account-phase1` 开发。若只复制了 `main`，可在副本的本地仓库执行 `git fetch https://github.com/lhxmall/coalesce.git refs/heads/unified-account-phase1`，再从 `6537a502` 建分支。
 
 **本地 EVM fork 是另一件事。** 它能用来测授权、限额和重复提交；复制 EVM 状态不会让另一侧 Core 替你撮合、清算或退款。涉及 Core 的验收必须有对应网络的真实结果。
 
@@ -60,11 +60,11 @@ node obyte-local/test_dispute_risk_aa.js
 node obyte-local/tools/check_aa_complexity.js obyte-local/agents/*.aa
 ```
 
-首个改动验收：重跑第 1 节的 Rust、AA 地址、数学和风险争议检查，补跑 `node obyte-local/test_settlement_aa.js` 与 `node obyte-local/test_vault_withdraw_aa.js`，附上复杂度差异。研究分支的 [CI](https://github.com/lhxmall/Minuend/blob/unified-account-phase1/.github/workflows/ci.yml) 没覆盖全部风险 AA；仅看 `main` 的 CI 不能验收这次改造。
+首个改动验收：重跑第 1 节的 Rust、AA 地址、数学和风险争议检查，补跑 `node obyte-local/test_settlement_aa.js` 与 `node obyte-local/test_vault_withdraw_aa.js`，附上复杂度差异。研究分支的 [CI](https://github.com/lhxmall/coalesce/blob/unified-account-phase1/.github/workflows/ci.yml) 没覆盖全部风险 AA；仅看 `main` 的 CI 不能验收这次改造。
 
 ## 3. 第一次实测：先收回钱，再开仓
 
-注册时由用户签名绑定 Minuend 身份、网络和各自的专属智能账户，不由节点生成并保管一把万能私钥。测试账户只允许向绑定的场所入金、按限价和数量交易、只减仓及原路提回。验证签名时绑定链、合约、账户、动作、金额上限、截止时间与一次性序号。用另一个执行器重复提交、修改收款人或在撤权后提交，合约都必须拒绝。
+注册时由用户签名绑定 Coalesce 身份、网络和各自的专属智能账户，不由节点生成并保管一把万能私钥。测试账户只允许向绑定的场所入金、按限价和数量交易、只减仓及原路提回。验证签名时绑定链、合约、账户、动作、金额上限、截止时间与一次性序号。用另一个执行器重复提交、修改收款人或在撤权后提交，合约都必须拒绝。
 
 ### 只读调查结果
 

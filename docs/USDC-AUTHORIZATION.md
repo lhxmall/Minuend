@@ -24,7 +24,7 @@ minuend-watch v2 apply-user signed DIR HEIGHT PIN 接收 nonce、op、signature�
 | V2 DAG | v2/review.rs 的 Node 只有 parents 和 op。单一 owner 对锚定前头及排序节点 ID 集签一次。review-batch/v2 只读，commit-batch/v2 才能写入。节点没有各自的签名、用户或委托证明。当前能力限单一所有者策略。 |
 | 实验 AA | batch_auth.aa 用创世固定的 owner_spki 验证 secp256k1 外层消息，绑定 AA 地址和暂存记录。它承诺 Ed25519 字节，没有验证该签名。触发者可以转交授权。两把公钥同在一个配置内不能证明两者归属，配置也不能证明谁有权登记该场所账户。 |
 
-[PR #61 方案第 31–34 行](https://github.com/lhxmall/Minuend/blob/8524c4d/UNIFIED-ACCOUNT.md#L31-L34)要求用户掌握主密钥，执行器只能报告。[启动指南第 38–40 行](https://github.com/lhxmall/Minuend/blob/8524c4d/UNIFIED-ACCOUNT-START.md#L38-L40)要求升级版本和争议谓词，[第 54 行](https://github.com/lhxmall/Minuend/blob/8524c4d/UNIFIED-ACCOUNT-START.md#L54)要求用户签名绑定账户、限制授权和防重放。文档没有授予批次提交人代签权。现有 docs/PROTOCOL.md 第 29 行规定 Ed25519 逐操作准入。直接把 owner_spki 当用户键会改变协议与权限。
+[PR #61 方案第 31–34 行](https://github.com/lhxmall/coalesce/blob/8524c4d/UNIFIED-ACCOUNT.md#L31-L34)要求用户掌握主密钥，执行器只能报告。[启动指南第 38–40 行](https://github.com/lhxmall/coalesce/blob/8524c4d/UNIFIED-ACCOUNT-START.md#L38-L40)要求升级版本和争议谓词，[第 54 行](https://github.com/lhxmall/coalesce/blob/8524c4d/UNIFIED-ACCOUNT-START.md#L54)要求用户签名绑定账户、限制授权和防重放。文档没有授予批次提交人代签权。现有 docs/PROTOCOL.md 第 29 行规定 Ed25519 逐操作准入。直接把 owner_spki 当用户键会改变协议与权限。
 
 ## 实测边界
 

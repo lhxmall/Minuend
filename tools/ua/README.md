@@ -1,6 +1,6 @@
-# Minuend V2 · USDC 独立账本与回款演练
+# Coalesce V2 · USDC 独立账本与回款演练
 
-基线为 `unified-account-phase1` 的 `6537a502`。设计见 [账户方案](https://github.com/lhxmall/Minuend/blob/8524c4d/UNIFIED-ACCOUNT.md) 和 [验收指南](https://github.com/lhxmall/Minuend/blob/8524c4d/UNIFIED-ACCOUNT-START.md)。这是可以独立运行的离线实验，只有 `probe`、`receipt` 和 `observe` 会访问固定的公开测试环境。没有签名、提交、部署、自动调仓、主网或跨链 LP 路径。
+基线为 `unified-account-phase1` 的 `6537a502`。设计见 [账户方案](https://github.com/lhxmall/coalesce/blob/8524c4d/UNIFIED-ACCOUNT.md) 和 [验收指南](https://github.com/lhxmall/coalesce/blob/8524c4d/UNIFIED-ACCOUNT-START.md)。这是可以独立运行的离线实验，只有 `probe`、`receipt` 和 `observe` 会访问固定的公开测试环境。没有签名、提交、部署、自动调仓、主网或跨链 LP 路径。
 
 ## 在仓库根目录复现
 
