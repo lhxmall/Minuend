@@ -195,3 +195,29 @@ test('observe reads public account state, filters fills and rejects EOAs', async
   await assert.rejects(observe(account), /smart account/)
   await assert.rejects(observe(account, '0x00'), /invalid cloid/)
 })
+
+test('preserve HL reported PnL separately and count builder fee only once', () => {
+  const { e, intent } = orderFixture()
+  assert.equal(auditOrder(intent, e).venueReport.fills[0].closedPnlRaw, null)
+  Object.assign(e.fills[0], { closedPnl: '-0.000001', fee: '0.010001', builderFee: '0.003' })
+  const report = auditOrder(intent, e)
+  assert.equal(report.feesE6, '10001')
+  assert.deepEqual(report.venueReport, { source: 'unverified_hl_user_fills', settlementEligible: false,
+    fills: [{ tid: 42, sizeBtcE8: '100000', priceUsdE6: '70001000000', notionalUsdE6: '70001000',
+      builderFeeUsdcE6: '3000', closedPnlRaw: '-0.000001', feeUsdcE6: '10001' }] })
+  assert.equal(report.collateralCredit, '0')
+  e.fills[0].feeToken = 'OTHER'
+  assert.throws(() => auditOrder(intent, e))
+})
+
+test('opening entry uses actual fill weights and is absent on reductions', () => {
+  const { e, intent } = orderFixture()
+  assert.equal(auditOrder(intent, e).localExecution.openingEntryUsdE6Ratio, null)
+  intent.reduceOnly = e.orderStatus.order.order.reduceOnly = false
+  e.before.assetPositions = []
+  e.after = state('-0.001', 15)
+  Object.assign(e.fills[0], { startPosition: '0', sz: '0.0003' })
+  e.fills.push({ ...e.fills[0], tid: 43, px: '70003', sz: '0.0007', startPosition: '-0.0003' })
+  assert.deepEqual(auditOrder(intent, e).localExecution, { notionalUsdE6: '70002400',
+    openingEntryUsdE6Ratio: { numerator: '7000240000000000', denominator: '100000' } })
+})

@@ -1,6 +1,6 @@
 //! Native assets and transfers (unified account E5).
 //!
-//! Anyone may issue an asset on Minuend itself: a supply cap, whether the
+//! Anyone may issue an asset on Coalesce itself: a supply cap, whether the
 //! issuer may mint more later, and an initial amount credited to the
 //! issuer. A new asset gets the registry defaults of
 //! [`AssetInfo::native`]: 100% haircut and `collateral: false`, so it adds

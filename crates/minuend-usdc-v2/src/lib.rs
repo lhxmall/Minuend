@@ -4,6 +4,7 @@ use minuend_types::sha256;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod pnl;
 pub mod risk;
 pub mod signed;
 
@@ -161,6 +162,49 @@ pub enum Outcome {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Event {
+    /// Replace one revoked, unsent portfolio hold with exact local slices.
+    PortfolioSplitV1 {
+        id: String,
+        receipt: Receipt,
+        nonce_invalidated: bool,
+        wallet: Delta,
+        legs: Vec<risk::PortfolioLeg>,
+    },
+    PortfolioReserveV1 {
+        scenario: risk::PortfolioScenario,
+        permit: Permit,
+        block: u64,
+        allocation: risk::PortfolioAllocation,
+    },
+    RiskReserveV1 {
+        scenario: risk::BtcCrossScenario,
+        permit: Permit,
+        block: u64,
+        amount: Units,
+    },
+    /// Non-settling BTC cross execution journal, local rehearsal only.
+    BtcCrossFillV1 {
+        binding: Binding,
+        fill_id: String,
+        block: u64,
+        buy: bool,
+        reduce_only: bool,
+        start_e8: String,
+        size_e8: Units,
+        price_e6: Units,
+        fee_e6: Units,
+    },
+    EthCrossFillV1 {
+        binding: Binding,
+        fill_id: String,
+        block: u64,
+        buy: bool,
+        reduce_only: bool,
+        start_e8: String,
+        size_e8: Units,
+        price_e6: Units,
+        fee_e6: Units,
+    },
     /// Local faucet fixture only. No external evidence verifier is installed.
     SimulateFunding {
         receipt: Receipt,
@@ -284,7 +328,17 @@ struct Hold {
 }
 
 #[derive(Default)]
+struct CrossBook {
+    fills: BTreeSet<String>,
+    position: i64,
+    execution_fees: u64,
+    fifo: pnl::Fifo,
+}
+
+#[derive(Default)]
 struct Book {
+    btc: CrossBook,
+    eth: CrossBook,
     available: u64,
     core: u64,
     deposited: u64,
@@ -293,6 +347,9 @@ struct Book {
     lost: u64,
     wallet: u64,
     core_balance: u64,
+    // Replay-only flows, not balances. MAX_EVENTS * u64::MAX fits in u128.
+    refunded: u128,
+    returned: u128,
     block: u64,
     nonce: u64,
     revoked: u64,
@@ -414,6 +471,66 @@ impl Book {
                 self.wallet = next;
                 self.deposited = add(self.deposited, amount.0)?;
                 self.available = add(self.available, amount.0)?;
+            }
+            Event::PortfolioSplitV1 { .. }
+            | Event::PortfolioReserveV1 { .. }
+            | Event::RiskReserveV1 { .. } => {
+                return Err("risk reservation requires pinned rehearsal")
+            }
+            Event::BtcCrossFillV1 {
+                binding: scope,
+                fill_id,
+                block,
+                buy,
+                reduce_only,
+                start_e8,
+                size_e8,
+                price_e6,
+                fee_e6,
+            }
+            | Event::EthCrossFillV1 {
+                binding: scope,
+                fill_id,
+                block,
+                buy,
+                reduce_only,
+                start_e8,
+                size_e8,
+                price_e6,
+                fee_e6,
+            } => {
+                self.observe(*block)?;
+                let (market, other) = if matches!(event, Event::BtcCrossFillV1 { .. }) {
+                    (&mut self.btc, &self.eth)
+                } else {
+                    (&mut self.eth, &self.btc)
+                };
+                require(
+                    scope == binding
+                        && valid_id(fill_id)
+                        && !other.fills.contains(fill_id)
+                        && market.fills.insert(fill_id.clone()),
+                    "wrong scope or duplicate fill",
+                )?;
+                require(
+                    *start_e8 == market.position.to_string() && price_e6.0 > 0 && size_e8.0 > 0,
+                    "invalid fill or starting position",
+                )?;
+                let qty = i64::try_from(size_e8.0).map_err(|_| "fill too large")?;
+                let delta = if *buy { qty } else { -qty };
+                if *reduce_only {
+                    require(
+                        market.position.signum() != delta.signum()
+                            && size_e8.0 <= market.position.unsigned_abs(),
+                        "invalid reduce-only fill",
+                    )?;
+                }
+                market.fifo.record(market.position, delta, price_e6.0);
+                market.position = market
+                    .position
+                    .checked_add(delta)
+                    .ok_or("position overflow")?;
+                market.execution_fees = add(market.execution_fees, fee_e6.0)?;
             }
             Event::RevokeThrough { nonce, block } => {
                 self.observe(*block)?;
@@ -575,6 +692,11 @@ impl Book {
                     wallet.check(self.wallet, next)?;
                     self.wallet = next;
                     self.available = add(self.available, h.amount)?;
+                    if matches!(h.phase, Phase::Refund(..)) {
+                        self.refunded += u128::from(h.amount);
+                    } else {
+                        self.returned += u128::from(h.amount);
+                    }
                 } else {
                     wallet.check(self.wallet, self.wallet)?;
                     self.lost = add(self.lost, h.amount)?;
@@ -661,6 +783,22 @@ impl Book {
             };
             rows.push((format!("{kind}:{id}"), h.amount.to_string()));
         }
+        for (name, market) in [("btc", &self.btc), ("eth", &self.eth)] {
+            if !market.fills.is_empty() {
+                rows.push((
+                    format!("{name}_cross_v1:position_e8"),
+                    market.position.to_string(),
+                ));
+                rows.push((
+                    format!("{name}_cross_v1:fees_e6"),
+                    market.execution_fees.to_string(),
+                ));
+                rows.push((
+                    format!("{name}_cross_v1:count"),
+                    market.fills.len().to_string(),
+                ));
+            }
+        }
         rows.sort_unstable();
         let root = hash(&(
             domain, USDC, DECIMALS, b.venue, b.chain, &b.token, &b.account, &b.epoch, &rows,
@@ -698,6 +836,13 @@ pub fn simulate(journal: &Journal) -> Result<Checkpoint> {
         ..Book::default()
     };
     for event in &journal.events {
+        require(
+            !matches!(
+                event,
+                Event::BtcCrossFillV1 { .. } | Event::EthCrossFillV1 { .. }
+            ),
+            "fill requires native rehearsal",
+        )?;
         book.apply(&journal.binding, event)?;
         book.check_supply()?;
     }
@@ -732,6 +877,93 @@ pub struct State {
     events: Vec<Event>,
 }
 
+/// Read-only view of one pinned snapshot. Custody includes reservations.
+/// Delivered totals are cumulative flows and must not be added to balances.
+#[derive(Serialize)]
+pub struct AccountStatus {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    active_holds_v1: Option<Vec<ActiveHold>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    transfer_events_v1: Vec<Event>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    btc_fills_v1: Vec<Event>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    eth_fills_v1: Vec<Event>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    eth_cross_v1: Option<CrossStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unsent_risk_hold: Option<RiskHoldStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    btc_cross_v1: Option<CrossStatus>,
+    height: usize,
+    previous_commitment: Option<String>,
+    mode: Mode,
+    checkpoint: Checkpoint,
+    wallet_balance: Units,
+    core_balance: Units,
+    available: Units,
+    core_available: Units,
+    reserved: Units,
+    queued_to_core: Units,
+    queued_to_wallet: Units,
+    pending_refund: Units,
+    pending_return: Units,
+    refunded_total: String,
+    returned_total: String,
+}
+
+/// Amount still outstanding at the pinned height, never additional cash.
+#[derive(Serialize)]
+struct ActiveHold {
+    id: String,
+    action: Action,
+    phase: &'static str,
+    amount_e6: Units,
+    request: Option<String>,
+    phase_block: Option<String>,
+}
+
+/// A subset of reserved cash. Its original scenario is never current evidence.
+#[derive(Serialize)]
+struct RiskHoldStatus {
+    id: String,
+    amount_e6: Units,
+    reserved_at_height: usize,
+    scenario_at_reservation: risk::BtcCrossScenario,
+    position_matches: bool,
+    revoked: bool,
+    expired_at_observed_block: bool,
+}
+
+#[derive(Serialize)]
+struct CrossStatus {
+    position_e8: String,
+    reported_fees_e6: Units,
+    fifo_v1: pnl::Attribution,
+    attribution_source: &'static str,
+    fee_source: &'static str,
+    venue_realized_pnl: Option<String>,
+    settlement_eligible: bool,
+    fill_count: usize,
+    settled: bool,
+}
+
+impl CrossBook {
+    fn status(&self) -> Option<CrossStatus> {
+        (!self.fills.is_empty()).then(|| CrossStatus {
+            position_e8: self.position.to_string(),
+            reported_fees_e6: Units(self.execution_fees),
+            fifo_v1: self.fifo.attribution(self.execution_fees),
+            attribution_source: "local_fifo_replay",
+            fee_source: "unverified_rehearsal_fills",
+            venue_realized_pnl: None,
+            settlement_eligible: false,
+            fill_count: self.fills.len(),
+            settled: false,
+        })
+    }
+}
+
 impl State {
     pub fn genesis(mode: Mode, binding: Binding) -> Result<Self> {
         binding.check()?;
@@ -748,6 +980,328 @@ impl State {
     }
 
     pub fn replay(&self, expected: Mode) -> Result<Checkpoint> {
+        self.replay_book(expected).map(|(_, checkpoint)| checkpoint)
+    }
+
+    /// Only the ordered test inputs from a pinned rehearsal, never a trusted balance.
+    pub fn rehearsal_events(&self, pin: &str) -> Result<&[Event]> {
+        let head = self.replay(Mode::Rehearsal)?;
+        require(head.commitment == pin, "history commitment mismatch")?;
+        Ok(&self.events)
+    }
+
+    /// Derive a bounded page and its closing pin from the same verified head.
+    pub fn rehearsal_page(mut self, pin: &str, start: usize) -> Result<(Vec<Event>, String)> {
+        self.rehearsal_events(pin)?;
+        require(start <= self.height(), "future checkpoint")?;
+        self.events.truncate(start.saturating_add(64));
+        let end = self.replay(Mode::Rehearsal)?;
+        Ok((self.events.split_off(start), end.commitment))
+    }
+
+    /// Verify the selected history before replaying its exact prefix. Never
+    /// take an unrelated snapshot at the same height as evidence of ancestry.
+    pub fn status_at(
+        self,
+        expected: Mode,
+        head_pin: &str,
+        height: usize,
+        prefix_pin: &str,
+    ) -> Result<AccountStatus> {
+        self.status_at_detail(expected, head_pin, height, prefix_pin, false)
+    }
+
+    pub fn status_at_detail(
+        mut self,
+        expected: Mode,
+        head_pin: &str,
+        height: usize,
+        prefix_pin: &str,
+        holds: bool,
+    ) -> Result<AccountStatus> {
+        require(height <= self.height(), "future checkpoint")?;
+        let head = self.replay(expected)?;
+        require(head.commitment == head_pin, "history commitment mismatch")?;
+        self.events.truncate(height);
+        self.status_detail(expected, prefix_pin, holds)
+    }
+
+    pub fn status(&self, expected: Mode, pin: &str) -> Result<AccountStatus> {
+        self.status_detail(expected, pin, false)
+    }
+
+    pub fn status_with_holds(&self, expected: Mode, pin: &str) -> Result<AccountStatus> {
+        self.status_detail(expected, pin, true)
+    }
+
+    fn status_detail(&self, expected: Mode, pin: &str, holds: bool) -> Result<AccountStatus> {
+        let (book, checkpoint) = self.replay_book(expected)?;
+        require(checkpoint.commitment == pin, "replay commitment mismatch")?;
+        // Recover the exact predecessor from this pinned history, even if
+        // another local directory contains a different branch at height - 1.
+        let previous_commitment = if let Some((_, prefix)) = self.events.split_last() {
+            let previous = Self {
+                version: self.version,
+                mode: self.mode,
+                binding: self.binding.clone(),
+                events: prefix.to_vec(),
+            };
+            Some(previous.replay(expected)?.commitment)
+        } else {
+            None
+        };
+        let mut view = self.status_from_replay(&book, checkpoint, previous_commitment)?;
+        if holds {
+            let mut rows = Vec::with_capacity(book.holds.len());
+            for (id, hold) in book.holds {
+                let (phase, request, block) = match hold.phase {
+                    Phase::Reserved => ("reserved", None, None),
+                    Phase::Queued(req, b) => {
+                        let key = if hold.permit.action == Action::ToCore {
+                            "queued_to_core"
+                        } else {
+                            "queued_to_wallet"
+                        };
+                        (key, Some(req), Some(b))
+                    }
+                    Phase::Refund(req, b) => ("pending_refund", Some(req), Some(b)),
+                    Phase::Returning(req, b) => ("pending_return", Some(req), Some(b)),
+                };
+                rows.push(ActiveHold {
+                    id,
+                    action: hold.permit.action,
+                    phase,
+                    amount_e6: Units(hold.amount),
+                    request,
+                    phase_block: block.map(|b| b.to_string()),
+                });
+            }
+            view.active_holds_v1 = Some(rows);
+        }
+        Ok(view)
+    }
+
+    fn status_from_replay(
+        &self,
+        book: &Book,
+        checkpoint: Checkpoint,
+        previous_commitment: Option<String>,
+    ) -> Result<AccountStatus> {
+        let mut view = Self::view(
+            book,
+            checkpoint,
+            previous_commitment,
+            self.height(),
+            self.mode,
+        )?;
+        // Expose only fills from this exact replay, never a second file read.
+        view.transfer_events_v1 = self
+            .events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    Event::Reserve { .. }
+                        | Event::RiskReserveV1 { .. }
+                        | Event::PortfolioReserveV1 { .. }
+                        | Event::PortfolioSplitV1 { .. }
+                        | Event::Queue { .. }
+                        | Event::CoreResult { .. }
+                        | Event::Deliver { .. }
+                        | Event::DeliveryLost { .. }
+                        | Event::CancelUnsent { .. }
+                )
+            })
+            .cloned()
+            .collect();
+        view.btc_fills_v1 = self
+            .events
+            .iter()
+            .filter(|event| matches!(event, Event::BtcCrossFillV1 { .. }))
+            .cloned()
+            .collect();
+        view.eth_fills_v1 = self
+            .events
+            .iter()
+            .filter(|event| matches!(event, Event::EthCrossFillV1 { .. }))
+            .cloned()
+            .collect();
+        // Replay forbids another risk reservation while one is still reserved.
+        // Revocation alone does not free the hold. Release requires CancelUnsent.
+        for (index, event) in self.events.iter().enumerate().rev() {
+            if let Event::RiskReserveV1 {
+                scenario, permit, ..
+            } = event
+            {
+                if let Some(hold) = book.holds.get(&permit.id) {
+                    if matches!(hold.phase, Phase::Reserved) {
+                        view.unsent_risk_hold = Some(RiskHoldStatus {
+                            id: permit.id.clone(),
+                            amount_e6: Units(hold.amount),
+                            reserved_at_height: index + 1,
+                            scenario_at_reservation: scenario.clone(),
+                            position_matches: scenario.position_e8 == book.btc.position.to_string(),
+                            revoked: permit.nonce <= book.revoked,
+                            expired_at_observed_block: book.block > permit.deadline,
+                        });
+                    }
+                }
+                break;
+            }
+        }
+        Ok(view)
+    }
+
+    fn view(
+        book: &Book,
+        checkpoint: Checkpoint,
+        previous_commitment: Option<String>,
+        height: usize,
+        expected: Mode,
+    ) -> Result<AccountStatus> {
+        let mut view = AccountStatus {
+            active_holds_v1: None,
+            transfer_events_v1: Vec::new(),
+            btc_fills_v1: Vec::new(),
+            unsent_risk_hold: None,
+            eth_fills_v1: Vec::new(),
+            btc_cross_v1: book.btc.status(),
+            eth_cross_v1: book.eth.status(),
+            previous_commitment,
+            height,
+            mode: expected,
+            checkpoint,
+            wallet_balance: Units(book.wallet),
+            core_balance: Units(book.core_balance),
+            available: Units(book.available),
+            core_available: Units(book.core),
+            reserved: Units(0),
+            queued_to_core: Units(0),
+            queued_to_wallet: Units(0),
+            pending_refund: Units(0),
+            pending_return: Units(0),
+            refunded_total: book.refunded.to_string(),
+            returned_total: book.returned.to_string(),
+        };
+        for hold in book.holds.values() {
+            let bucket = match hold.phase {
+                Phase::Reserved => &mut view.reserved,
+                Phase::Queued(..) if hold.permit.action == Action::ToCore => {
+                    &mut view.queued_to_core
+                }
+                Phase::Queued(..) => &mut view.queued_to_wallet,
+                Phase::Refund(..) => &mut view.pending_refund,
+                Phase::Returning(..) => &mut view.pending_return,
+            };
+            bucket.0 = add(bucket.0, hold.amount)?;
+        }
+        Ok(view)
+    }
+
+    /// Collect a bounded interval while validating the entire pinned journal.
+    /// No partial result escapes if a later event or either pin is invalid.
+    pub fn cash_window(
+        &self,
+        head_pin: &str,
+        start: usize,
+        start_pin: &str,
+    ) -> Result<(&[Event], Vec<AccountStatus>)> {
+        self.cash_windows(head_pin, start, start_pin, 1)
+    }
+
+    /// Consecutive pages share one immutable target and one full replay.
+    pub fn cash_windows(
+        &self,
+        head_pin: &str,
+        start: usize,
+        start_pin: &str,
+        pages: usize,
+    ) -> Result<(&[Event], Vec<AccountStatus>)> {
+        require((1..=4).contains(&pages), "invalid cash page count")?;
+        require(start <= self.height(), "future checkpoint")?;
+        let end = (start + 64 * pages).min(self.height());
+        let mut views = Vec::with_capacity(end - start + 1);
+        let mut previous = None;
+        let (_, head) = self.replay_observing(Mode::Rehearsal, |height, book, domain| {
+            if !(start..=end).contains(&height) {
+                return Ok(());
+            }
+            let Checkpoint { proof, commitment } = self.prefix_checkpoint(height, book, domain);
+            if height == start {
+                require(commitment == start_pin, "opening commitment mismatch")?;
+            }
+            let parent = previous.replace(commitment.clone());
+            views.push(Self::view(
+                book,
+                Checkpoint { proof, commitment },
+                parent,
+                height,
+                self.mode,
+            )?);
+            Ok(())
+        })?;
+        require(head.commitment == head_pin, "history commitment mismatch")?;
+        Ok((&self.events[start..end], views))
+    }
+
+    fn prefix_checkpoint(&self, height: usize, book: &Book, domain: &str) -> Checkpoint {
+        let prefix = Self {
+            version: self.version,
+            mode: self.mode,
+            binding: self.binding.clone(),
+            events: self.events[..height].to_vec(),
+        };
+        let proof = book.proof(&self.binding, domain);
+        let commitment = hash(&(domain, &prefix, &proof.root));
+        Checkpoint { proof, commitment }
+    }
+
+    /// Verify from local genesis without publishing or trusting a supplied snapshot.
+    /// replay_observing checks supply before exposing each post-event book.
+    pub fn verify_rehearsal_history(
+        mut self,
+        events: Vec<Event>,
+        pins: &[String],
+    ) -> std::result::Result<AccountStatus, String> {
+        require(self.height() == 0, "requires rehearsal genesis")?;
+        require(pins.len() == events.len() + 1, "wrong checkpoint count")?;
+        self.events = events;
+        let end = self.height();
+        let mut previous = None;
+        let mut mismatch = None;
+        let (book, head) = self
+            .replay_observing(Mode::Rehearsal, |height, book, domain| {
+                // The executor computes the last commitment on the full State below.
+                if height < end {
+                    let point = self.prefix_checkpoint(height, book, domain);
+                    if point.commitment != pins[height] {
+                        mismatch = Some(height);
+                        return Err("checkpoint mismatch");
+                    }
+                    previous = Some(point.commitment);
+                }
+                Ok(())
+            })
+            .map_err(|reason| match mismatch {
+                Some(height) => format!("{reason} at {height}"),
+                None => reason.to_owned(),
+            })?;
+        if head.commitment != pins[end] {
+            return Err(format!("checkpoint mismatch at {end}"));
+        }
+        self.status_from_replay(&book, head, previous)
+            .map_err(str::to_owned)
+    }
+
+    fn replay_book(&self, expected: Mode) -> Result<(Book, Checkpoint)> {
+        self.replay_observing(expected, |_, _, _| Ok(()))
+    }
+
+    fn replay_observing(
+        &self,
+        expected: Mode,
+        mut observe: impl FnMut(usize, &Book, &str) -> Result<()>,
+    ) -> Result<(Book, Checkpoint)> {
         require(
             self.version == 2 && self.mode == expected,
             "wrong version or mode",
@@ -772,13 +1326,94 @@ impl State {
             },
             ..Book::default()
         };
-        for event in &self.events {
-            book.apply(&self.binding, event)?;
+        observe(0, &book, domain)?;
+        for (height, event) in self.events.iter().enumerate() {
+            if matches!(
+                event,
+                Event::RiskReserveV1 { .. } | Event::PortfolioReserveV1 { .. }
+            ) {
+                let prefix = Self {
+                    version: self.version,
+                    mode: expected,
+                    binding: self.binding.clone(),
+                    events: self.events[..height].to_vec(),
+                };
+                let proof = book.proof(&self.binding, domain);
+                let commitment = hash(&(domain, &prefix, &proof.root));
+                let view = Self::view(
+                    &book,
+                    Checkpoint { proof, commitment },
+                    None,
+                    height,
+                    expected,
+                )?;
+                let (permit, block, amount) = match event {
+                    Event::RiskReserveV1 {
+                        scenario,
+                        permit,
+                        block,
+                        amount,
+                    } => {
+                        require(!book.btc.fills.is_empty(), "missing fill history")?;
+                        view.validate_risk_reserve(scenario.clone(), permit, *amount)?;
+                        (permit, *block, *amount)
+                    }
+                    Event::PortfolioReserveV1 {
+                        scenario,
+                        permit,
+                        block,
+                        allocation,
+                    } => {
+                        let (_, expected) = view.portfolio_hold(scenario, permit)?;
+                        require(expected == *allocation, "portfolio allocation mismatch")?;
+                        (permit, *block, expected.total)
+                    }
+                    _ => unreachable!(),
+                };
+                book.observe(block)?;
+                book.reserve(&self.binding, permit, amount)?;
+            } else if let Event::PortfolioSplitV1 {
+                id,
+                receipt,
+                nonce_invalidated,
+                wallet,
+                legs,
+            } = event
+            {
+                // The parent must have passed the original pinned allocation check.
+                // This private replay publishes neither an intermediate release nor
+                // a subset of the replacement holds if any child fails.
+                let (scenario, allocation) = self.events[..height]
+                    .iter()
+                    .find_map(|e| match e {
+                        Event::PortfolioReserveV1 {
+                            permit,
+                            scenario,
+                            allocation,
+                            ..
+                        } if permit.id == *id => Some((scenario, allocation)),
+                        _ => None,
+                    })
+                    .ok_or("unknown portfolio reservation")?;
+                book.apply(
+                    &self.binding,
+                    &Event::CancelUnsent {
+                        id: id.clone(),
+                        receipt: receipt.clone(),
+                        nonce_invalidated: *nonce_invalidated,
+                        wallet: wallet.clone(),
+                    },
+                )?;
+                book.reserve_portfolio_legs(&self.binding, scenario, allocation, legs)?;
+            } else {
+                book.apply(&self.binding, event)?;
+            }
             book.check_supply()?;
+            observe(height + 1, &book, domain)?;
         }
         let proof = book.proof(&self.binding, domain);
         let commitment = hash(&(domain, self, &proof.root));
-        Ok(Checkpoint { proof, commitment })
+        Ok((book, Checkpoint { proof, commitment }))
     }
 
     pub fn advance(mut self, mode: Mode, pin: &str, op: Event) -> Result<(Self, Checkpoint)> {

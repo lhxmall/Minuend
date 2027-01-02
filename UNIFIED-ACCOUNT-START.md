@@ -1,31 +1,120 @@
-# Minuend 统一账户：从哪开始
+# Coalesce 统一账户：从哪开始
 
-> **2026-12-27：开发检查点而非主网验收。** 当前分支为 `dev/usdc-v2-hl-lighter`，基于 6537a502 并整合原设计文档。已经有真实 V2 原生运行入口；模拟仅提供测试事件。下文原始启动步骤保留为阶段一研究基线记录，不是当前分支的最新运行说明。
+> **本地开发版**　[当前离线回归](docs/USDC-V2-STATUS.md) `c7eb17f` 通过 381/381 项。先跑[双所资金演练](tools/ua/README.md#从空目录跑通双场所组合预留和回款)，再按[双历史节点说明](tools/ua/README.md#同一演练节点的双历史状态)查看各自进度。`node tools/ua/cli.mjs status hl rehearsal DIR --sync CASH_PINS POLICY_PINS --holds` 显示本地资金高度的占用。将 `hl` 换成 `lighter` 可查另一场所。仅限本机回环，策略同步不触发资金操作。
+
+> 同一 304 条 Lighter 演练资金事件、同一策略头、每轮全新接收目录，按旧新新旧顺序测试。首次追赶旧版 6867、6624 ms，新版 6592、6221 ms。每版仅两次，未复现此前单次变慢，不能断言稳定提速。
+
+> [JSON 报表](tools/ua/README.md#导出-json-报表) 使用 reportType 区分 cash-flow 和 pnl，schemaVersion 为 1，USDC 金额按六位微单位整数字符串读取。单页 `--page` 输出一个对象，`--pages 2` 至 `--pages 4` 输出连续页面数组，一次读取只完整回放一次固定目标历史。每页最多 64 条事件。历史版本 fe5ba82 离线全量回归 376/376 通过。另有两所跨批流水、损益和资金费联合验收 2/2 通过，合计 378 项。运行 `node --test tools/ua/reports.test.mjs` 可复现联合验收。
+
+## 从空目录跑通双场所组合预留和回款
+
+常规生命周期测试会执行下方脚本并自动清理临时账本。可在仓库根目录单独运行 `node --test --test-name-pattern='documented portfolio roundtrip' tools/ua/lifecycle.test.mjs`，检查 HL 第 14 步和 Lighter 第 16 步的独立回放承诺及可用余额。
+
+在仓库根目录执行以下命令。需要 Node 和 Rust，首次构建需备齐锁定依赖。脚本只在独立临时目录中使用本地演练夹具，不接入真实账户。
+
+```bash
+cargo build --locked -p minuend-watch
+PATH="$PWD/target/debug:$PATH" node tools/ua/examples/portfolio-roundtrip.mjs
+```
+
+每次写入都调用原生专用命令，无需手写完整事件。示例从空账本登记模拟资金、BTC 多头与 ETH 空头，预览并确认组合预留。撤销父许可后拆分，只将 ETH 用途入队，取消其余未发送部分，再登记 Core 结果、退款、出场预留和回款。每步都启动新进程回放。输出中金额为微 USDC 整数字符串，最后一行按场所给出临时目录和承诺。
+
+| 场所 | 组合预留 USDC | 退款 USDC | 回款 USDC | 最终可用 USDC | 最终高度 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| HL | 3 | 0 | 2 | 3 | 14 |
+| Lighter | 3.6 | 0.8 | 1.2 | 1500 | 16 |
+
+最后核对预留与待回款历史、期末承诺及两个市场的仓位。脚本在导出前保存逐步测试承诺，并在独立创世目录执行 verify-history，确认与源端状态一致。期末承诺还须匹配 b585cea 留存的测试向量。这些检查只验证本机回放。示例使用固定的演练许可、回执和风险输入，不能证明外部资产归属、真实成交、到账或链上最终性。
+
+## 确认演练风险预留
+
+从零余额开始，用 [simulate-funding 和 core-result](tools/ua/README.md#演练资金与-core-结果) 分别登记模拟资金和入队后的结果。待退款与回款须独立核销。
+
+在同一个 `minuend-watch v2` 入口，用 `plan-risk` 预览单市场预留，检查后将原请求和预览承诺交给 `reserve-risk`。有 ETH 仓位时使用 `plan-portfolio` 和 `reserve-portfolio`。撤销尚未发送的父许可后，可用 [split-portfolio](tools/ua/README.md#拆分组合预留) 按原分配拆成子预留。可直接用 [单市场操作步骤](tools/ua/README.md#从风险场景规划演练预留) 或 [组合示例](tools/ua/README.md#组合风险预留) 核对写入结果。可用 [revoke-through 和 cancel-unsent](tools/ua/README.md#取消未发送的演练预留) 分两步撤销许可并释放指定的未发送预留。撤销会覆盖所选序号及更早的许可，单独撤销不会释放余额。提回前用 [reserve-withdrawal](tools/ua/README.md#演练出场预留) 预留 Core 余额。用 [queue](tools/ua/README.md#登记演练入队) 登记入场或提回的模拟入队回执。用 [deliver](tools/ua/README.md#登记演练回款和退款) 逐笔登记演练回款或退款。用 [record-fill](tools/ua/README.md#录入全仓演练成交) 逐笔录入 BTC、ETH 全仓演练成交，费用及本地盈亏不进入现金。签名策略与资金演练使用独立历史，提交策略不会执行资金动作。
+
+## 按检查点核对演练账本
+
+运行 `node tools/ua/cli.mjs overview --holds < refs.json` 可同时查看两个场所的未完成请求。按[双场所输入模板](tools/ua/README.md#双场所只读对账)分别指定账户和检查点。同名请求与可用余额均按场所区分。
+
+要从空目录复现双场所对账，在已安装 Rust 和 Node 的项目根目录执行下列命令。用例在临时目录中调用真实 CLI 建立两本演练账本，结束时清理。无需提供账户或密钥。
+
+```sh
+node --test --test-name-pattern='overview holds reconcile' tools/ua/reports.test.mjs
+```
+
+用例将两边第 64 条事件的总览与首个流水页的期末及第二页的期初核对。自行查询时，按各自场所的流水页 `to` 和 `endPin` 选择同一高度的快照，`previous` 填该高度前一条事件的承诺。若要验证它属于指定目标历史，再用下方 `--at` 从目标头回放到该高度。两边高度相同不表示交易所时间相同。
+
+先按下文构建 minuend-watch 并加入 PATH。在仓库根目录使用同一实例的目录和独立保存的高度、承诺。VENUE 取 hl 或 lighter，TO 是本次固定的查询截止高度。
+
+```sh
+# 查看截止高度和期初的未完成请求
+node tools/ua/cli.mjs status "$VENUE" rehearsal "$DIR" "$TO" "$TO_PIN" --holds
+node tools/ua/cli.mjs status "$VENUE" rehearsal "$DIR" "$TO" "$TO_PIN" --holds --at "$FROM" "$FROM_PIN"
+minuend-watch v2 status-at rehearsal "$DIR" "$TO" "$TO_PIN" "$FROM" "$FROM_PIN"
+node tools/ua/cli.mjs cash-flow "$VENUE" rehearsal "$DIR" "$FROM" "$FROM_PIN" "$TO" "$TO_PIN" --page
+node tools/ua/cli.mjs match-funding "$VENUE" rehearsal "$DIR" "$TO" "$TO_PIN" < funding.json
+node tools/ua/cli.mjs pnl "$VENUE" rehearsal "$DIR" "$TO" "$TO_PIN" < pnl.json
+```
+
+[流水续页](tools/ua/README.md#区间资金流水)每页最多返回 64 条事件。连续读取时可将命令末尾的 `--page` 换成 `--pages 3`。用最后一页的 next 数组作为 DIR 后的参数，直到 null。不要更换目标头，底层仍需完整回放。资金费使用 reports 和可选 checkpoints，损益使用 fills、funding 和可选 checkpoints。[输入格式](tools/ua/README.md#历史损益与费用汇总)按场所区分账户字段。外部时间对应关系和 Lighter 费用单位未核实，报告不能用于入账。
+
+> 996bc25 定向通过 15 项（Lighter 适配器 11 项、成交报告和对账 4 项）。[官方 SDK](https://github.com/elliottech/lighter-python/blob/fc23ddd3aeed2cc10469ac1a2c7b46a63a6d9e8b/lighter/models/trade.py) 分列交易费与集成方费用。[开发网 ETH 样本](https://core-api.devnet.lighterevm.axiom.xyz/api/v1/recentTrades?market_id=0&limit=10) 未给出费用或已实现盈亏。费用单位、成本法、盈亏扣费与舍入规则仍未核实，不将报告折算入账。
 >
-> 从当前分支复现离线测试：
+> **历史版本 2e36dcf 离线回归 374/374 通过。** Rust 工作区 242 项，Node 114 项，实验 Oscript 18 项。已包含 Lighter 分列交易费与集成方费用的 CLI 用例。 [双历史节点](tools/ua/README.md#同时跟随演练资金与签名策略)可用 `serve-node` 和 `follow-node` 各启动一个进程。三进程联测中，主来源停止后，接收端按本地资金、策略两份检查点分别切换到备用来源。两边都到目标，`status` 才报告 `caught-up`。跨主机传输、外部独立到账证明、账户归属及链上最终性仍未验证。见[回归记录](docs/USDC-V2-STATUS.md)。
+>
+> HL 离线演练使用 debug 版原生 CLI，一次模拟入金加 32 条 BTC 成交。高度 32→33 的事件包为 439 字节，三次导入耗时的中位数从 118.12 ms 降至 93.52 ms。计时含进程启动，未计网络与 Node 服务。仍需逐高度预检，接收端快照逻辑读取量按文件大小和读取路径核算为 225075 字节。
+
+> HL 和 Lighter 均支持 BTC/ETH 分市场成交回放、场所内组合预留及只读成交和资金对账。PR #62 已合入 main，后续本地迭代以当前工作副本或相应 Git 备份为准。下方阶段一分支和 main 描述仅记录 2026-12-20 的研究基线。
+>
+> 在仓库根目录运行 Rust 和 Node 回归。实验 AA 另按下方固定依赖说明复现。
 >
 > ```sh
-> git clone --recurse-submodules --branch dev/usdc-v2-hl-lighter https://github.com/lhxmall/Minuend.git Minuend-v2
-> cd Minuend-v2
-> cargo test --locked -p minuend-usdc-v2
-> node --test tools/ua/*.test.mjs obyte-local/test_usdc_v2.js
+> cargo build --locked -p minuend-watch
+> export PATH="$PWD/target/debug:$PATH"
+> cargo test --workspace --locked
+> node --test --test-concurrency=1 tools/ua/*.test.mjs obyte-local/test_usdc_v2.js
 > ```
 >
 > 完整运行参数见 [真实入口与演练](tools/ua/README.md)，实验 AA 的固定依赖见 [离线复现](obyte-local/experimental/README.md)。不得使用真实资金、私钥或部署；最终准入条件见 [当前状态](docs/USDC-V2-STATUS.md)。
 
-[账户设计](UNIFIED-ACCOUNT.md) · 研究基线：[unified-account-phase1](https://github.com/lhxmall/Minuend/tree/unified-account-phase1)（`6537a502`）· 2026-12-20
+## 本机启动与切换
+
+在仓库根目录完成上面的构建，并在各终端把 target/debug 加入 PATH。先为同一场所的三个独立目录分别初始化 rehearsal 和 signed，准备各自留存的两份逐高度承诺。来源必须具有目标历史。不要从收到的事件推导期望承诺。下面每条常驻命令各占一个终端。
+
+```sh
+node tools/ua/cli.mjs serve-node PRIMARY primary-funds.json primary-policy.json 43125 43126
+node tools/ua/cli.mjs serve-node BACKUP backup-funds.json backup-policy.json 43127 43128
+node tools/ua/cli.mjs follow-node DEST funds.json policy.json 43125 43126 43127 43128
+```
+
+在另一终端使用 `node tools/ua/cli.mjs status hl rehearsal DEST --sync funds.json policy.json`。Lighter 使用自己的目录和文件，并将 hl 改为 lighter。用 Ctrl+C 停止主来源，独立追加接收端目标，观察 failover 和两侧进度。最后正常停止其余进程。仅需单来源时省略备用命令及接收端最后一对端口。详见[三进程操作](tools/ua/README.md#配置备用来源)。
+
+[账户设计](UNIFIED-ACCOUNT.md) · 研究基线：[unified-account-phase1](https://github.com/lhxmall/coalesce/tree/unified-account-phase1)（`6537a502`）· 2026-12-20
 
 **第一件事：让一笔 USDC 从用户的智能账户进场，再退回同一个账户，账上始终只有一份钱。** 先改账本，再在 Hyperliquid（HL）和 Lighter 分别做这个实验。能进不能出，就先不做自动开仓；两端都能进出，也不等于能跨链共用保证金。
 
-## 1. 从哪个分支开始
+## 1. 选择复现版本
 
-`main` 保留原永续交易所实现。统一账户研究分支已经移除原生订单簿，有签名意图、执行器押金和场所报告，但还有借贷，0 号资产仍是 Obyte 原生币。下面的路径和检查命令均指研究分支，不是 `main`。
+本页开头的[双所演练](tools/ua/README.md#从空目录跑通双场所组合预留和回款)使用本地开发版。若从包含 `8957c2d` 的完整备份恢复，请在解压目录执行 `git clone -b local/offline-v4-replay ./Coalesce.bundle coalesce-v2`，再进入 `coalesce-v2`。下面的公开分支和研究基线均不保证包含这些新命令。
+
+### 已公开的早期 V2 分支
+
+在另一空目录中获取早期版本，按该版本的 [CLI 指南](https://github.com/lhxmall/coalesce/blob/dev/usdc-v2-hl-lighter/tools/ua/README.md) 操作。
+
+```sh
+git clone --recurse-submodules --branch dev/usdc-v2-hl-lighter https://github.com/lhxmall/coalesce.git coalesce-v2
+cd coalesce-v2
+```
+
+### 阶段一研究基线（历史步骤）
+
+研究起点当时的 `main` 保留原永续交易所实现。后续 `main` 已通过 [PR #62](https://github.com/lhxmall/coalesce/pull/62) 纳入早期 V2。统一账户研究分支已经移除原生订单簿，有签名意图、执行器押金和场所报告，但还有借贷，0 号资产仍是 Obyte 原生币。下面的路径和检查命令均指研究分支，不是 `main`。
 
 在自己的 GitHub 仓库开发，**建分支，不用 Fork**。下面在新目录复现基线，不改现有工作区。用装有 Rust stable、Node.js 20 和原生编译工具的 Linux 环境跑 AA 测试。
 
 ```sh
-git clone --recurse-submodules --branch unified-account-phase1 https://github.com/lhxmall/Minuend.git Minuend-v2
-cd Minuend-v2
+git clone --recurse-submodules --branch unified-account-phase1 https://github.com/lhxmall/coalesce.git coalesce-v2
+cd coalesce-v2
 git switch -c unified-account-v2 6537a502
 cargo test --workspace
 npm install --prefix vendor/aa-testkit --no-audit --no-fund
@@ -37,7 +126,7 @@ node obyte-local/test_dispute_risk_aa.js
 
 首个改动通过验收并提交后，执行 `git push -u origin unified-account-v2`。先对照 `unified-account-phase1` 审查增量，不把整条研究线顺带合入 `main`。
 
-其他账号需要独立副本时，才在 [GitHub 点 Fork](https://docs.github.com/zh/pull-requests/collaborating-with-pull-requests/working-with-forks/fork-a-repo)，选不同的所有者，取消「只复制默认分支」，从副本里的 `unified-account-phase1` 开发。若只复制了 `main`，可在副本的本地仓库执行 `git fetch https://github.com/lhxmall/Minuend.git refs/heads/unified-account-phase1`，再从 `6537a502` 建分支。
+其他账号需要独立副本时，才在 [GitHub 点 Fork](https://docs.github.com/zh/pull-requests/collaborating-with-pull-requests/working-with-forks/fork-a-repo)，选不同的所有者，取消「只复制默认分支」，从副本里的 `unified-account-phase1` 开发。若只复制了 `main`，可在副本的本地仓库执行 `git fetch https://github.com/lhxmall/coalesce.git refs/heads/unified-account-phase1`，再从 `6537a502` 建分支。
 
 **本地 EVM fork 是另一件事。** 它能用来测授权、限额和重复提交；复制 EVM 状态不会让另一侧 Core 替你撮合、清算或退款。涉及 Core 的验收必须有对应网络的真实结果。
 
@@ -60,11 +149,11 @@ node obyte-local/test_dispute_risk_aa.js
 node obyte-local/tools/check_aa_complexity.js obyte-local/agents/*.aa
 ```
 
-首个改动验收：重跑第 1 节的 Rust、AA 地址、数学和风险争议检查，补跑 `node obyte-local/test_settlement_aa.js` 与 `node obyte-local/test_vault_withdraw_aa.js`，附上复杂度差异。研究分支的 [CI](https://github.com/lhxmall/Minuend/blob/unified-account-phase1/.github/workflows/ci.yml) 没覆盖全部风险 AA；仅看 `main` 的 CI 不能验收这次改造。
+首个改动验收：重跑第 1 节的 Rust、AA 地址、数学和风险争议检查，补跑 `node obyte-local/test_settlement_aa.js` 与 `node obyte-local/test_vault_withdraw_aa.js`，附上复杂度差异。研究分支的 [CI](https://github.com/lhxmall/coalesce/blob/unified-account-phase1/.github/workflows/ci.yml) 没覆盖全部风险 AA；仅看 `main` 的 CI 不能验收这次改造。
 
 ## 3. 第一次实测：先收回钱，再开仓
 
-注册时由用户签名绑定 Minuend 身份、网络和各自的专属智能账户，不由节点生成并保管一把万能私钥。测试账户只允许向绑定的场所入金、按限价和数量交易、只减仓及原路提回。验证签名时绑定链、合约、账户、动作、金额上限、截止时间与一次性序号。用另一个执行器重复提交、修改收款人或在撤权后提交，合约都必须拒绝。
+注册时由用户签名绑定 Coalesce 身份、网络和各自的专属智能账户，不由节点生成并保管一把万能私钥。测试账户只允许向绑定的场所入金、按限价和数量交易、只减仓及原路提回。验证签名时绑定链、合约、账户、动作、金额上限、截止时间与一次性序号。用另一个执行器重复提交、修改收款人或在撤权后提交，合约都必须拒绝。
 
 ### 只读调查结果
 

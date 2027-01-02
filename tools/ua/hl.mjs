@@ -279,17 +279,56 @@ function fixed(s, places = 8) {
   return (s.startsWith('-') ? -1n : 1n) * BigInt(whole + frac.padEnd(places, '0'))
 }
 
-function snapshot(state) {
+// /info userFunding, not fundingHistory (rates only). Keep sub-micro
+// payments raw rather than rounding them into a USDC amount.
+export function fundingRow({ delta: d, time, hash }) {
+  check(d?.type === 'funding' && ['BTC', 'ETH'].includes(d.coin) &&
+    Number.isSafeInteger(time) && time >= 0 && typeof hash === 'string' &&
+    /^0x[0-9a-f]{64}$/i.test(hash), 'invalid userFunding row')
+  const decimal = x => typeof x === 'string' && /^-?\d+(\.\d+)?$/.test(x)
+  const amount = typeof d.usdc === 'string' ? d.usdc.trim() : null
+  check(decimal(amount) && decimal(d.fundingRate), 'invalid funding amount or rate')
+  const size = fixed(d.szi)
+  const exact = (amount.split('.')[1]?.length ?? 0) <= 6
+  return { market: d.coin, time, hash, rateRaw: d.fundingRate, positionE8: String(size),
+    side: size < 0n ? 'short' : size > 0n ? 'long' : 'flat',
+    usdcRaw: d.usdc, reportedUsdcE6: exact ? String(fixed(amount, 6)) : null }
+}
+
+function tradeAmounts(t) {
+  const size = fixed(t.sz)
+  const price = fixed(t.px, 6)
+  const product = price * size
+  check(size > 0n && price > 0n && product % 100000000n === 0n, 'invalid execution or inexact USD notional')
+  // Testnet meta: BTC szDecimals=5, ETH=4. Perps have 6-szDecimals price places.
+  const eth = t.coin === 'ETH'
+  check((eth || t.coin === 'BTC') && size % (eth ? 10000n : 1000n) === 0n &&
+    price % (eth ? 10000n : 100000n) === 0n, 'unsupported market precision')
+  return { [eth ? 'sizeEthE8' : 'sizeBtcE8']: String(size), priceUsdE6: String(price), notionalUsdE6: String(product / 100000000n) }
+}
+
+// Public market trades cannot identify an account fill or its charges.
+export function reportTrade(t) {
+  check(['BTC', 'ETH'].includes(t?.coin) && ['A', 'B'].includes(t.side) && index(t.tid) && index(t.time), 'invalid perp trade')
+  return { source: 'unverified_hl_recent_trades', coin: t.coin, time: t.time, tradeId: String(t.tid),
+    side: t.side === 'A' ? 'ask' : 'bid', ...tradeAmounts(t), feeUsdcE6: null, closedPnlRaw: null,
+    settlementEligible: false, collateralCredit: '0', fillsVerified: false, readOnly: true }
+}
+
+function snapshot(state, market) {
   check(index(state.time) && Array.isArray(state.assetPositions) &&
-    state.assetPositions.length <= 1, 'expected one BTC cross account')
-  const p = state.assetPositions[0]?.position
-  if (state.assetPositions.length) {
-    check(p?.coin === 'BTC' && p.leverage.type === 'cross', 'isolated or unsupported position')
+    state.assetPositions.length <= (market ? 2 : 1), 'unexpected cross account')
+  const sizes = new Map()
+  for (const { position: p } of state.assetPositions) {
+    check((p?.coin === 'BTC' || (market && p?.coin === 'ETH')) && p.leverage.type === 'cross' &&
+      !sizes.has(p.coin), 'duplicate, isolated or unsupported position')
+    sizes.set(p.coin, fixed(p.szi))
   }
   const equity = fixed(state.crossMarginSummary.accountValue, 6)
   const maintenance = fixed(state.crossMaintenanceMarginUsed, 6)
   check(maintenance >= 0n, 'negative maintenance')
-  return { size: p ? fixed(p.szi) : 0n, equity, maintenance }
+  return { size: sizes.get(market ?? 'BTC') ?? 0n, equity, maintenance,
+    other: sizes.get(market === 'ETH' ? 'BTC' : 'ETH') ?? 0n }
 }
 
 // Only check a single order within a quiet interval. Supply fills for its oid
@@ -300,13 +339,16 @@ export function auditOrder(intent, e) {
     index(e.queueBlock) && e.queueBlock > e.readyBlock, 'Core account not ready in earlier block')
   check(cloidValid(intent.cloid) &&
     ['A', 'B'].includes(intent.side) && typeof intent.reduceOnly === 'boolean', 'invalid intent')
-  const before = snapshot(e.before)
-  const after = snapshot(e.after)
+  const coin = intent.coin === undefined ? 'BTC' : intent.coin
+  check(coin === 'BTC' || coin === 'ETH', 'unsupported market')
+  const before = snapshot(e.before, coin)
+  const after = snapshot(e.after, coin)
+  check(before.other === after.other, 'other market changed during order')
   const { order, status } = e.orderStatus.order
   const size = fixed(intent.origSz)
   const limit = fixed(intent.limitPx)
   check(e.orderStatus.status === 'order' && ['open', 'filled', 'canceled'].includes(status) &&
-    order.coin === 'BTC' && order.orderType === 'Limit' && order.cloid === intent.cloid &&
+    order.coin === coin && order.orderType === 'Limit' && order.cloid === intent.cloid &&
     index(order.oid) && order.side === intent.side && order.reduceOnly === intent.reduceOnly &&
     size > 0n && size === fixed(order.origSz) && limit > 0n && limit === fixed(order.limitPx),
   'missing or mismatched limit order')
@@ -317,10 +359,12 @@ export function auditOrder(intent, e) {
   let position = before.size
   let filled = 0n
   let fees = 0n
+  let notional = 0n
+  const venueFills = []
   let time = order.timestamp
   for (const fill of e.fills) {
     check(index(fill.tid) && !seen.has(fill.tid) && fill.oid === order.oid &&
-      fill.side === order.side && fill.coin === 'BTC' && fill.feeToken === 'USDC' &&
+      fill.side === order.side && fill.coin === coin && fill.feeToken === 'USDC' &&
       index(fill.time) && fill.time >= time && fill.time < e.after.time &&
       fixed(fill.startPosition) === position, 'duplicate or unrelated fill')
     seen.add(fill.tid)
@@ -331,12 +375,25 @@ export function auditOrder(intent, e) {
     if (order.reduceOnly) check(buy ? position <= -sz : position >= sz, 'reduce-only violation')
     position += buy ? sz : -sz
     filled += sz
-    fees += fixed(fill.fee, 6)
+    // HL fee already includes builderFee. Preserve closedPnl verbatim,
+    // without inferring its fee treatment or treating missing as zero.
+    const fee = fixed(fill.fee, 6)
+    fees += fee
+    if (fill.closedPnl !== undefined) fixed(fill.closedPnl)
+    const amounts = tradeAmounts(fill)
+    notional += BigInt(amounts.notionalUsdE6)
+    venueFills.push({ tid: fill.tid, ...amounts, feeUsdcE6: fee.toString(),
+      builderFeeUsdcE6: fill.builderFee === undefined ? null : String(fixed(fill.builderFee, 6)),
+      closedPnlRaw: fill.closedPnl ?? null })
   }
   check(position === after.size && filled <= size && (status === 'filled') === (filled === size) &&
     (status !== 'open' || fixed(order.sz) === size - filled), 'inconsistent fills or position')
   return {
-    stage: filled === size ? 'filled' : filled ? 'partial' : 'unfilled',
+    // Only a flat start makes the order VWAP an opening entry. Keep an exact ratio.
+    localExecution: { notionalUsdE6: String(notional), openingEntryUsdE6Ratio: before.size === 0n && filled > 0n
+      ? { numerator: String(notional * 100000000n), denominator: String(filled) } : null },
+    venueReport: { source: 'unverified_hl_user_fills', settlementEligible: false, fills: venueFills },
+    market: coin, stage: filled === size ? 'filled' : filled ? 'partial' : 'unfilled',
     filledE8: filled.toString(), positionE8: position.toString(), feesE6: fees.toString(),
     reduceOnlyFilled: order.reduceOnly && filled > 0n, simulationOnly: true, roundTripVerified: false, fillsVerified: false, reduceOnlyVerified: false, collateralCredit: '0',
     crossEquityE6: after.equity.toString(), crossMaintenanceE6: after.maintenance.toString()

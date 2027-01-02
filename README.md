@@ -2,14 +2,16 @@ English | [简体中文](README.zh-CN.md)
 
 > **USDC V2 development checkpoint (not production):** [current scope and release gates](docs/USDC-V2-STATUS.md), [documentation index](docs/README.md), [unified account design](UNIFIED-ACCOUNT.md). Legacy phase-one protocol remains separate; no external funds or finalization are enabled in the experimental V2 path.
 
-# MINUEND — a unified-account chain settling to Obyte
+# Coalesce — a unified-account chain settling to Obyte
 
-> [V2 USDC simulation and read-only probes](tools/ua/README.md) use an isolated ledger. The phase-one chain described below still uses Obyte base and lending.
+Coalesce was previously called Minuend. Existing commands, crate names and protocol identifiers such as `minuend-watch` and `minuend-v2` remain unchanged.
 
-> **Primary repository is on [Radicle](https://app.radicle.xyz/nodes/iris.radicle.network/rad:zAs3weuZxWLfezSjKYcdsyXuEGKY):** `rad:zAs3weuZxWLfezSjKYcdsyXuEGKY` — issues, patches and CI live there; GitHub is a mirror.
-> Clone: `rad clone rad:zAs3weuZxWLfezSjKYcdsyXuEGKY`
+> [Run the HL and Lighter walkthrough](tools/ua/README.md#从空目录跑通双场所组合预留和回款) on separate persistent V2 ledgers with simulated inputs. [Local nodes](tools/ua/README.md#同时跟随演练资金与签名策略) replay custody and signed policy histories independently over loopback. Policy sync cannot move funds. The phase-one chain described below still uses Obyte base and lending.
 
-MINUEND is a research implementation of a **unified-account chain**: an
+> **Primary repository: [lhxmall/coalesce](https://github.com/lhxmall/coalesce)** on GitHub. Use GitHub for issues, pull requests and CI. The historical Radicle mirror is retained as a reference.
+> Clone: `git clone --recurse-submodules https://github.com/lhxmall/coalesce.git`
+
+Coalesce is a research implementation of a **unified-account chain**: an
 optimistic DAG sidechain where every account holds many assets in one
 balance sheet — deposits from Obyte, assets issued on the chain itself,
 loans from lending pools and positions held at external venues

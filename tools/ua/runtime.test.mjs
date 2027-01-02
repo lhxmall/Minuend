@@ -1,7 +1,11 @@
+import { createInterface } from 'node:readline'
+import { createServer, createConnection } from 'node:net'
+import { once } from 'node:events'
+import { pipeline } from 'node:stream/promises'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn, spawnSync, execFileSync } from 'node:child_process'
-import { cpSync, mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync, readdirSync } from 'node:fs'
+import { renameSync, watch, cpSync, statSync, mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync, readdirSync } from 'node:fs'
 import { createHash, generateKeyPairSync, sign } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -175,7 +179,7 @@ function offlineLedger(t, venue) {
     assert.deepEqual(run('replay'), head)
     return head
   }
-  return { run, body, signed, commit, disk, current: () => head, store, batch, authorize, applyDag, dir }
+  return { config, run, body, signed, commit, disk, current: () => head, store, batch, authorize, applyDag, dir }
 }
 
 for (const venue of ['hl', 'lighter']) test(venue + ' signed writes survive restarts and failed operations are atomic', t => {
@@ -301,6 +305,52 @@ function diamond(anchor) {
   const joinNode = { parents, op: { kind: 'revoke_through', through: 4 } }
   return { root, left, right, joinNode, id, nodes: [joinNode, right, left, root] }
 }
+
+for (const venue of ['hl', 'lighter']) test(venue + ' independent stores catch up from signed inputs and replay each checkpoint', t => {
+  const source = offlineLedger(t, venue)
+  const peer = mkdtempSync(join(tmpdir(), 'minuend-catchup-'))
+  t.after(() => rmSync(peer, { recursive: true, force: true }))
+  const invoke = (root, action, args, input) => JSON.parse(execFileSync(bin,
+    ['v2', action, 'signed', root, ...args], { input }))
+  const pin = head => [String(head.height), head.commitment]
+  const bytes = (root, height, kind = 'signed') =>
+    readFileSync(join(root, 'usdc-v2', kind, height + '.json'))
+  const genesis = source.current()
+  assert.deepEqual(invoke(peer, 'init', [], JSON.stringify(source.config)), genesis)
+  // Source advances while peer is offline. Never copy a store or private key.
+  const first = source.commit({ kind: 'set_limit', limit: '2' })
+  const prev = source.current()
+  const batch = source.authorize(diamond(prev.commitment).nodes)
+  const post = source.applyDag(batch)
+  const last = source.commit({ kind: 'set_limit', limit: '60' })
+  const heads = [genesis, prev, post, source.current()]
+  const stage = root => invoke(root, 'stage-next', [...pin(prev), post.commitment, '--trace'], bytes(root, 2))
+  const trace = stage(source.dir)
+  const claim = join(peer, 'source-trace.json')
+  writeFileSync(claim, JSON.stringify(trace))
+  const original = source.disk()
+  for (const [i, input] of [first, { ...batch, nodes: [...batch.nodes].reverse() }, last].entries()) {
+    const [before, after] = heads.slice(i, i + 2)
+    const args = [...pin(before), after.commitment]
+    const candidate = bytes(source.dir, after.height)
+    assert.deepEqual(invoke(peer, 'verify-next', args, candidate), after)
+    if (i === 1) {
+      const checked = invoke(peer, 'verify-next', [...args, '--trace', claim], candidate)
+      assert.deepEqual(checked, post)
+    }
+    assert.equal(existsSync(join(peer, 'usdc-v2', 'signed', after.height + '.json')), false)
+    assert.deepEqual(invoke(peer, i === 1 ? 'apply-dag' : 'apply', pin(before), JSON.stringify(input)), after)
+    assert.deepEqual(bytes(peer, after.height), candidate)
+    assert.deepEqual(invoke(peer, 'replay', pin(after)), after)
+  }
+  assert.deepEqual(stage(peer), trace)
+  assert.deepEqual(bytes(peer, 2, 'staged'), bytes(source.dir, 2, 'staged'))
+  for (const head of heads) {
+    assert.deepEqual(bytes(peer, head.height), bytes(source.dir, head.height))
+    for (const root of [source.dir, peer]) assert.deepEqual(invoke(root, 'replay', pin(head)), head)
+  }
+  assert.deepEqual(source.disk(), original)
+})
 
 for (const venue of ['hl', 'lighter']) test(venue + ' committed DAG has canonical bytes, replay and mixed single-unit nonces', t => {
   const { run, current, store, dir, batch, commit, authorize, applyDag } = offlineLedger(t, venue)
@@ -798,4 +848,1163 @@ test('stage-next concurrent retries share a single immutable slot even for a val
   assert.deepEqual(readdirSync(staged), ['1.json'])
   assert.equal(readFileSync(join(staged, '1.json'), 'utf8'), results.find(r => !r.code).stdout.trimEnd())
   assert.deepEqual(disk(), before)
+})
+
+for (const venue of ['hl', 'lighter']) test(venue + ' sync-local resumes and retries signed history without replacing files', t => {
+  const src = offlineLedger(t, venue)
+  const peer = mkdtempSync(join(tmpdir(), 'minuend-sync-'))
+  t.after(() => rmSync(peer, { recursive: true, force: true }))
+  const run = (cmd, args, input) => JSON.parse(execFileSync(bin, ['v2', cmd, 'signed', peer, ...args], { input }))
+  const pin = head => [String(head.height), head.commitment]
+  const sync = (from, to) => run('sync-local', [...pin(from), src.dir, ...pin(to)])
+  const base = run('init', [], JSON.stringify(src.config))
+  src.commit({ kind: 'set_limit', limit: '2' })
+  const first = src.current()
+  const second = src.applyDag(src.authorize(diamond(first.commitment).nodes))
+  src.commit({ kind: 'set_limit', limit: '60' })
+  const last = src.current()
+  const dir = join(peer, 'usdc-v2', 'signed')
+  const files = () => readdirSync(dir).sort().map(f => [f, statSync(join(dir, f)).ino, readFileSync(join(dir, f))])
+  assert.deepEqual(sync(base, first), first)
+  const partial = files()
+  assert.equal(partial.length, 2)
+  assert.deepEqual(sync(first, last), last)
+  const done = files()
+  assert.deepEqual(done.slice(0, 2), partial)
+  assert.equal(done.length, 4)
+  assert.deepEqual(sync(base, last), last)
+  assert.deepEqual(sync(last, last), last)
+  assert.deepEqual(files(), done)
+  for (const head of [base, first, second, last]) {
+    assert.deepEqual(run('replay', pin(head)), head)
+    assert.deepEqual(done[head.height][2], readFileSync(join(src.store, head.height + '.json')))
+  }
+})
+
+for (const venue of ['hl', 'lighter']) test(venue + ' segment transfer resumes after truncated input', t => {
+  const src = offlineLedger(t, venue)
+  const peer = mkdtempSync(join(tmpdir(), 'minuend-segment-'))
+  t.after(() => rmSync(peer, { recursive: true, force: true }))
+  const genesis = src.current()
+  execFileSync(bin, ['v2', 'init', 'signed', peer], { input: JSON.stringify(src.config) })
+  const unit = src.commit({ kind: 'set_limit', limit: '2' })
+  const first = src.current()
+  src.applyDag(src.authorize(diamond(first.commitment).nodes))
+  src.commit({ kind: 'set_limit', limit: '60' })
+  const last = src.current()
+  const args = (cmd, root, a, b) => ['v2', cmd, 'signed', root,
+    String(a.height), a.commitment, String(b.height), b.commitment]
+  const send = (a, b) => execFileSync(bin, args('export-segment', src.dir, a, b))
+  const receive = (a, b, input) => JSON.parse(execFileSync(bin, args('import-segment', peer, a, b), { input }))
+  assert.deepEqual(receive(genesis, first, send(genesis, first)), first)
+  const data = send(first, last)
+  assert.equal(data.includes(unit.signature), false)
+  assert.equal(JSON.parse(data)[4].length, 2)
+  const dir = join(peer, 'usdc-v2', 'signed')
+  const cut = spawnSync(bin, args('import-segment', peer, first, last), { input: data.subarray(0, data.length - 1) })
+  assert.ifError(cut.error)
+  assert.equal(cut.status, 1)
+  assert.deepEqual(readdirSync(dir).sort(), ['0.json', '1.json'])
+  assert.deepEqual(receive(first, last, data), last)
+  const file = join(dir, '3.json')
+  const inode = statSync(file).ino
+  assert.deepEqual(receive(first, last, data), last)
+  assert.equal(statSync(file).ino, inode)
+  assert.deepEqual(readFileSync(file), readFileSync(join(src.store, '3.json')))
+})
+
+for (const venue of ['hl', 'lighter']) test(venue + ' segment recovery after importer SIGKILL', {
+  skip: process.platform !== 'linux', timeout: 30000
+}, async t => {
+  const src = offlineLedger(t, venue)
+  const peer = mkdtempSync(join(tmpdir(), 'minuend-restart-'))
+  t.after(() => rmSync(peer, { recursive: true, force: true }))
+  execFileSync(bin, ['v2', 'init', 'signed', peer], { input: JSON.stringify(src.config) })
+  const heads = [src.current()]
+  src.commit({ kind: 'set_limit', limit: '2' })
+  heads.push(src.current())
+  heads.push(src.applyDag(src.authorize(diamond(src.current().commitment).nodes)))
+  for (const limit of ['60', '70', '80']) {
+    src.commit({ kind: 'set_limit', limit })
+    heads.push(src.current())
+  }
+  const last = heads.at(-1)
+  const pin = h => [String(h.height), h.commitment]
+  const send = h => execFileSync(bin, ['v2', 'export-segment', 'signed', src.dir, ...pin(h), ...pin(last)])
+  const args = h => ['v2', 'import-segment', 'signed', peer, ...pin(h), ...pin(last)]
+  const replay = h => JSON.parse(execFileSync(bin, ['v2', 'replay', 'signed', peer, ...pin(h)]))
+  const dir = join(peer, 'usdc-v2', 'signed')
+  const path = h => join(dir, h.height + '.json')
+  const full = send(heads[0])
+  const child = spawn(bin, args(heads[0]))
+  const stopped = new Promise((resolve, reject) => {
+    child.once('error', reject)
+    child.once('close', (code, signal) => resolve({ code, signal }))
+  })
+  // Watch the published hard link, never the pending file or an elapsed delay.
+  const watcher = watch(dir, (_, file) => {
+    if (file === '1.json' && !child.killed) child.kill('SIGKILL')
+  })
+  try {
+    child.stdin.end(full)
+    assert.deepEqual(await stopped, { code: null, signal: 'SIGKILL' })
+  } finally {
+    watcher.close()
+  }
+  const checkpoint = heads.filter(h => existsSync(path(h))).at(-1)
+  assert.ok(checkpoint.height > 0 && checkpoint.height < last.height)
+  assert.deepEqual(replay(checkpoint), checkpoint)
+  t.diagnostic(venue + ' SIGKILL checkpoint ' + checkpoint.height + ', resume to ' + last.height)
+  const inode = statSync(path(checkpoint)).ino
+  const remaining = send(checkpoint)
+  assert.ok(remaining.length < full.length)
+  assert.deepEqual(JSON.parse(execFileSync(bin, args(checkpoint), { input: remaining })), last)
+  const published = heads.map(h => statSync(path(h)).ino)
+  assert.equal(published[checkpoint.height], inode)
+  assert.deepEqual(JSON.parse(execFileSync(bin, args(heads[0]), { input: full })), last)
+  assert.deepEqual(heads.map(h => statSync(path(h)).ino), published)
+  for (const head of heads) {
+    assert.deepEqual(replay(head), head)
+    assert.deepEqual(readFileSync(path(head)), readFileSync(join(src.store, head.height + '.json')))
+  }
+})
+
+// One ephemeral loopback connection per attempt. Only exported test bytes cross it.
+async function transferSegment(args, payload) {
+  const host = '127.0.0.1'
+  const server = createServer(socket => socket.end(payload))
+  server.maxConnections = 1
+  server.listen(0, host)
+  await once(server, 'listening')
+  const socket = createConnection({ host, port: server.address().port })
+  socket.setTimeout(5000, () => socket.destroy(Error('loopback timeout')))
+  const child = spawn(bin, args)
+  const output = [], errors = []
+  child.stdout.on('data', part => output.push(part))
+  child.stderr.on('data', part => errors.push(part))
+  try {
+    const [[code, signal]] = await Promise.all([once(child, 'close'), pipeline(socket, child.stdin)])
+    assert.equal(signal, null)
+    assert.equal(socket.bytesRead, payload.length)
+    return { code, stdout: Buffer.concat(output).toString(), stderr: Buffer.concat(errors).toString() }
+  } finally {
+    socket.destroy()
+    if (child.exitCode === null && child.signalCode === null) child.kill()
+    await new Promise(resolve => server.close(resolve))
+  }
+}
+
+for (const venue of ['hl', 'lighter']) test(venue + ' loopback reconnect imports only the missing segment', async t => {
+  const src = offlineLedger(t, venue)
+  const peer = mkdtempSync(join(tmpdir(), 'minuend-loopback-'))
+  t.after(() => rmSync(peer, { recursive: true, force: true }))
+  const genesis = src.current()
+  execFileSync(bin, ['v2', 'init', 'signed', peer], { input: JSON.stringify(src.config) })
+  src.commit({ kind: 'set_limit', limit: '2' })
+  const first = src.current()
+  const dag = src.applyDag(src.authorize(diamond(first.commitment).nodes))
+  src.commit({ kind: 'set_limit', limit: '60' })
+  const last = src.current()
+  const pin = h => [String(h.height), h.commitment]
+  const dir = join(peer, 'usdc-v2', 'signed')
+  const replay = h => JSON.parse(execFileSync(bin, ['v2', 'replay', 'signed', peer, ...pin(h)]))
+  async function send(a, b, interrupt = false) {
+    const range = [...pin(a), ...pin(b)]
+    const data = execFileSync(bin, ['v2', 'export-segment', 'signed', src.dir, ...range])
+    const payload = interrupt ? data.subarray(0, Math.floor(data.length / 2)) : data
+    const result = await transferSegment(['v2', 'import-segment', 'signed', peer, ...range], payload)
+    t.diagnostic(venue + ' ' + a.height + '->' + b.height + ' TCP bytes ' + payload.length + '/' + data.length + ' exit ' + result.code)
+    assert.equal(result.code, interrupt ? 1 : 0, result.stderr)
+    if (interrupt) assert.equal(result.stdout, '')
+    else assert.deepEqual(JSON.parse(result.stdout), b)
+  }
+  await send(genesis, first)
+  const inode = statSync(join(dir, '1.json')).ino
+  await send(first, last, true)
+  assert.deepEqual(readdirSync(dir).sort(), ['0.json', '1.json'])
+  assert.deepEqual(replay(first), first)
+  await send(first, last)
+  assert.equal(statSync(join(dir, '1.json')).ino, inode)
+  for (const h of [genesis, first, dag, last]) {
+    assert.deepEqual(replay(h), h)
+    assert.deepEqual(readFileSync(join(dir, h.height + '.json')), readFileSync(join(src.store, h.height + '.json')))
+  }
+})
+
+for (const venue of ['hl', 'lighter']) test(venue + ' catch-up discovers local prefix and skips complete history', t => {
+  const src = offlineLedger(t, venue)
+  const dest = mkdtempSync(join(tmpdir(), 'minuend-auto-'))
+  t.after(() => rmSync(dest, { recursive: true, force: true }))
+  execFileSync(bin, ['v2', 'init', 'signed', dest], { input: JSON.stringify(src.config) })
+  const pins = [src.current().commitment]
+  const run = () => JSON.parse(execFileSync(process.execPath, ['tools/ua/cli.mjs', 'catch-up', dest, src.dir],
+    { input: JSON.stringify(pins), env: { ...process.env, PATH: join(bin, '..') + ':' + process.env.PATH } }))
+  src.commit({ kind: 'set_limit', limit: '2' })
+  pins.push(src.current().commitment)
+  assert.equal(run().start, 0)
+  src.applyDag(src.authorize(diamond(src.current().commitment).nodes))
+  pins.push(src.current().commitment)
+  src.commit({ kind: 'set_limit', limit: '60' })
+  pins.push(src.current().commitment)
+  const actual = run()
+  const missing = execFileSync(bin, ['v2', 'export-segment', 'signed', src.dir, '1', pins[1], '3', pins[3]])
+  assert.deepEqual(actual, { start: 1, end: 3, transferred: missing.length, head: src.current() })
+  assert.deepEqual(run(), { start: 3, end: 3, transferred: 0, head: src.current() })
+  for (const file of readdirSync(src.store)) {
+    assert.deepEqual(readFileSync(join(dest, 'usdc-v2', 'signed', file)), readFileSync(join(src.store, file)))
+  }
+})
+
+for (const venue of ['hl', 'lighter']) test(venue + ' two CLI processes request the missing signed suffix', { timeout: 30000 }, async t => {
+  const src = offlineLedger(t, venue)
+  const dest = mkdtempSync(join(tmpdir(), 'minuend-peer-'))
+  t.after(() => rmSync(dest, { recursive: true, force: true }))
+  const heads = [src.current()]
+  execFileSync(bin, ['v2', 'init', 'signed', dest], { input: JSON.stringify(src.config) })
+  const unit = src.commit({ kind: 'set_limit', limit: '2' })
+  heads.push(src.current())
+  execFileSync(bin, ['v2', 'apply', 'signed', dest, '0', heads[0].commitment], { input: JSON.stringify(unit) })
+  heads.push(src.applyDag(src.authorize(diamond(src.current().commitment).nodes)))
+  src.commit({ kind: 'set_limit', limit: '60' })
+  heads.push(src.current())
+  const input = JSON.stringify(heads.map(h => h.commitment))
+  const env = { ...process.env, PATH: join(bin, '..') + ':' + process.env.PATH }
+  const cli = 'tools/ua/cli.mjs'
+  const server = spawn(process.execPath, [cli, 'serve-once', src.dir], { env })
+  t.after(() => { if (server.exitCode === null && !server.signalCode) server.kill() })
+  const closed = once(server, 'close')
+  const errors = []
+  server.stderr.on('data', chunk => errors.push(chunk))
+  server.stdin.end(input)
+  const [ready] = await Promise.race([once(server.stdout, 'data'), closed.then(() => [])])
+  assert.ok(ready, Buffer.concat(errors).toString())
+  const { host, port, domain } = JSON.parse(ready)
+  assert.equal(host, '127.0.0.1')
+  assert.equal(domain, 'minuend/usdc/loopback-segments/v1')
+  const response = []
+  server.stdout.on('data', chunk => response.push(chunk))
+  const pull = () => JSON.parse(execFileSync(process.execPath, [cli, 'pull-local', dest, String(port)],
+    { env, input, timeout: 15000 }))
+  let actual
+  try {
+    actual = pull()
+  } catch (error) {
+    await closed
+    t.diagnostic(Buffer.concat(errors).toString())
+    throw error
+  }
+  assert.deepEqual(await closed, [0, null], Buffer.concat(errors).toString())
+  const sent = JSON.parse(Buffer.concat(response))
+  assert.equal(sent.start, 1)
+  assert.equal(sent.end, 3)
+  assert.ok(sent.transferred > 0)
+  assert.deepEqual(actual, { ...sent, head: heads[3] })
+  assert.deepEqual(pull(), { start: 3, end: 3, transferred: 0, head: heads[3] })
+  for (const h of heads) {
+    const file = h.height + '.json'
+    assert.deepEqual(readFileSync(join(dest, 'usdc-v2', 'signed', file)), readFileSync(join(src.store, file)))
+    assert.deepEqual(JSON.parse(execFileSync(bin, ['v2', 'replay', 'signed', dest, String(h.height), h.commitment])), h)
+  }
+  t.diagnostic(venue + ' CLI transfer ' + JSON.stringify(sent))
+})
+
+function localNodes(t, pins, filename = 'pins.json') {
+  function publish(dir) {
+    writeFileSync(join(dir, 'next.json'), JSON.stringify(pins))
+    renameSync(join(dir, 'next.json'), join(dir, filename))
+  }
+  function launch(cmd, dir, ...ports) {
+    const args = ['tools/ua/cli.mjs', cmd, dir, join(dir, filename)]
+    args.push(...ports.map(String))
+    const proc = spawn(process.execPath, args, { env: { ...process.env, PATH: join(bin, '..') + ':' + process.env.PATH } })
+    const closed = once(proc, 'close')
+    const lines = createInterface({ input: proc.stdout })[Symbol.asyncIterator]()
+    const errors = []
+    proc.stderr.on('data', chunk => errors.push(chunk))
+    t.after(() => { if (proc.exitCode === null && !proc.signalCode) proc.kill('SIGKILL') })
+    async function event(expected) {
+      for (;;) {
+        const line = await lines.next()
+        assert.ok(!line.done, cmd + ' closed: ' + Buffer.concat(errors).toString())
+        const value = JSON.parse(line.value)
+        if (value.event === 'retry' && expected === 'progress') continue
+        assert.equal(value.event, expected)
+        return value
+      }
+    }
+    return { event, async stop(signal) {
+      proc.kill(signal)
+      await event('stopped')
+      assert.deepEqual(await closed, [0, null])
+    } }
+  }
+  return { launch, publish }
+}
+
+for (const venue of ['hl', 'lighter']) test(venue + ' continuous local follower resumes when the serving node returns', { timeout: 30000 }, async t => {
+  const src = offlineLedger(t, venue)
+  const dest = mkdtempSync(join(tmpdir(), 'minuend-follow-'))
+  t.after(() => rmSync(dest, { recursive: true, force: true }))
+  execFileSync(bin, ['v2', 'init', 'signed', dest], { input: JSON.stringify(src.config) })
+  const pins = [src.current().commitment]
+  const { launch, publish } = localNodes(t, pins)
+  src.commit({ kind: 'set_limit', limit: '2' })
+  pins.push(src.current().commitment)
+  publish(src.dir)
+  publish(dest)
+  const server = launch('serve-local', src.dir)
+  const { host, port } = await server.event('listening')
+  assert.equal(host, '127.0.0.1')
+  let follower = launch('follow-local', dest, port)
+  function checkPosition(value, status, height) {
+    assert.equal(value.status, status)
+    assert.equal(value.localHeight, height)
+    assert.equal(value.localCommitment, pins[height])
+    assert.equal(value.targetHeight, pins.length - 1)
+    assert.equal(value.targetCommitment, pins.at(-1))
+    assert.equal(value.remaining, pins.length - 1 - height)
+  }
+  function inspect() {
+    return JSON.parse(execFileSync(process.execPath,
+      ['tools/ua/cli.mjs', 'sync-status', dest, join(dest, 'pins.json')],
+      { env: { ...process.env, PATH: join(bin, '..') + ':' + process.env.PATH } }))
+  }
+  async function synced(sender, start) {
+    const sent = await sender.event('served')
+    for (let i = start; i < pins.length - 1; i++) {
+      checkPosition(await follower.event('progress'), 'syncing', i)
+    }
+    const got = await follower.event('synced')
+    checkPosition(got, 'caught-up', pins.length - 1)
+    assert.equal(got.start, start)
+    assert.equal(got.end, pins.length - 1)
+    assert.deepEqual(got.head, src.current())
+    assert.ok(sent.transferred > 0)
+    assert.equal(got.transferred, sent.transferred)
+    t.diagnostic(venue + ' received ' + start + ' -> ' + got.end)
+  }
+  await synced(server, 0)
+  src.applyDag(src.authorize(diamond(src.current().commitment).nodes))
+  pins.push(src.current().commitment)
+  publish(src.dir)
+  publish(dest)
+  await synced(server, 1)
+  await server.stop('SIGTERM')
+  const file = h => join(dest, 'usdc-v2', 'signed', h + '.json')
+  const prior = pins.map((_, i) => statSync(file(i)).ino)
+  for (const limit of ['60', '70']) {
+    src.commit({ kind: 'set_limit', limit })
+    pins.push(src.current().commitment)
+  }
+  publish(dest)
+  const retry = await follower.event('retry')
+  assert.match(retry.reason, /ECONNREFUSED/)
+  checkPosition(retry, 'offline', 2)
+  assert.ok(retry.retryMs >= 500)
+  checkPosition(inspect(), 'behind', 2)
+  assert.equal(existsSync(file(3)), false)
+  publish(src.dir)
+  const returned = launch('serve-local', src.dir, port)
+  assert.equal((await returned.event('listening')).port, port)
+  await synced(returned, 2)
+  await follower.stop('SIGINT')
+  // Receiver restarts after a fifth height appeared while it was offline.
+  const beforeRestart = pins.map((_, i) => statSync(file(i)).ino)
+  src.commit({ kind: 'set_limit', limit: '90' })
+  pins.push(src.current().commitment)
+  publish(src.dir)
+  publish(dest)
+  follower = launch('follow-local', dest, port)
+  await synced(returned, 4)
+  await follower.stop('SIGTERM')
+  await returned.stop('SIGTERM')
+  // A caught-up receiver must also start normally without any live source.
+  follower = launch('follow-local', dest, port)
+  const idle = await follower.event('synced')
+  assert.deepEqual([idle.start, idle.end, idle.transferred], [5, 5, 0])
+  checkPosition(idle, 'caught-up', 5)
+  checkPosition(inspect(), 'caught-up', 5)
+  await follower.stop('SIGINT')
+  assert.deepEqual(beforeRestart.map((_, i) => statSync(file(i)).ino), beforeRestart)
+  assert.deepEqual(prior.map((_, i) => statSync(file(i)).ino), prior)
+  for (let i = 0; i < pins.length; i++) {
+    assert.deepEqual(readFileSync(file(i)), readFileSync(join(src.store, i + '.json')))
+  }
+})
+
+for (const venue of ['hl', 'lighter']) test(venue + ' three local nodes switch sources without restarting the follower', { timeout: 30000 }, async t => {
+  const src = offlineLedger(t, venue)
+  const pins = [src.current().commitment]
+  const { launch, publish } = localNodes(t, pins)
+  function replica() {
+    const dir = mkdtempSync(join(tmpdir(), 'minuend-multi-'))
+    t.after(() => rmSync(dir, { recursive: true, force: true }))
+    execFileSync(bin, ['v2', 'init', 'signed', dir], { input: JSON.stringify(src.config) })
+    return dir
+  }
+  const backup = replica()
+  const dest = replica()
+  function mirror(from) {
+    execFileSync(bin, ['v2', 'sync-local', 'signed', backup, String(from), pins[from],
+      src.dir, String(pins.length - 1), pins.at(-1)])
+    for (const dir of [src.dir, backup, dest]) publish(dir)
+  }
+  src.commit({ kind: 'set_limit', limit: '2' })
+  pins.push(src.current().commitment)
+  mirror(0)
+  const a = launch('serve-local', src.dir)
+  const portA = (await a.event('listening')).port
+  const alternate = '127.0.0.2:' + portA
+  const b = launch('serve-local', backup, alternate)
+  const listening = await b.event('listening')
+  assert.deepEqual([listening.host, listening.port], ['127.0.0.2', portA])
+  const client = launch('follow-local', dest, portA, alternate)
+  async function receive(sender, port, start) {
+    const address = sender === b ? '127.0.0.2' : '127.0.0.1'
+    const served = await sender.event('served')
+    for (let i = start; i < pins.length - 1; i++) {
+      const progress = await client.event('progress')
+      assert.deepEqual([progress.sourcePort, progress.localHeight], [port, i])
+    }
+    const done = await client.event('synced')
+    assert.equal(done.sourceHost, address)
+    assert.equal(done.sourcePort, port)
+    assert.equal(done.start, start)
+    assert.deepEqual(done.head, src.current())
+    assert.equal(done.transferred, served.transferred)
+    t.diagnostic(venue + ' ' + address + ':' + port + ' ' + start + ' -> ' + done.end)
+  }
+  await receive(a, portA, 0)
+  await a.stop('SIGTERM')
+  const file = i => join(dest, 'usdc-v2', 'signed', i + '.json')
+  const first = statSync(file(1)).ino
+  src.applyDag(src.authorize(diamond(src.current().commitment).nodes))
+  pins.push(src.current().commitment)
+  src.commit({ kind: 'set_limit', limit: '60' })
+  pins.push(src.current().commitment)
+  mirror(1)
+  const sw = await client.event('failover')
+  assert.deepEqual([sw.status, sw.sourceHost, sw.sourcePort, sw.nextHost, sw.nextPort, sw.localHeight, sw.targetHeight],
+    ['offline', '127.0.0.1', portA, '127.0.0.2', portA, 1, 3])
+  await receive(b, portA, 1)
+  const back = launch('serve-local', src.dir, portA)
+  assert.equal((await back.event('listening')).port, portA)
+  src.commit({ kind: 'set_limit', limit: '70' })
+  pins.push(src.current().commitment)
+  mirror(3)
+  await receive(back, portA, 3)
+  await client.stop('SIGINT')
+  await b.stop('SIGTERM')
+  await back.stop('SIGTERM')
+  assert.equal(statSync(file(1)).ino, first)
+  for (let i = 0; i < pins.length; i++) {
+    assert.deepEqual(readFileSync(file(i)), readFileSync(join(src.store, i + '.json')))
+  }
+})
+
+test('local endpoint configuration rejects non-loopback and duplicate sources before startup', () => {
+  for (const args of [['0.0.0.0:43121'], ['192.168.1.2:43121'], ['localhost:43121'],
+    ['127.0.0.2:65536'], ['43121', '127.0.0.1:43121']]) {
+    const result = spawnSync(process.execPath,
+      ['tools/ua/cli.mjs', 'follow-local', 'unused', 'unused', ...args], { encoding: 'utf8', timeout: 3000 })
+    assert.equal(result.status, 1)
+    assert.match(result.stderr, /expected (distinct )?loopback/)
+  }
+})
+
+for (const venue of ['hl', 'lighter']) test(venue + ' account panel reads positions, pending cash and separate signed progress', async t => {
+  const src = offlineLedger(t, venue)
+  const other = offlineLedger(t, venue === 'hl' ? 'lighter' : 'hl')
+  const { binding, events } = demoJournal(venue, venue === 'hl' ? 'default' : 'refund-last')
+  const dest = mkdtempSync(join(tmpdir(), 'minuend-panel-peer-'))
+  t.after(() => rmSync(dest, { recursive: true, force: true }))
+  const run = (cmd, args, input, dir = src.dir) => JSON.parse(execFileSync(bin,
+    ['v2', cmd, 'rehearsal', dir, ...args], { input: JSON.stringify(input) }))
+  let head = run('init', [], binding)
+  let height = 0
+  const pin = () => [String(height), head.commitment]
+  const fill = { binding, block: events[0].receipt.block, start_e8: '0', size_e8: '1000',
+    reduce_only: false, fee_e6: '5', price_e6: '60000000000' }
+  const history = [events[0],
+    { ...fill, op: 'btc_cross_fill_v1', fill_id: 'btc', buy: true },
+    { ...fill, op: 'eth_cross_fill_v1', fill_id: 'eth', buy: false, price_e6: '3000000000' },
+    ...events.slice(1, 7)]
+  const custody = [head]
+  for (const event of history) {
+    head = run('apply', pin(), event)
+    custody.push(head)
+    height++
+  }
+  const raw = run('status', pin())
+  const file = join(dest, 'panel-pins.json')
+  const env = { ...process.env, PATH: join(bin, '..') + ':' + process.env.PATH }
+  const cli = 'tools/ua/cli.mjs'
+  execFileSync(bin, ['v2', 'init', 'signed', dest], { input: JSON.stringify(src.config) })
+  const pins = [src.current().commitment]
+  src.commit({ kind: 'set_limit', limit: '2' })
+  pins.push(src.current().commitment)
+  // Positive rehearsal balances do not fund a reservation in the signed store.
+  const hold = { kind: 'reserve', id: 'local', amount: '1' }
+  src.run('apply', src.signed(src.body(hold)), /insufficient/)
+  for (const kind of ['btc_cross_fill_v1', 'eth_cross_fill_v1', 'portfolio_reserve_v1', 'core_result', 'deliver']) {
+    src.run('draft', { kind }, /unknown variant/)
+  }
+  src.applyDag(src.authorize(diamond(src.current().commitment).nodes))
+  pins.push(src.current().commitment)
+  writeFileSync(file, JSON.stringify(pins))
+  const pull = () => JSON.parse(execFileSync(process.execPath, [cli, 'catch-up', dest, src.dir],
+    { env, input: JSON.stringify(pins) }))
+  const imported = pull()
+  assert.deepEqual(imported.head, src.current())
+  assert.ok(imported.transferred > 0)
+  const replay = () => JSON.parse(execFileSync(bin, ['v2', 'replay', 'signed', dest, '2', pins[2]]))
+  assert.deepEqual(replay(), src.current())
+  assert.equal(existsSync(join(dest, 'usdc-v2', 'rehearsal')), false)
+  const missing = spawnSync(process.execPath, [cli, 'status', venue, 'rehearsal', dest, ...pin(),
+    '--sync', dest, file], { env, encoding: 'utf8' })
+  assert.equal(missing.status, 1)
+  assert.equal(missing.stdout, '')
+  // Independently execute identical external fixtures, never copy a custody snapshot.
+  assert.deepEqual(run('init', [], binding, dest), custody[0])
+  const local = join(dest, 'usdc-v2', 'rehearsal')
+  const genesis = readFileSync(join(local, '0.json'))
+  const anchors = join(dest, 'custody-pins.json')
+  const verify = (data, expected, reject = false) => {
+    writeFileSync(anchors, JSON.stringify(expected))
+    const r = spawnSync(bin, ['v2', 'verify-history', 'rehearsal', dest, '0', anchors],
+      { input: JSON.stringify(data), encoding: 'utf8' })
+    assert.equal(r.status, reject ? 1 : 0, r.stderr)
+    assert.deepEqual(readdirSync(local), ['0.json'])
+    assert.deepEqual(readFileSync(join(local, '0.json')), genesis)
+    if (reject) return assert.equal(r.stdout, '')
+    return JSON.parse(r.stdout)
+  }
+  const expected = custody.map(c => c.commitment)
+  const exported = run('export-history', pin())
+  assert.equal(exported.domain, 'minuend/usdc/rehearsal-events/v1')
+  assert.deepEqual(exported.events, history)
+  assert.deepEqual(verify(exported, expected), raw)
+  // Each pin comes from the independent per-event apply path. Check the
+  // complete serialized status at every prefix, including empty genesis.
+  for (let h = 0; h < expected.length; h++) {
+    const data = { ...exported, events: exported.events.slice(0, h) }
+    assert.deepEqual(verify(data, expected.slice(0, h + 1)), run('status', [String(h), expected[h]]))
+    verify(exported, expected.map((p, i) => i === h ? '0'.repeat(64) : p), true)
+  }
+  const heldPin = ['4', expected[4]]
+  assert.deepEqual(verify(run('export-history', heldPin), expected.slice(0, 5)), run('status', heldPin))
+  verify(exported, expected.map((p, i) => i === 4 ? expected[3] : p), true)
+  verify({ ...exported, events: exported.events.slice(1) }, expected, true)
+  verify({ ...exported, domain: 'signed' }, expected, true)
+  const altered = structuredClone(exported)
+  altered.events[1].fee_e6 = '6'
+  verify(altered, expected, true)
+  t.diagnostic(venue + ' verified custody heights 0..9, only genesis persisted')
+  const importCash = (data, pins, reject = false) => {
+    writeFileSync(anchors, JSON.stringify(pins))
+    const r = spawnSync(bin, ['v2', 'import-history', 'rehearsal', dest, '0', anchors],
+      { input: JSON.stringify(data), encoding: 'utf8' })
+    assert.equal(r.status, reject ? 1 : 0, r.stderr)
+    if (reject) return assert.equal(r.stdout, '')
+    return JSON.parse(r.stdout)
+  }
+  const snapshots = (root = local) => readdirSync(root).sort().map(name => {
+    const path = join(root, name)
+    const { ino, mtimeNs } = statSync(path, { bigint: true })
+    return [name, ino, mtimeNs, readFileSync(path)]
+  })
+  // Exercise the one-command path from a fresh, separately initialized genesis.
+  const peer = mkdtempSync(join(tmpdir(), 'minuend-cash-catch-'))
+  t.after(() => rmSync(peer, { recursive: true, force: true }))
+  const peerStore = join(peer, 'usdc-v2', 'rehearsal')
+  assert.deepEqual(run('init', [], binding, peer), custody[0])
+  const catchCash = (from, to, source = src.dir, override = null) => {
+    const target = join(peer, 'custody-pins.json')
+    writeFileSync(target, JSON.stringify(override ?? expected.slice(0, to + 1)))
+    const r = spawnSync(bin, ['v2', 'catch-up-history', 'rehearsal', peer, source, target], { encoding: 'utf8' })
+    if (override) {
+      assert.equal(r.status, 1)
+      return assert.equal(r.stdout, '')
+    }
+    assert.equal(r.status, 0, r.stderr)
+    assert.deepEqual(JSON.parse(r.stdout), { mode: 'rehearsal', start: from, end: to,
+      commitment: expected[to], written: to - from, settlement_eligible: false })
+    const at = [String(to), expected[to]]
+    assert.deepEqual(run('replay', at, undefined, peer), custody[to])
+    assert.deepEqual(run('status', at, undefined, peer), run('status', at))
+    t.diagnostic(venue + ' catch-up-history ' + from + ' -> ' + to + ' wrote ' + (to - from))
+  }
+  catchCash(0, 4)
+  const retained = snapshots(peerStore)
+  catchCash(4, 9, src.dir, expected.map((p, i) => i === 8 ? expected[7] : p))
+  assert.deepEqual(snapshots(peerStore), retained)
+  const sendFile = join(src.dir, 'cash-send.json')
+  const recvFile = join(peer, 'cash-recv.json')
+  writeFileSync(sendFile, JSON.stringify(expected))
+  writeFileSync(recvFile, JSON.stringify(expected))
+  const server = spawn(process.execPath, [cli, 'serve-rehearsal', src.dir, sendFile], { env })
+  t.after(() => { if (server.exitCode === null && !server.signalCode) server.kill() })
+  const closed = once(server, 'close')
+  const lines = createInterface({ input: server.stdout })[Symbol.asyncIterator]()
+  const { host, port, domain } = JSON.parse((await lines.next()).value)
+  assert.equal(host, '127.0.0.1')
+  assert.equal(domain, 'minuend/usdc/rehearsal-loopback/v1')
+  const fetchCash = () => JSON.parse(execFileSync(process.execPath,
+    [cli, 'pull-rehearsal', peer, recvFile, String(port)], { env, timeout: 15000 }))
+  assert.equal(spawnSync(process.execPath, [cli, 'pull-rehearsal', peer, file, String(port)], { env }).status, 1)
+  assert.deepEqual(snapshots(peerStore), retained)
+  const got = fetchCash()
+  let response = ''
+  for await (const line of lines) response += line
+  assert.deepEqual(await closed, [0, null])
+  const tail = run('export-tail', [...pin(), '4'])
+  assert.deepEqual(tail.events, history.slice(4))
+  const sent = JSON.parse(response)
+  assert.deepEqual(sent, { start: 4, end: 9, transferred: Buffer.byteLength(JSON.stringify(tail)) })
+  assert.deepEqual(got, { ...sent, written: 5, mode: 'rehearsal', commitment: expected[9], settlement_eligible: false })
+  assert.deepEqual(run('status', pin(), undefined, peer), raw)
+  assert.deepEqual(run('replay', pin(), undefined, peer), head)
+  t.diagnostic(venue + ' cash loopback ' + JSON.stringify(got))
+  const finalFiles = snapshots(peerStore)
+  assert.deepEqual(finalFiles.slice(0, 5), retained)
+  assert.equal(finalFiles.length, 10)
+  catchCash(9, 9, join(peer, 'offline'))
+  assert.deepEqual(fetchCash(), { ...got, start: 9, written: 0, transferred: 0 })
+  assert.deepEqual(snapshots(peerStore), finalFiles)
+  assert.equal(existsSync(join(peer, 'usdc-v2', 'signed')), false)
+  const partial = importCash(run('export-history', heldPin), expected.slice(0, 5))
+  assert.deepEqual(partial, run('status', heldPin))
+  const prefix = snapshots()
+  assert.equal(prefix.length, 5)
+  // Even the final wrong commitment must prevent all suffix publication.
+  importCash(exported, [...expected.slice(0, -1), expected[0]], true)
+  assert.deepEqual(snapshots(), prefix)
+  assert.deepEqual(importCash(exported, expected), raw)
+  const completed = snapshots()
+  assert.equal(completed.length, 10)
+  assert.deepEqual(completed.slice(0, 5), prefix)
+  assert.deepEqual(importCash(exported, expected), raw)
+  assert.deepEqual(snapshots(), completed)
+  for (const [i, checkpoint] of custody.entries()) {
+    assert.deepEqual(run('replay', [String(i), expected[i]], undefined, dest), checkpoint)
+  }
+  t.diagnostic(venue + ' imported 0 -> 4 -> 9, late mismatch wrote nothing, retry unchanged')
+  const held = run('status', ['4', custody[4].commitment], undefined, dest)
+  assert.equal(held.reserved, venue === 'hl' ? '2000000' : '1500000000')
+  assert.deepEqual(run('replay', pin(), undefined, dest), head)
+  assert.deepEqual(run('status', pin(), undefined, dest), raw)
+  assert.equal(pull().transferred, 0)
+  assert.deepEqual(replay(), imported.head)
+  const panel = (dir, path, at = pin()) => execFileSync(process.execPath,
+    [cli, 'status', venue, 'rehearsal', dest, ...at, '--sync', dir, path], { env, stdio: 'pipe' })
+  const peerFiles = () => readdirSync(join(dest, 'usdc-v2'), { recursive: true, withFileTypes: true })
+    .filter(e => e.isFile()).map(e => join(e.parentPath ?? e.path, e.name)).sort().map(f => [f, readFileSync(f)])
+  const before = peerFiles()
+  const reserved = JSON.parse(panel(dest, file, ['4', custody[4].commitment]))
+  assert.equal(reserved.custody.reserved, held.reserved)
+  assert.equal(reserved.custody.available, held.available)
+  const output = panel(dest, file)
+  const result = JSON.parse(output)
+  assert.deepEqual(reserved.policy_sync, result.policy_sync)
+  assert.equal(result.settlement_eligible, false)
+  assert.equal(result.custody.commitment, head.commitment)
+  assert.equal(result.custody.available, venue === 'hl' ? '1000000' : '0')
+  assert.equal(result.custody.pending_refund, venue === 'hl' ? '0' : '300000000')
+  assert.equal(result.custody.pending_return, venue === 'hl' ? '2000000' : '1200000000')
+  assert.deepEqual(result.markets, { BTC: raw.btc_cross_v1, ETH: raw.eth_cross_v1 })
+  assert.deepEqual([result.markets.BTC.position_e8, result.markets.ETH.position_e8], ['1000', '-1000'])
+  assert.equal(result.policy_sync.includes_custody_history, false)
+  assert.equal(result.policy_sync.operations, imported.head.operations)
+  assert.equal(result.policy_sync.limit_e6, imported.head.limit)
+  assert.equal(result.policy_sync.policy_root, imported.head.proof.root)
+  assert.equal(result.policy_sync.localHeight, 2)
+  assert.equal(result.policy_sync.localCommitment, pins[2])
+  assert.equal(result.policy_sync.status, 'caught-up')
+  assert.deepEqual(panel(dest, file), output)
+  assert.deepEqual(run('status', pin(), undefined, dest), raw)
+  const wrong = join(other.dir, 'panel-pins.json')
+  writeFileSync(wrong, JSON.stringify([other.current().commitment]))
+  assert.throws(() => panel(other.dir, wrong), e => !e.stdout.length && /scope mismatch/.test(e.stderr))
+  assert.deepEqual(peerFiles(), before)
+  assert.deepEqual(run('status', pin()), raw)
+  t.diagnostic(JSON.stringify(result))
+})
+
+for (const venue of ['hl', 'lighter']) test(venue + ' continuous rehearsal follows local pins across a source outage', { timeout: 30000 }, async t => {
+  const root = mkdtempSync(join(tmpdir(), 'minuend-continuous-cash-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const src = join(root, 'source')
+  const dest = join(root, 'receiver')
+  const { binding, events } = demoJournal(venue, venue === 'hl' ? 'default' : 'refund-last')
+  const pins = []
+  const { launch, publish } = localNodes(t, pins)
+  const native = (dir, cmd, input, h = pins.length - 1) => JSON.parse(execFileSync(bin,
+    ['v2', cmd, 'rehearsal', dir, ...(cmd === 'init' ? [] : [String(h), pins[h]])],
+    { input: JSON.stringify(input) }))
+  const initial = native(src, 'init', binding)
+  assert.deepEqual(native(dest, 'init', binding), initial)
+  pins.push(initial.commitment)
+  const path = h => join(dest, 'usdc-v2', 'rehearsal', h + '.json')
+  function advance(to) {
+    while (pins.length <= to) pins.push(native(src, 'apply', events[pins.length - 1]).commitment)
+    publish(src)
+  }
+  advance(2)
+  publish(dest)
+  advance(4) // Source can already serve more than the receiver selected.
+  const server = launch('serve-rehearsal-local', src)
+  const { port, host, domain } = await server.event('listening')
+  assert.equal(host, '127.0.0.1')
+  assert.equal(domain, 'minuend/usdc/rehearsal-loopback/v1')
+  const follower = launch('follow-rehearsal', dest, port)
+  async function synced(sender, start, end) {
+    const sent = await sender.event('served')
+    const progress = await follower.event('progress')
+    assert.equal(progress.localHeight, start)
+    assert.equal(progress.targetHeight, end)
+    const got = await follower.event('synced')
+    assert.equal(got.mode, 'rehearsal')
+    assert.equal(got.settlement_eligible, false)
+    assert.equal(got.localCommitment, pins[end])
+    assert.equal(got.written, end - start)
+    assert.ok(got.transferred > 0)
+    assert.deepEqual(sent, { event: 'served', start, end, transferred: got.transferred })
+    assert.deepEqual(native(dest, 'status', undefined, end), native(src, 'status', undefined, end))
+    t.diagnostic(venue + ' rehearsal ' + JSON.stringify(sent))
+  }
+  await synced(server, 0, 2)
+  assert.equal(existsSync(path(3)), false)
+  publish(dest)
+  await synced(server, 2, 4)
+  await server.stop('SIGTERM')
+  const prefix = pins.map((_, i) => statSync(path(i)).ino)
+  advance(events.length)
+  publish(dest)
+  const retry = await follower.event('retry')
+  assert.equal(retry.status, 'offline')
+  assert.equal(retry.localHeight, 4)
+  assert.equal(existsSync(path(5)), false)
+  const back = launch('serve-rehearsal-local', src, port)
+  assert.equal((await back.event('listening')).port, port)
+  await synced(back, 4, events.length)
+  await follower.stop('SIGINT')
+  await back.stop('SIGTERM')
+  assert.deepEqual(prefix.map((_, i) => statSync(path(i)).ino), prefix)
+  assert.deepEqual(native(dest, 'replay'), native(src, 'replay'))
+  assert.equal(existsSync(join(dest, 'usdc-v2', 'signed')), false)
+})
+
+for (const venue of ['hl', 'lighter']) test(venue + ' node panel requires both local histories', { timeout: 30000 }, async t => {
+  const src = offlineLedger(t, venue)
+  const dest = mkdtempSync(join(tmpdir(), 'minuend-dual-'))
+  t.after(() => rmSync(dest, { recursive: true, force: true }))
+  const { binding, events } = demoJournal(venue, venue === 'hl' ? 'default' : 'refund-last')
+  const native = (dir, cmd, args, input) => JSON.parse(execFileSync(bin,
+    ['v2', cmd, 'rehearsal', dir, ...args], { input: JSON.stringify(input) }))
+  const genesis = native(src.dir, 'init', [], binding)
+  assert.deepEqual(native(dest, 'init', [], binding), genesis)
+  execFileSync(bin, ['v2', 'init', 'signed', dest], { input: JSON.stringify(src.config) })
+  const funds = [genesis.commitment]
+  const policy = [src.current().commitment]
+  const cash = localNodes(t, funds, 'funds.json')
+  const signed = localNodes(t, policy, 'policy.json')
+  const fill = { binding, block: events[0].receipt.block, start_e8: '0', size_e8: '1000',
+    reduce_only: false, fee_e6: '5', price_e6: '60000000000' }
+  const history = [events[0],
+    { ...fill, op: 'btc_cross_fill_v1', fill_id: 'btc', buy: true },
+    { ...fill, op: 'eth_cross_fill_v1', fill_id: 'eth', buy: false, price_e6: '3000000000' },
+    ...events.slice(1)]
+  const at = h => [String(h), funds[h]]
+  function advance(end) {
+    while (funds.length <= end) {
+      const h = funds.length - 1
+      funds.push(native(src.dir, 'apply', at(h), history[h]).commitment)
+    }
+    cash.publish(src.dir)
+    cash.publish(dest)
+  }
+  advance(9)
+  src.commit({ kind: 'set_limit', limit: '12' })
+  policy.push(src.current().commitment)
+  signed.publish(src.dir)
+  signed.publish(dest)
+  const inspect = (...extra) => JSON.parse(execFileSync(process.execPath, ['tools/ua/cli.mjs', 'status', venue,
+    'rehearsal', dest, '--sync', join(dest, 'funds.json'), join(dest, 'policy.json'), ...extra],
+  { env: { ...process.env, PATH: join(bin, '..') + ':' + process.env.PATH }, stdio: 'pipe' }))
+  function check(c, p, expected) {
+    const panel = inspect()
+    const detailed = inspect('--holds')
+    const rows = detailed.custody.active_holds_v1
+    assert.ok(Array.isArray(rows))
+    assert.deepEqual(rows, native(src.dir, 'status-holds', at(c)).active_holds_v1)
+    delete detailed.custody.active_holds_v1
+    assert.deepEqual(detailed, panel)
+    assert.equal(panel.node_sync.status, expected)
+    assert.equal(panel.settlement_eligible, false)
+    for (const [state, pins, h] of [[panel.custody_sync, funds, c], [panel.policy_sync, policy, p]]) {
+      assert.equal(state.localHeight, h)
+      assert.equal(state.localCommitment, pins[h])
+      assert.equal(state.targetHeight, pins.length - 1)
+      assert.equal(state.targetCommitment, pins.at(-1))
+      assert.equal(state.status, h === pins.length - 1 ? 'caught-up' : 'behind')
+    }
+    const raw = native(src.dir, 'status', at(c))
+    assert.deepEqual(native(dest, 'status', at(c)), raw)
+    assert.deepEqual(panel.markets, { BTC: raw.btc_cross_v1 ?? null, ETH: raw.eth_cross_v1 ?? null })
+    for (const key of ['available', 'reserved', 'pending_refund', 'pending_return', 'returned_total']) {
+      assert.equal(panel.custody[key], raw[key])
+    }
+    t.diagnostic(venue + ' custody ' + c + '/' + (funds.length - 1) + ' policy ' + p + '/1 ' + expected)
+  }
+  async function connect(nodes, serve, follow) {
+    const sender = nodes.launch(serve, src.dir)
+    const { port } = await sender.event('listening')
+    const client = nodes.launch(follow, dest, port)
+    await client.event('progress')
+    const got = await client.event('synced')
+    const sent = await sender.event('served')
+    assert.ok(sent.transferred > 0)
+    assert.deepEqual([sent.start, sent.end, sent.transferred], [got.start, got.end, got.transferred])
+    return async () => {
+      await client.stop('SIGINT')
+      await sender.stop('SIGTERM')
+    }
+  }
+  check(0, 0, 'behind')
+  const stopCash = await connect(cash, 'serve-rehearsal-local', 'follow-rehearsal')
+  await stopCash()
+  check(9, 0, 'behind')
+  advance(history.length)
+  const stopPolicy = await connect(signed, 'serve-local', 'follow-local')
+  await stopPolicy()
+  check(9, 1, 'behind')
+  const finish = await connect(cash, 'serve-rehearsal-local', 'follow-rehearsal')
+  await finish()
+  check(history.length, 1, 'caught-up')
+  assert.deepEqual(native(dest, 'replay', at(history.length)), native(src.dir, 'replay', at(history.length)))
+  assert.deepEqual(JSON.parse(execFileSync(bin, ['v2', 'replay', 'signed', dest, '1', policy[1]])), src.current())
+  writeFileSync(join(dest, 'funds.json'), JSON.stringify(funds.map((pin, h) => h === 3 ? funds[2] : pin)))
+  assert.throws(inspect, e => !e.stdout.length && /checkpoint mismatch/.test(e.stderr))
+})
+
+for (const venue of ['hl', 'lighter']) test(venue + ' follow-node continues policy during a custody outage', { timeout: 30000 }, async t => {
+  const src = offlineLedger(t, venue)
+  const dir = mkdtempSync(join(tmpdir(), 'minuend-follow-node-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const { binding, events } = demoJournal(venue)
+  const native = (dest, cmd, args, input) => JSON.parse(execFileSync(bin,
+    ['v2', cmd, 'rehearsal', dest, ...args], { input: JSON.stringify(input) }))
+  const genesis = native(src.dir, 'init', [], binding)
+  assert.deepEqual(native(dir, 'init', [], binding), genesis)
+  execFileSync(bin, ['v2', 'init', 'signed', dir], { input: JSON.stringify(src.config) })
+  const funds = [genesis.commitment]
+  const policy = [src.current().commitment]
+  const cash = localNodes(t, funds, 'funds.json')
+  const signed = localNodes(t, policy, 'policy.json')
+  function publish(limit) {
+    const h = funds.length - 1
+    funds.push(native(src.dir, 'apply', [String(h), funds[h]], events[h]).commitment)
+    src.commit({ kind: 'set_limit', limit })
+    policy.push(src.current().commitment)
+    for (const nodes of [cash, signed]) {
+      nodes.publish(src.dir)
+      nodes.publish(dir)
+    }
+  }
+  publish('10')
+  const sender = cash.launch('serve-rehearsal-local', src.dir)
+  const { port } = await sender.event('listening')
+  const signer = signed.launch('serve-local', src.dir)
+  const policyPort = (await signer.event('listening')).port
+  const cli = 'tools/ua/cli.mjs'
+  const files = [join(dir, 'funds.json'), join(dir, 'policy.json')]
+  const env = { ...process.env, PATH: join(bin, '..') + ':' + process.env.PATH }
+  const client = spawn(process.execPath, [cli, 'follow-node', dir, ...files, String(port), String(policyPort)], { env })
+  const closed = once(client, 'close')
+  t.after(() => { if (client.exitCode === null && !client.signalCode) client.kill('SIGKILL') })
+  const lines = createInterface({ input: client.stdout })[Symbol.asyncIterator]()
+  const errors = []
+  client.stderr.on('data', chunk => errors.push(chunk))
+  async function waitFor(...expected) {
+    const pending = new Set(expected)
+    while (pending.size) {
+      const line = await lines.next()
+      assert.ok(!line.done, Buffer.concat(errors).toString())
+      const e = JSON.parse(line.value)
+      if (e.event === 'stopped') {
+        assert.deepEqual([...pending], ['stopped'])
+        return
+      }
+      assert.ok(['custody', 'policy'].includes(e.history))
+      if (e.event === 'progress') continue
+      if (e.event === 'retry') assert.equal(e.status, 'offline')
+      const key = e.history + '/' + e.event
+      if (e.event === 'retry' && !pending.has(key)) continue
+      assert.ok(pending.delete(key), key)
+      if (e.event === 'synced') assert.equal(e.localHeight, e.history === 'policy' ? policy.length - 1 : funds.length - 1)
+    }
+  }
+  function check(c, p, status) {
+    const panel = JSON.parse(execFileSync(process.execPath, [cli, 'status', venue, 'rehearsal', dir, '--sync', ...files], { env }))
+    assert.deepEqual([panel.custody_sync.localHeight, panel.policy_sync.localHeight, panel.node_sync.status], [c, p, status])
+    assert.equal(panel.custody.commitment, funds[c])
+    assert.equal(panel.policy_sync.localCommitment, policy[p])
+    assert.equal(panel.settlement_eligible, false)
+    t.diagnostic(venue + ' custody=' + c + ' policy=' + p + ' ' + status)
+  }
+  await waitFor('custody/synced', 'policy/synced')
+  check(1, 1, 'caught-up')
+  await sender.event('served')
+  await signer.event('served')
+  await sender.stop('SIGTERM')
+  publish('20')
+  await waitFor('custody/retry', 'policy/synced')
+  await signer.event('served')
+  check(1, 2, 'behind')
+  const back = cash.launch('serve-rehearsal-local', src.dir, port)
+  await back.event('listening')
+  await waitFor('custody/synced')
+  assert.equal((await back.event('served')).start, 1)
+  check(2, 2, 'caught-up')
+  client.kill(venue === 'hl' ? 'SIGTERM' : 'SIGINT')
+  await waitFor('custody/follower-stopped', 'policy/follower-stopped')
+  await waitFor('stopped')
+  assert.deepEqual(await closed, [0, null])
+  await back.stop('SIGTERM')
+  await signer.stop('SIGTERM')
+  assert.deepEqual(native(dir, 'status', ['2', funds[2]]), native(src.dir, 'status', ['2', funds[2]]))
+  assert.deepEqual(JSON.parse(execFileSync(bin, ['v2', 'replay', 'signed', dir, '2', policy[2]])), src.current())
+})
+
+function nodePairFixture(t, venue) {
+  const src = offlineLedger(t, venue)
+  const dest = mkdtempSync(join(tmpdir(), 'minuend-pair-'))
+  t.after(() => rmSync(dest, { recursive: true, force: true }))
+  const { binding, events } = demoJournal(venue, venue === 'hl' ? 'default' : 'refund-last')
+  const run = (dir, cmd, args, input) => JSON.parse(execFileSync(bin,
+    ['v2', cmd, 'rehearsal', dir, ...args], { input: JSON.stringify(input) }))
+  const genesis = run(src.dir, 'init', [], binding)
+  assert.deepEqual(run(dest, 'init', [], binding), genesis)
+  execFileSync(bin, ['v2', 'init', 'signed', dest], { input: JSON.stringify(src.config) })
+  const funds = [genesis.commitment]
+  const policy = [src.current().commitment]
+  const files = dir => [join(dir, 'funds.json'), join(dir, 'policy.json')]
+  const cli = 'tools/ua/cli.mjs'
+  const env = { ...process.env, PATH: join(bin, '..') + ':' + process.env.PATH }
+  function launch(command, dir, ports) {
+    const child = spawn(process.execPath, [cli, command, dir, ...files(dir), ...ports.map(String)], { env })
+    const closed = once(child, 'close')
+    t.after(() => { if (child.exitCode === null && !child.signalCode) child.kill('SIGKILL') })
+    const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]()
+    const errors = []
+    child.stderr.on('data', chunk => errors.push(chunk))
+    async function next() {
+      const line = await lines.next()
+      assert.ok(!line.done, Buffer.concat(errors).toString())
+      return JSON.parse(line.value)
+    }
+    async function pair(event) {
+      const result = {}
+      while (!result.custody || !result.policy) {
+        const item = await next()
+        if (item.event === 'progress' && event === 'synced') continue
+        assert.equal(item.event, event)
+        assert.ok(['custody', 'policy'].includes(item.history) && !result[item.history])
+        result[item.history] = item
+      }
+      return result
+    }
+    return { next, pair, async stop(kind) {
+      child.kill('SIGTERM')
+      await pair(kind + '-stopped')
+      assert.deepEqual(await next(), { event: 'stopped' })
+      assert.deepEqual(await closed, [0, null])
+    } }
+  }
+  return { src, dest, binding, genesis, events, funds, policy, run, files, cli, env, launch }
+}
+
+for (const venue of ['hl', 'lighter']) test(venue + ' serve-node and follow-node restart from both persisted heads', { timeout: 30000 }, async t => {
+  const { src, dest, events, funds, policy, run, files, cli, env, launch } = nodePairFixture(t, venue)
+  let ports = []
+  for (const end of [4, events.length]) {
+    const start = funds.length - 1
+    for (let i = start; i < end; i++) funds.push(run(src.dir, 'apply', [String(i), funds[i]], events[i]).commitment)
+    src.commit({ kind: 'set_limit', limit: String(end) })
+    policy.push(src.current().commitment)
+    for (const dir of [src.dir, dest]) {
+      const [cashFile, policyFile] = files(dir)
+      writeFileSync(cashFile, JSON.stringify(funds))
+      writeFileSync(policyFile, JSON.stringify(policy))
+    }
+    const source = launch('serve-node', src.dir, ports)
+    const listening = await source.pair('listening')
+    const bound = [listening.custody.port, listening.policy.port]
+    for (const item of Object.values(listening)) assert.equal(item.host, '127.0.0.1')
+    assert.notEqual(bound[0], bound[1])
+    if (ports.length) assert.deepEqual(bound, ports)
+    ports = bound
+    const receiver = launch('follow-node', dest, ports)
+    const sent = await source.pair('served')
+    const got = await receiver.pair('synced')
+    assert.deepEqual([sent.custody.start, sent.custody.end], [start, end])
+    assert.deepEqual([sent.policy.start, sent.policy.end], [policy.length - 2, policy.length - 1])
+    for (const key of ['custody', 'policy']) {
+      assert.equal(got[key].transferred, sent[key].transferred)
+      assert.equal(got[key].remaining, 0)
+    }
+    await receiver.stop('follower')
+    await source.stop('server')
+    const at = [String(end), funds[end]]
+    assert.deepEqual(run(dest, 'status', at), run(src.dir, 'status', at))
+    assert.deepEqual(JSON.parse(execFileSync(bin, ['v2', 'replay', 'signed', dest,
+      String(policy.length - 1), policy.at(-1)])), src.current())
+    const panel = JSON.parse(execFileSync(process.execPath, [cli, 'status', venue, 'rehearsal', dest, '--sync', ...files(dest)], { env }))
+    assert.equal(panel.node_sync.status, 'caught-up')
+    assert.equal(panel.settlement_eligible, false)
+    t.diagnostic(venue + ' custody ' + start + ' -> ' + end + ', policy ' + sent.policy.start + ' -> ' + sent.policy.end)
+  }
+})
+
+for (const venue of ['hl', 'lighter']) test(venue + ' follow-node switches both histories to a second local source', { timeout: 30000 }, async t => {
+  const { src, dest, binding, genesis, events, funds, policy, run, files, cli, env, launch } = nodePairFixture(t, venue)
+  const backup = mkdtempSync(join(tmpdir(), 'minuend-backup-'))
+  t.after(() => rmSync(backup, { recursive: true, force: true }))
+  assert.deepEqual(run(backup, 'init', [], binding), genesis)
+  execFileSync(bin, ['v2', 'init', 'signed', backup], { input: JSON.stringify(src.config) })
+  for (const [i, event] of events.entries()) {
+    const checkpoint = run(src.dir, 'apply', [String(i), funds[i]], event)
+    assert.deepEqual(run(backup, 'apply', [String(i), funds[i]], event), checkpoint)
+    funds.push(checkpoint.commitment)
+  }
+  for (const limit of ['10', '20']) {
+    src.commit({ kind: 'set_limit', limit })
+    policy.push(src.current().commitment)
+  }
+  execFileSync(process.execPath, [cli, 'catch-up', backup, src.dir], { env, input: JSON.stringify(policy) })
+  function publish(file, pins) {
+    writeFileSync(file + '.next', JSON.stringify(pins))
+    renameSync(file + '.next', file)
+  }
+  for (const dir of [src.dir, backup]) {
+    publish(files(dir)[0], funds)
+    publish(files(dir)[1], policy)
+  }
+  const [cashFile, policyFile] = files(dest)
+  publish(cashFile, funds.slice(0, 5))
+  publish(policyFile, policy.slice(0, 2))
+  const primary = launch('serve-node', src.dir, [])
+  const alternate = launch('serve-node', backup, [])
+  const first = await primary.pair('listening')
+  const second = await alternate.pair('listening')
+  const ports = [first, second].flatMap(node => [node.custody.port, node.policy.port])
+  const receiver = launch('follow-node', dest, ports)
+  const initial = await receiver.pair('synced')
+  await primary.pair('served')
+  for (const key of ['custody', 'policy']) assert.equal(initial[key].sourcePort, first[key].port)
+  assert.deepEqual([initial.custody.end, initial.policy.end], [4, 1])
+  await primary.stop('server')
+  // Only one local target advances at a time. The backup already has both.
+  async function advance(key, file, pins, start) {
+    publish(file, pins)
+    const change = await receiver.next()
+    assert.deepEqual([change.history, change.event, change.status, change.sourcePort, change.nextPort],
+      [key, 'failover', 'offline', first[key].port, second[key].port])
+    const progress = await receiver.next()
+    assert.deepEqual([progress.history, progress.event, progress.localHeight], [key, 'progress', start])
+    const sent = await alternate.next()
+    const got = await receiver.next()
+    assert.deepEqual([sent.history, sent.event, sent.start, sent.end], [key, 'served', start, pins.length - 1])
+    assert.deepEqual([got.history, got.event, got.sourcePort, got.localCommitment],
+      [key, 'synced', second[key].port, pins.at(-1)])
+    assert.equal(got.transferred, sent.transferred)
+    t.diagnostic(venue + ' ' + key + ' backup ' + start + ' -> ' + got.end)
+  }
+  await advance('custody', cashFile, funds, 4)
+  const inspect = () => JSON.parse(execFileSync(process.execPath,
+    [cli, 'status', venue, 'rehearsal', dest, '--sync', ...files(dest)], { env }))
+  assert.equal(inspect().policy_sync.localHeight, 1)
+  assert.equal(existsSync(join(dest, 'usdc-v2', 'signed', '2.json')), false)
+  await advance('policy', policyFile, policy, 1)
+  await receiver.stop('follower')
+  await alternate.stop('server')
+  const panel = inspect()
+  assert.equal(panel.node_sync.status, 'caught-up')
+  assert.equal(panel.settlement_eligible, false)
+  const at = [String(events.length), funds.at(-1)]
+  assert.deepEqual(run(dest, 'status', at), run(src.dir, 'status', at))
+  assert.deepEqual(JSON.parse(execFileSync(bin, ['v2', 'replay', 'signed', dest, '2', policy[2]])), src.current())
+})
+
+// Opt-in because this publishes hundreds of immutable local snapshots per node.
+// All checkpoints are retained separately from the history transport.
+if (process.env.UA_LONG_HISTORY === '1') test('long rehearsal node restart and pinned cash queries', { timeout: 120000 }, async t => {
+  const { src, dest, binding, events, funds, policy, run, files, cli, env, launch } = nodePairFixture(t, 'lighter')
+  const block = events[0].receipt.block
+  events.splice(1, 0, ...Array.from({ length: 300 }, (_, i) => ({
+    op: 'btc_cross_fill_v1', binding, block, fill_id: 'long' + i, buy: i % 2 === 0,
+    reduce_only: i % 2 !== 0, start_e8: i % 2 ? '1000' : '0', size_e8: '1000',
+    price_e6: '60000000000', fee_e6: '1' })))
+  const at = n => [String(n), funds[n]]
+  const elapsed = start => Math.round(performance.now() - start)
+  for (const end of [304, events.length]) {
+    const start = funds.length - 1
+    const buildStart = performance.now()
+    for (let i = start; i < end; i++) funds.push(run(src.dir, 'apply', at(i), events[i]).commitment)
+    const applyMs = elapsed(buildStart)
+    src.commit({ kind: 'set_limit', limit: String(end) })
+    policy.push(src.current().commitment)
+    for (const dir of [src.dir, dest]) {
+      const [cash, signed] = files(dir)
+      writeFileSync(cash, JSON.stringify(funds))
+      writeFileSync(signed, JSON.stringify(policy))
+    }
+    const boot = performance.now()
+    const server = launch('serve-node', src.dir, [])
+    const listening = await server.pair('listening')
+    const serveMs = elapsed(boot)
+    const follow = performance.now()
+    const receiver = launch('follow-node', dest, [listening.custody.port, listening.policy.port])
+    const got = await receiver.pair('synced')
+    const followMs = elapsed(follow)
+    const sent = await server.pair('served')
+    assert.deepEqual([sent.custody.start, sent.custody.end], [start, end])
+    assert.equal(got.custody.transferred, sent.custody.transferred)
+    assert.equal(got.custody.remaining, 0)
+    assert.equal(got.policy.remaining, 0)
+    await receiver.stop('follower')
+    await server.stop('server')
+    const status = run(dest, 'status', at(end))
+    assert.deepEqual(status, run(src.dir, 'status', at(end)))
+    assert.equal(status.pending_refund, end === 304 ? '300000000' : '0')
+    assert.equal(status.btc_cross_v1.reported_fees_e6, '300')
+    assert.equal(Object.fromEntries(status.checkpoint.proof.rows).fees, '0')
+    t.diagnostic(JSON.stringify({ start, end, applyMs, serveMs, followMs, cashBytes: sent.custody.transferred }))
+  }
+  const end = events.length
+  const begin = performance.now()
+  const historical = run(dest, 'status-at', [...at(end), ...at(304)])
+  const historicalMs = elapsed(begin)
+  assert.deepEqual(historical, run(src.dir, 'status', at(304)))
+  const pageStart = performance.now()
+  const pages = []
+  let cursor = at(0)
+  do {
+    const batch = JSON.parse(execFileSync(process.execPath,
+      [cli, 'cash-flow', 'lighter', 'rehearsal', dest, ...cursor, ...at(end), '--pages', '4'], { env }))
+    pages.push(...batch)
+    cursor = batch.at(-1).next?.slice(0, 2)
+  } while (cursor)
+  const cashMs = elapsed(pageStart)
+  assert.deepEqual(pages.flatMap(p => p.rows.map(row => row.commitment)), funds.slice(1))
+  assert.equal(pages.flatMap(p => p.unsettled).length, 300)
+  assert.equal(pages.at(-1).closing.available, '1500000000')
+  assert.equal(pages.at(-1).closing.fees, '0')
+  const panelStart = performance.now()
+  const panel = JSON.parse(execFileSync(process.execPath,
+    [cli, 'status', 'lighter', 'rehearsal', dest, '--sync', ...files(dest)], { env }))
+  const panelMs = elapsed(panelStart)
+  assert.equal(panel.node_sync.status, 'caught-up')
+  assert.equal(panel.settlement_eligible, false)
+  t.diagnostic(JSON.stringify({ historicalMs, cashMs, panelMs, pages: pages.length, head: funds[end] }))
 })

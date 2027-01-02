@@ -234,3 +234,27 @@ test('probe and READ_CORE only query pinned endpoints, no book or unknown ID pro
   config = tuple(1, e.gateway, e.token, 1)
   await assert.rejects(probe, /asset config/)
 })
+
+test('public devnet messages distinguish withdrawal ordinal, log index and payload differences', async () => {
+  const { readFileSync } = await import('node:fs')
+  const { spawnSync } = await import('node:child_process')
+  const { fileURLToPath } = await import('node:url')
+  const run = input => spawnSync(process.execPath, [fileURLToPath(new URL('cli.mjs', import.meta.url)),
+    'withdrawal-report', 'lighter'], { input, encoding: 'utf8' })
+  for (const batch of [25, 28]) {
+    const input = readFileSync(new URL('./examples/lighter-message-' + batch + '.json', import.meta.url), 'utf8')
+    const result = run(input)
+    assert.equal(result.status, 0, result.stderr)
+    const r = JSON.parse(result.stdout)
+    assert.equal(r.reportedBatch, batch)
+    assert.equal(r.withdrawalIndex, 0)
+    assert.equal(r.logIndex, batch === 25 ? '0x0' : '0x1')
+    assert.equal(r.kind, batch === 25 ? 'SendTokenInfo' : 'User')
+    assert.deepEqual(r.differences, batch === 25 ? ['data'] : [])
+    assert.deepEqual([r.proofVerified, r.finalityVerified, r.settlementEligible, r.collateralCredit],
+      [false, false, false, '0'])
+    const bad = JSON.parse(input)
+    bad.request.params[1] = 1
+    assert.equal(run(JSON.stringify(bad)).status, 1)
+  }
+})

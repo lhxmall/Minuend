@@ -18,6 +18,8 @@ pub struct UserGenesis {
 pub struct UserUnit {
     nonce: u64,
     op: Command,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    deployment_sig: Option<String>,
     signature: String,
 }
 
@@ -173,6 +175,23 @@ impl SignedState {
             post.commitment,
         );
         verify(&key(&reg.user_spki)?, &message, signature)
+    }
+
+    /// Mandatory store check. Only the independently supplied offline context
+    /// may select the expected address. Never read it from a candidate.
+    pub fn check_user_store(&self, pins: Option<(&str, &str)>) -> Result<()> {
+        if !self.is_user_profile() || self.units.is_empty() {
+            return require(pins.is_none(), "unexpected deployment context");
+        }
+        let (genesis, aa) = pins.ok_or("missing offline deployment context")?;
+        let [Entry::User { user_unit }] = self.units.as_slice() else {
+            return Err("only the first user step is supported");
+        };
+        let sig = user_unit
+            .deployment_sig
+            .as_deref()
+            .ok_or("missing deployment signature")?;
+        self.verify_offline_user_deployment(genesis, aa, sig)
     }
 
     pub fn advance_user(mut self, pin: &str, unit: UserUnit) -> Result<(Self, Head)> {

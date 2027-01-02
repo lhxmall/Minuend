@@ -2,7 +2,7 @@
 //! intents and executor-signed venue reports.
 //!
 //! The user's money stays at the venue (Hyperliquid, Lighter). The user
-//! signs an INTENT on Minuend (venue, market, side, quantity, limit price,
+//! signs an INTENT on Coalesce (venue, market, side, quantity, limit price,
 //! and which executor may act on it); a bonded EXECUTOR places the order at
 //! the venue and reports back with a `VenueReport` that must cite the
 //! intent. The chain only accepts a fill that the intent allows (enough
@@ -15,7 +15,7 @@
 //!
 //! Each report also carries the venue account's equity and maintenance
 //! margin (USD). The venue LIABILITY that health subtracts is the shortfall
-//! `max(0, mm − equity)` per venue account: Minuend collateral backs a
+//! `max(0, mm − equity)` per venue account: Coalesce collateral backs a
 //! venue account that is under water, a surplus at the venue is not
 //! counted (no cross-venue credit without a lock).
 
@@ -29,7 +29,7 @@ pub const EXECUTOR_MIN_BOND: u128 = 1_000 * minuend_types::USD_SCALE as u128;
 pub const EXECUTOR_UNBOND_HEIGHTS: Height = 256;
 /// Open intents per account.
 pub const MAX_INTENTS_PER_ACCOUNT: usize = 32;
-/// Venue accounts per Minuend account.
+/// Venue accounts per Coalesce account.
 pub const MAX_VENUES_PER_ACCOUNT: usize = 4;
 /// Open positions per venue account.
 pub const MAX_VENUE_POSITIONS: usize = 16;
@@ -92,7 +92,7 @@ pub struct VenueAccount {
 }
 
 impl VenueAccount {
-    /// Shortfall Minuend collateral has to cover.
+    /// Shortfall Coalesce collateral has to cover.
     pub fn liability(&self) -> Usd {
         self.mm.saturating_sub(self.equity).max(0)
     }

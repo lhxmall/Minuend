@@ -35,7 +35,7 @@ pub const SYSTEM_ISSUER: AccountId = AccountId([0u8; 32]);
 /// Where an asset's real units live.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AssetOrigin {
-    /// Issued on Minuend itself (future `IssueAsset`); no Obyte backing.
+    /// Issued on Coalesce itself (future `IssueAsset`); no Obyte backing.
     Native,
     /// Obyte base currency held by the vault AA.
     ObyteBase,
@@ -65,7 +65,7 @@ pub struct AssetInfo {
 }
 
 impl AssetInfo {
-    /// A Minuend-issued asset with the default risk settings: no collateral
+    /// A Coalesce-issued asset with the default risk settings: no collateral
     /// value at all (100% haircut, `collateral: false`). Self-issued assets
     /// have no external price source or liquidity yet, so they only count
     /// once governance gives them a haircut explicitly.
@@ -98,7 +98,7 @@ impl AssetInfo {
         }
     }
 
-    /// Whether the real units live outside Minuend (in the Obyte vault).
+    /// Whether the real units live outside Coalesce (in the Obyte vault).
     pub fn is_external(&self) -> bool {
         !matches!(self.origin, AssetOrigin::Native)
     }

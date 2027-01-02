@@ -1,6 +1,6 @@
 # USDC V2 的操作授权与争议验签
 
-> **最新检查点 aee39ca（2026-12-27）：** V4 签名快照（账本仍为 V2）验证独立 secp256k1 用户注册与首步策略，实验 AA 强制独立用户部署签名，绑定网络标签、this_address、创世及前后承诺。Rust 仅提供只读复验，正式持久化 apply/replay 尚未强制部署验签；权威实例、授权代次和账户归属未证明。最新 Oscript 16 项、Rust 部署对照 1 项通过。下文早期实测为历史记录。抗量子方案未实施，见 [V2 状态](USDC-V2-STATUS.md)。
+> **当前离线授权范围** V4 签名快照（账本仍为 V2）验证独立 secp256k1 用户注册与首步策略，实验 AA 强制独立用户部署签名，绑定网络标签、this_address、创世及前后承诺。Rust 持久化首步及重启已强制离线部署验签；权威实例、授权代次和账户归属未证明。历史检查点 aee39ca 曾通过 Oscript 16 项和 Rust 部署对照 1 项。在 abeff5f 的业务代码上修正测试输入传递后，实验 Oscript 全部 18 项通过。下文早期实测为历史记录。抗量子方案未实施，见 [V2 状态](USDC-V2-STATUS.md)。
 
 本决策针对 f9d78e7 的未部署实验。保留原有 Ed25519 账本和独立验证要求。禁止将实验 AA 的 pending、超时或执行器报告用于最终化、拨款或外部入账。用户已批准新实例升级，以下先记录已接入的范围。
 
@@ -11,7 +11,7 @@ minuend-watch v2 init-user signed DIR 从标准输入接收 binding、instance�
     ["minuend/usdc/user-register/secp256k1/v1",2,4,0,6,[venue,chain,token,account,epoch],instance,user_spki,batch_spki]
     ["minuend/usdc/user-policy/secp256k1/v1",2,4,genesis,previous_commitment,nonce,op]
 
-minuend-watch v2 apply-user signed DIR HEIGHT PIN 接收 nonce、op、signature。nonce 从 1 开始。仅允许 set_limit 和 revoke_through。快照版本 4，账本版本 2。replay 和 verify-next 重验注册和所有操作。旧版不迁移，没有 DAG、资金或 AA 提交权限。注册证明操作钥匙持有权，场所账户只作域隔离，未证明账户归属。
+先用 minuend-watch v2 preview-user signed DIR 0 PIN 只读预演已签操作。apply-user signed DIR 0 PIN offline-A GENESIS AA 需要 nonce、op、signature、deployment_sig。verify-next 和高度 1 的 replay 也须在原参数后追加 offline-A GENESIS AA。独立从已审核定义及注册参数用 ocore 派生 AA，禁止从候选读取。Rust 仅验证给定离线上下文匹配，不证明地址合法部署。旧无部署签名快照不可重启。nonce 从 1 开始。仅允许 set_limit 和 revoke_through。快照版本 4，账本版本 2。replay 和 verify-next 重验注册和所有操作。旧版不迁移，没有 DAG、资金或 AA 提交权限。注册证明操作钥匙持有权，场所账户只作域隔离，未证明账户归属。
 
 用 node --test obyte-local/experimental/test_user_auth.cjs 测试同一消息在 Rust 和 ocore 的原生验签。实验 user_policy.aa 已对首步独立重建注册和操作消息，固定两把角色键并检查低 S，参见 obyte-local/experimental/README.md。以下为原协议审查。
 
@@ -24,7 +24,7 @@ minuend-watch v2 apply-user signed DIR HEIGHT PIN 接收 nonce、op、signature�
 | V2 DAG | v2/review.rs 的 Node 只有 parents 和 op。单一 owner 对锚定前头及排序节点 ID 集签一次。review-batch/v2 只读，commit-batch/v2 才能写入。节点没有各自的签名、用户或委托证明。当前能力限单一所有者策略。 |
 | 实验 AA | batch_auth.aa 用创世固定的 owner_spki 验证 secp256k1 外层消息，绑定 AA 地址和暂存记录。它承诺 Ed25519 字节，没有验证该签名。触发者可以转交授权。两把公钥同在一个配置内不能证明两者归属，配置也不能证明谁有权登记该场所账户。 |
 
-[PR #61 方案第 31–34 行](https://github.com/lhxmall/Minuend/blob/8524c4d/UNIFIED-ACCOUNT.md#L31-L34)要求用户掌握主密钥，执行器只能报告。[启动指南第 38–40 行](https://github.com/lhxmall/Minuend/blob/8524c4d/UNIFIED-ACCOUNT-START.md#L38-L40)要求升级版本和争议谓词，[第 54 行](https://github.com/lhxmall/Minuend/blob/8524c4d/UNIFIED-ACCOUNT-START.md#L54)要求用户签名绑定账户、限制授权和防重放。文档没有授予批次提交人代签权。现有 docs/PROTOCOL.md 第 29 行规定 Ed25519 逐操作准入。直接把 owner_spki 当用户键会改变协议与权限。
+[PR #61 方案第 31–34 行](https://github.com/lhxmall/coalesce/blob/8524c4d/UNIFIED-ACCOUNT.md#L31-L34)要求用户掌握主密钥，执行器只能报告。[启动指南第 38–40 行](https://github.com/lhxmall/coalesce/blob/8524c4d/UNIFIED-ACCOUNT-START.md#L38-L40)要求升级版本和争议谓词，[第 54 行](https://github.com/lhxmall/coalesce/blob/8524c4d/UNIFIED-ACCOUNT-START.md#L54)要求用户签名绑定账户、限制授权和防重放。文档没有授予批次提交人代签权。现有 docs/PROTOCOL.md 第 29 行规定 Ed25519 逐操作准入。直接把 owner_spki 当用户键会改变协议与权限。
 
 ## 实测边界
 

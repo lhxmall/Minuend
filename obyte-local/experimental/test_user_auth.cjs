@@ -14,7 +14,7 @@ const { test } = require('node:test')
 const assert = require('node:assert/strict')
 const { spawnSync } = require('node:child_process')
 const { createHash, generateKeyPairSync, sign } = require('node:crypto')
-const { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } = require('node:fs')
+const { closeSync, existsSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } = require('node:fs')
 const { tmpdir } = require('node:os')
 
 const key = () => generateKeyPairSync('ec', { namedCurve: 'secp256k1' })
@@ -46,8 +46,18 @@ for (const { config } of require('./batch_vectors.json')) for (const kind of ['s
   const disk = () => existsSync(store) ? readdirSync(store).sort().map(f => [f, readFileSync(join(store, f))]) : []
   function run(cmd, args, input, reject = false, target = dir) {
     const before = disk()
-    const r = spawnSync('minuend-watch', ['v2', cmd, 'signed', target, ...args],
-      { input: JSON.stringify(input), encoding: 'utf8' })
+    // A rejected command can exit before spawnSync writes its stdin pipe.
+    // Pre-fill stdin outside the store so early exits retain their real status.
+    const path = join(dir, 'request.json')
+    writeFileSync(path, input === undefined ? '' : JSON.stringify(input), { mode: 0o600 })
+    const fd = openSync(path, 'r')
+    let r
+    try {
+      r = spawnSync('minuend-watch', ['v2', cmd, 'signed', target, ...args],
+        { stdio: [fd, 'pipe', 'pipe'], encoding: 'utf8' })
+    } finally {
+      closeSync(fd)
+    }
     assert.ifError(r.error)
     if (!reject) {
       assert.equal(r.status, 0, r.stderr)
@@ -80,13 +90,26 @@ for (const { config } of require('./batch_vectors.json')) for (const kind of ['s
   run('init-user', [], init, true)
   const op = kind === 'set_limit' ? { kind, limit: '18446744073709551615' } : { kind, through: 7 }
   const message = ['minuend/usdc/user-policy/secp256k1/v1', 2, 4, genesis, pre.commitment, 1, op]
+  const initial = JSON.parse(readFileSync(join(store, '0.json')))
+  const { signature: registration_signature, ...fixed } = initial.registration
+  const params = { ...fixed, genesis: pre.genesis }
+  const def = await definition
+  const pinned = getChash160(['autonomous agent', { base_aa: getChash160(def), params }])
+  const ctx = ['offline-A', genesis, pinned]
+  const args = ['0', pre.commitment]
+  function bind(signed, target = dir) {
+    const head = run('preview-user', args, signed, false, target)
+    signed.deployment_sig = signature(user, ['minuend/usdc/user-deployment/test-v1',
+      'offline-A', pinned, genesis, pre.commitment, head.commitment])
+  }
   // Sign a permissive limit before the main policy (including revoke_through).
   const olderOp = { kind: 'set_limit', limit: '99' }
-  const olderSig = signature(user, [...message.slice(0, -1), olderOp])
+  const earlier = { nonce: 1, op: olderOp, signature: signature(user, [...message.slice(0, -1), olderOp]) }
+  bind(earlier)
   const request = { nonce: 1, op, signature: signature(user, message) }
   assert.equal(await oscript(message, user_spki, request.signature), true)
   assert.equal(await oscript(message, batch_spki, request.signature), false)
-  const args = ['0', pre.commitment]
+  bind(request)
   for (const patch of [
     { signature: signature(batch, message) },
     { signature: signature(user, message, true) },
@@ -94,12 +117,12 @@ for (const { config } of require('./batch_vectors.json')) for (const kind of ['s
     { signature: signature(user, ['minuend/usdc/signed-unit/v2', ...message.slice(1)]) },
     { signature: signature(user, [...message.slice(0, 4), genesis, 1, op]) },
     { op: { ...op, limit: '5' } }, { nonce: 2 }, { user_spki: batch_spki }
-  ]) run('apply-user', args, { ...request, ...patch }, true)
+  ]) run('apply-user', [...args, ...ctx], { ...request, ...patch }, true)
   run('apply', args, request, true)
   run('draft', args, op, true)
   run('apply-dag', args, { anchor: pre.commitment, nodes: [{ parents: [pre.commitment], op }],
     signature: request.signature }, true)
-  const post = run('apply-user', args, request)
+  const post = run('apply-user', [...args, ...ctx], request)
   assert.equal(post.limit, op.limit ?? '0')
   assert.equal(post.revoked, op.through ?? 0)
   assert.equal(post.height, 1)
@@ -107,40 +130,39 @@ for (const { config } of require('./batch_vectors.json')) for (const kind of ['s
   const saved = JSON.parse(readFileSync(join(store, '1.json')))
   assert.equal(saved.version, 4)
   const verifyArgs = [...args, post.commitment]
-  assert.deepEqual(run('verify-next', verifyArgs, saved), post)
-  run('verify-next', verifyArgs, { ...saved, version: 3 }, true)
-  run('verify-next', verifyArgs, { ...saved, registration: { ...saved.registration, user_spki: batch_spki } }, true)
+  assert.deepEqual(run('verify-next', [...verifyArgs, ...ctx], saved), post)
+  run('verify-next', [...verifyArgs, ...ctx], { ...saved, version: 3 }, true)
+  run('verify-next', [...verifyArgs, ...ctx], { ...saved, registration: { ...saved.registration, user_spki: batch_spki } }, true)
   run('stage-next', verifyArgs, saved, true)
   assert.equal(existsSync(join(dir, 'usdc-v2', 'staged')), false)
   run('apply-user', ['1', post.commitment], request, true)
-  assert.deepEqual(run('replay', ['1', post.commitment]), post)
+  assert.deepEqual(run('replay', ['1', post.commitment, ...ctx]), post)
 
   // The formula receives no caller-constructed message or caller-selected keys.
   // Derive the instance from the actual registration and the independent pre-pin.
-  const initial = JSON.parse(readFileSync(join(store, '0.json')))
-  const { signature: registration_signature, ...fixed } = initial.registration
-  const params = { ...fixed, genesis: pre.genesis }
   const unit = saved.units[0].user_unit
   const data = { version: saved.version, ledger_version: 2, genesis: post.genesis,
     previous_commitment: pre.commitment, commitment: post.commitment,
     nonce: unit.nonce, kind: unit.op.kind, value_text: 'n' + (unit.op.limit ?? unit.op.through),
     registration_signature, signature: unit.signature }
-  const def = await definition
   // Produce competing first steps in independent, immutable Rust stores.
   const digest = msg => createHash('sha256').update(JSON.stringify(msg)).digest('hex')
-  function alternative(nextOp, sig) {
+  function alternative(nextOp, prepared) {
     const branch = mkdtempSync(join(tmpdir(), 'usdc-user-branch-'))
     t.after(() => rmSync(branch, { recursive: true, force: true }))
     assert.deepEqual(run('init-user', [], init, false, branch), pre)
     const msg = [...message.slice(0, -1), nextOp]
-    const signed = { nonce: 1, op: nextOp, signature: sig ?? signature(user, msg) }
-    const head = run('apply-user', args, signed, false, branch)
+    const signed = prepared ?? { nonce: 1, op: nextOp, signature: signature(user, msg) }
+    if (!prepared) bind(signed, branch)
+    const head = run('apply-user', [...args, ...ctx], signed, false, branch)
     const stored = JSON.parse(readFileSync(join(branch, 'usdc-v2/signed/1.json')))
     assert.deepEqual(stored.units[0].user_unit, signed)
-    return { head, digest: digest(msg), data: { ...data, kind: nextOp.kind, signature: signed.signature,
+    const persisted = stored.units[0].user_unit
+    return { head, digest: digest(msg), data: { ...data, kind: nextOp.kind, signature: persisted.signature,
+      deployment_sig: persisted.deployment_sig,
       commitment: head.commitment, value_text: 'n' + (nextOp.limit ?? nextOp.through) } }
   }
-  const older = alternative(olderOp, olderSig)
+  const older = alternative(olderOp, earlier)
   const resigned = alternative(op)
   const fresh = alternative(kind === 'set_limit' ? { kind, limit: '8' } : { kind, through: 8 })
   assert.notEqual(resigned.head.commitment, post.commitment)
@@ -153,7 +175,6 @@ for (const { config } of require('./batch_vectors.json')) for (const kind of ['s
   let now = 1e9
   const relay = 'MXMEKGN37H5QO2AWHT7XRG6LHJVVTAWU'
   const derive = (base, p) => getChash160(['autonomous agent', { base_aa: getChash160(base), params: p }])
-  const pinned = derive(def, params)
   const variant = [def[0], { ...def[1], bounce_fees: { base: 20000 } }]
   const other = derive(variant, params)
   assert.equal(pinned, derive(def, { binding, instance, user_spki, batch_spki, genesis }))
@@ -181,10 +202,7 @@ for (const { config } of require('./batch_vectors.json')) for (const kind of ['s
   await execute({}, /wrong user profile/)
   const deployment = ['minuend/usdc/user-deployment/test-v1', 'offline-A', pinned, genesis,
     pre.commitment, post.commitment]
-  data.deployment_sig = signature(user, deployment)
-  for (const branch of [older, resigned, fresh]) {
-    branch.data.deployment_sig = signature(user, [...deployment.slice(0, -1), branch.head.commitment])
-  }
+  data.deployment_sig = unit.deployment_sig
   await execute({}, /wrong user genesis/, { ...params, instance: 'ce'.repeat(32) })
   await execute({}, /wrong user genesis/, { ...params, binding: { ...binding, account: '0x' + 'cc'.repeat(20) } })
   await execute({}, /wrong deployment/, { ...params, binding: { ...binding, chain: String(chain) } })
@@ -265,7 +283,7 @@ for (const { config } of require('./batch_vectors.json')) for (const kind of ['s
   await execute({ auth_epoch: 1 }, /wrong user profile/)
   assert.equal(vars.closed_first_slot.value, older.digest)
   assert.equal(vars.pending.value, false)
-  assert.deepEqual(run('replay', ['1', post.commitment]), post)
+  assert.deepEqual(run('replay', ['1', post.commitment, ...ctx]), post)
 })
 
 test('deployment regression pins derive from the reviewed AA and Rust registrations', async () => {

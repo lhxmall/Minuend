@@ -3,11 +3,22 @@
 import * as hl from './hl.mjs'
 import * as lighter from './lighter.mjs'
 
-export function demoJournal(venue) {
+export function demoJournal(venue, scenario = 'default') {
   const isHL = venue === 'hl'
   if (!isHL && venue !== 'lighter') throw new Error('unsupported venue')
   const adapter = isHL ? hl : lighter
   const { account, amount, evidence: e } = adapter.demo()
+  const refundLast = scenario === 'refund-last'
+  if (scenario !== 'default' && (!refundLast || isHL)) throw new Error('unsupported scenario')
+  if (refundLast) {
+    // The same two scheduled transfers, with the wallet return mined first.
+    // Keep both request identities and reconcile the new balance observations.
+    e.delivery.before = e.deposit.after
+    e.delivery.after = String(BigInt(e.delivery.before) + BigInt(e.delivery.amount))
+    e.refund.block = e.delivery.block + 1
+    e.refund.before = e.delivery.after
+    e.refund.after = String(BigInt(e.refund.before) + BigInt(e.refund.amount))
+  }
   const result = adapter.reconcile(account, BigInt(amount), e)
   if ((isHL ? result.stage !== 'returned' : result.status !== 'roundtrip') ||
       !result.simulationOnly || result.collateralCredit !== '0') throw new Error('incomplete fixture')
@@ -49,9 +60,10 @@ export function demoJournal(venue) {
   }
   send('deposit', 'to_core', 1, amount, d, initial, wallet, isHL ? e.credit : d.result,
     isHL ? delta(e.before.core, e.credit.core) : delta(d.result.before, d.result.after))
-  if (e.refund) deliver('deposit', d, e.refund)
+  if (e.refund && !refundLast) deliver('deposit', d, e.refund)
   send('withdrawal', 'to_wallet', 2, net, w, wallet, wallet, isHL ? e.debit : w.result,
     isHL ? delta(e.credit.core, e.debit.core) : delta(w.result.before, w.result.after))
   deliver('withdrawal', w, e.delivery)
+  if (refundLast) deliver('deposit', d, e.refund)
   return { domain: 'minuend/usdc/sim/v2', asset: 0, decimals: 6, binding, events }
 }

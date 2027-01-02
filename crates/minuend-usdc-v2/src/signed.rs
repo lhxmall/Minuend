@@ -41,7 +41,7 @@ pub struct SignedState {
 // Preserve the exact wire representation of pre-batch single-unit histories.
 #[derive(Serialize, Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
-enum Entry {
+pub enum Entry {
     Single(SignedUnit),
     User { user_unit: UserUnit },
     Dag { batch: ReviewBatch },
@@ -304,6 +304,33 @@ impl SignedState {
             operations,
         );
         Ok((policy, head))
+    }
+
+    /// Replay the entire segment before the store can publish its first entry.
+    pub fn checked_segment(&mut self, entries: Vec<Entry>, pin: &str) -> Result<Vec<Entry>> {
+        require(!self.is_user_profile(), "user sync disabled")?;
+        let base = self.height();
+        self.units.extend(entries);
+        let result = self.replay();
+        let entries = self.units.split_off(base);
+        require(result?.commitment == pin, "segment target mismatch")?;
+        Ok(entries)
+    }
+
+    /// Extract history after an exact local prefix. Callers must replay these entries.
+    pub fn into_suffix(mut self, base: &Self) -> Result<Vec<Entry>> {
+        require(
+            !self.is_user_profile() && !base.is_user_profile(),
+            "user sync disabled",
+        )?;
+        require(self.height() >= base.height(), "sync target behind base")?;
+        let suffix = self.units.split_off(base.height());
+        require(
+            serde_json::to_vec(&self).map_err(|_| "bad sync prefix")?
+                == serde_json::to_vec(base).map_err(|_| "bad sync base")?,
+            "different sync prefix",
+        )?;
+        Ok(suffix)
     }
 
     /// Recheck the complete candidate and its immediate predecessor.

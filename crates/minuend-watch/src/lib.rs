@@ -1,4 +1,4 @@
-//! Independent MINUEND vault-AA watcher.
+//! Independent Coalesce vault-AA watcher.
 //!
 //! Contract (read-only except detection): reads `da_unit_<h>` from a live
 //! Obyte hub, verifies the unit↔data binding, and replays the posted batch
