@@ -1,4 +1,4 @@
-//! `minuend-watch` — independent MINUEND vault-AA watcher binary.
+//! `minuend-watch` — independent Coalesce vault-AA watcher binary.
 //!
 //! Polls a live Obyte hub for the vault's `last_submitted` / `submitted_at_<h>` /
 //! `frozen_<h>` state, then for every submitted height undefined`

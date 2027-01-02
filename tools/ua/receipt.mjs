@@ -60,3 +60,12 @@ export async function matchTransfer(api, txHash, blockHash, logIndex, from, to, 
   check(event && event.from === from && event.to === to && event.amount === amount)
   return { ...observation, transfer: event }
 }
+
+// Display only. No external observation supplies the local execution stage.
+export function localExecutionPhase(local, cancelled) {
+  if (cancelled) return 'cancelled_unsent'
+  if (local.delivery) return local.delivery
+  if (local.outcome === 'failed') return 'core_rejected'
+  if (local.outcome === 'executed') return local.due === '0' ? 'core_executed' : 'pending_delivery'
+  return local.request == null ? 'reserved' : 'pending_core'
+}

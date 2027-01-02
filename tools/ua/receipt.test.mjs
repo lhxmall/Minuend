@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import * as hl from './hl.mjs'
 import * as lighter from './lighter.mjs'
-import { matchTransfer } from './receipt.mjs'
+import { localExecutionPhase, matchTransfer } from './receipt.mjs'
 import { spawnSync } from 'node:child_process'
 
 for (const api of [hl, lighter]) {
@@ -87,3 +87,15 @@ for (const api of [hl, lighter]) {
     await assert.rejects(api.receipt('0x0'))
   })
 }
+
+test('local transfer stages separate queue, Core and receipt', () => {
+  const phase = localExecutionPhase
+  assert.equal(phase({}, false), 'reserved')
+  assert.equal(phase({}, true), 'cancelled_unsent')
+  assert.equal(phase({ request: 'q' }, false), 'pending_core')
+  assert.equal(phase({ outcome: 'failed' }, false), 'core_rejected')
+  assert.equal(phase({ outcome: 'executed', due: '0' }, false), 'core_executed')
+  assert.equal(phase({ outcome: 'executed', due: '1' }, false), 'pending_delivery')
+  assert.equal(phase({ delivery: 'deliver' }, false), 'deliver')
+  assert.equal(phase({ delivery: 'delivery_lost' }, false), 'delivery_lost')
+})

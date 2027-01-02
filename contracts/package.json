@@ -1,0 +1,8 @@
+{
+  "name": "coalesce-source-vault",
+  "private": true,
+  "type": "module",
+  "scripts": {"report": "node test/report.mjs", "build": "node test/compile.mjs", "test": "node --test test/*.test.mjs"},
+  "engines": {"node": ">=22"},
+  "devDependencies": {"solc": "0.8.30", "@ethereumjs/evm": "10.2.0", "@ethereumjs/util": "10.2.0", "@ethereumjs/common": "10.2.0"}
+}

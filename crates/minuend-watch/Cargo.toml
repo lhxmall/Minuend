@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
-description = "Independent MINUEND vault-AA watcher: replays da_unit batches and flags root mismatches"
+description = "Independent Coalesce vault-AA watcher: replays da_unit batches and flags root mismatches"
 
 [[bin]]
 name = "minuend-watch"

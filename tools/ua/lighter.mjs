@@ -193,6 +193,11 @@ export async function observe(reqId, operation, account) {
     out.order = decodeOrder(await call(readCore, '0x000a' + packed, block))
     check(out.order.found === (result.status === 1), 'inconsistent order status')
   }
+  out.resultSource = 'unverified_read_core_rpc'
+  out.settlementEligible = false
+  if (result.acceptedAmount !== undefined) out.acceptedAmountUnit = 'core_base_units'
+  if (operation === 'sendToEvm' && result.status === 1) out.delivery = 'scheduled_only'
+  if (operation === 'createOrder') out.filledBaseAmountUnit = 'market_steps'
   if (account !== undefined) out.balances = await balances(account, block)
   return out
 }
@@ -380,4 +385,114 @@ export function demo(account = '0x' + '1'.repeat(40), amount = 1500000000n) {
 
 export function receipt(txHash) {
   return inspect(txHash, { rpc, chainId, token, snapshot, epoch: genesis })
+}
+
+// Pinned BTC and ETH perp display profiles. API strings are decimal values,
+// unlike READ_CORE order amounts, which are market steps.
+function decimalUnits(value, places) {
+  check(typeof value === 'string' && /^(0|[1-9]\d{0,19})(\.\d+)?$/.test(value), 'bad decimal')
+  const [whole, fraction = ''] = value.split('.')
+  check(fraction.length <= places, 'unsupported precision')
+  return BigInt(whole + fraction.padEnd(places, '0'))
+}
+
+// SDK PositionFunding defines strings and a long/short enum, not a
+// conversion from change, discount or rate to settled USDC.
+export function fundingRow(row) {
+  check([0, 1].includes(row.market_id) && isIndex(row.timestamp) && isIndex(row.funding_id) &&
+    ['long', 'short'].includes(row.position_side) &&
+    [row.change, row.discount, row.rate, row.position_size].every(x =>
+      typeof x === 'string' && /^-?\d+(\.\d+)?$/.test(x)), 'invalid positionFunding row')
+  return { market: row.market_id === 0 ? 'ETH' : 'BTC', timestampRaw: row.timestamp,
+    fundingId: row.funding_id, changeRaw: row.change, discountRaw: row.discount,
+    rateRaw: row.rate, positionSizeRaw: row.position_size, side: row.position_side,
+    positionE8: null, reportedUsdcE6: null }
+}
+
+export function reportTrade({ market: m, trade: t, accountIndex, account }) {
+  const eth = m.symbol === 'ETH'
+  const sizePlaces = eth ? 4 : 5
+  const pricePlaces = 6 - sizePlaces
+  check((eth || m.symbol === 'BTC') && m.market_type === 'perp' && m.market_id === (eth ? 0 : 1) &&
+    m.supported_size_decimals === sizePlaces && m.supported_price_decimals === pricePlaces &&
+    m.supported_quote_decimals === 6 && m.quote_multiplier === 1, 'unsupported perp profile')
+  check(t.market_id === m.market_id && t.type === 'trade' && isIndex(t.trade_id) &&
+    (t.trade_id_str === undefined || t.trade_id_str === String(t.trade_id)), 'invalid trade')
+  const who = uint(accountIndex, 48)
+  check(isIndex(t.ask_account_id) && isIndex(t.bid_account_id) &&
+    t.ask_account_id !== t.bid_account_id && typeof t.is_maker_ask === 'boolean', 'ambiguous side')
+  const ask = BigInt(t.ask_account_id) === who
+  check(ask || BigInt(t.bid_account_id) === who, 'unrelated account')
+  const side = ask ? 'ask' : 'bid'
+  const role = ask === t.is_maker_ask ? 'maker' : 'taker'
+  const size = decimalUnits(t.size, sizePlaces)
+  const price = decimalUnits(t.price, pricePlaces)
+  const usd = decimalUnits(t.usd_amount, 6)
+  check(size > 0n && price > 0n && size * price === usd, 'inconsistent notional')
+  const fee = t[role + '_fee'] ?? null
+  check(fee === null || Number.isSafeInteger(fee), 'bad fee')
+  // Trade exposes separate integer fields without a documented USDC scale.
+  const integratorFee = t['integrator_' + role + '_fee'] ?? null
+  check(integratorFee === null || Number.isSafeInteger(integratorFee), 'bad integrator fee')
+  function raw(value) {
+    if (value == null) return null
+    check(typeof value === 'string' && /^-?\d+(\.\d+)?$/.test(value), 'invalid raw decimal')
+    return value
+  }
+  let positionRaw = null
+  if (account !== undefined) {
+    check(isIndex(account.index) && BigInt(account.index) === who && Array.isArray(account.positions),
+      'unrelated position account')
+    const matches = account.positions.filter(p => p.market_id === m.market_id)
+    check(matches.length === 1 && matches[0].symbol === m.symbol, 'ambiguous position')
+    const p = matches[0]
+    positionRaw = { avgEntryPrice: raw(p.avg_entry_price), cumulativeRealizedPnl: raw(p.realized_pnl),
+      unrealizedPnl: raw(p.unrealized_pnl), totalFundingPaidOut: raw(p.total_funding_paid_out) }
+  }
+  return { source: 'unverified_lighter_api', accountIndex, tradeId: String(t.trade_id),
+    market: m.symbol, marketId: m.market_id, side, role,
+    [eth ? 'sizeEthE8' : 'sizeBtcE8']: String(size * 10n ** BigInt(8 - sizePlaces)),
+    priceUsdE6: String(price * 10n ** BigInt(6 - pricePlaces)), notionalUsdE6: String(usd),
+    tradeFeeRaw: fee, integratorFeeRaw: integratorFee, feeUsdcE6: null,
+    tradeRealizedPnlRaw: raw(t[side + '_account_pnl']),
+    entryQuoteBeforeRaw: raw(t[role + '_entry_quote_before']), positionRaw,
+    readOnly: true, settlementEligible: false, collateralCredit: '0', ...unverified }
+}
+
+// Offline field comparison only. WithdrawalInitiated covers arbitrary L1 calls.
+// https://docs.lighter.xyz/evm/interop/message-passing/l1-and-evm
+export function withdrawalReport({ chainId: network, receipt, request, response }) {
+  const [tx, index] = request.params
+  const p = response.result
+  check(network === chainId && request.method === 'lighter_getWithdrawalProof' &&
+    request.params.length === 2 && isIndex(index) && /^0x[0-9a-f]{64}$/.test(tx) &&
+    tx === receipt.transactionHash && receipt.status === '0x1' && request.id === response.id &&
+    !response.error && isIndex(p.batchNumber), 'invalid archived request')
+  const topic = '0x6f3670e26fad858f2bec41a11a5489168bd7fc8e6509cbdb9a925c0a07586886'
+  const events = receipt.logs.filter(l => l.address === '0x6600000000000000000000000000000000000004' &&
+    l.topics[0] === topic)
+  const log = events[index]
+  check(log && log.removed === false && log.transactionHash === tx &&
+    log.blockHash === receipt.blockHash && log.blockNumber === receipt.blockNumber &&
+    log.topics.length === 3 && log.topics.slice(1).every(x => /^0x0{24}[0-9a-f]{40}$/.test(x)),
+    'invalid withdrawal event index or source')
+  const [value, nonce, kind, offset, length] = words(log.data)
+  check(offset === 128n && length !== undefined && kind <= 1n &&
+    BigInt(log.data.length - 2) === 320n + (length + 31n) / 32n * 64n,
+    'invalid withdrawal payload')
+  const end = 322 + 2 * Number(length)
+  check(/^0*$/.test(log.data.slice(end)) && /^0x(?:[0-9a-f]{2})*$/i.test(p.data) &&
+    [p.value, p.msgNonce].every(x => /^0x[0-9a-f]+$/i.test(x)), 'invalid message fields')
+  const fields = { l2Sender: '0x' + log.topics[1].slice(-40), to: '0x' + log.topics[2].slice(-40),
+    value, msgNonce: nonce, data: '0x' + log.data.slice(322, end).toLowerCase() }
+  const differences = Object.keys(fields).filter(k => typeof fields[k] === 'bigint'
+    ? fields[k] !== BigInt(p[k]) : fields[k] !== p[k].toLowerCase())
+  return { chainId, tx, withdrawalIndex: index, logIndex: log.logIndex, reportedBatch: p.batchNumber,
+    kind: kind === 0n ? 'User' : 'SendTokenInfo', nativeValueWei: String(value), nonce: String(nonce),
+    selector: fields.data.length >= 10 ? fields.data.slice(0, 10) : null, differences,
+    reportedNetwork: 'Lighter EVM devnet', verificationLevel: 'field_comparison_only',
+    paymentVerified: false,
+    notice: 'Unverified RPC fields only. Neither message type confirms a payment or USDC receipt.',
+    source: 'unverified_rpc', readOnly: true, finalityVerified: false, proofVerified: false,
+    settlementEligible: false, collateralCredit: '0' }
 }
