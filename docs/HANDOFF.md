@@ -56,3 +56,5 @@ DAG 的局部确定性回放只用于复现候选。目标是每小时提交 Rol
 交接后针对已记录的 HL 测试输入管道 EPIPE，将非法参数拒绝场景的原始 JSON 改由文件描述符提供；原业务代码、拒绝断言及返回状态不变。双所 BTC 定向 2/2，随后完整 `tools/ua/lifecycle.test.mjs` 串行复跑 18/18，无失败。此前完整工作区 381/381 的历史检查点仍不等于当前版本全量验收。主网资金操作仍关闭。
 
 GitHub #64（setup-node v7）已独立合入主干，发布也保留该依赖更新。历史 #48/#49/#50 的提交均包含在仍保留的 #51 分支中，重复 PR 已关闭；#47 和 #32 为未完成核验的真实待办，不因本地交接而关闭。界面独立仓库 #3 已合并。
+
+GitHub PR #67 首轮 lint 报告 Rust 格式差异。发布收尾使用官方 Rust 1.101.0 rustfmt/clippy（组件 SHA256 校验），仅格式化两个 Rust 文件；本地 `cargo fmt --all -- --check` 和 `cargo clippy --workspace --all-targets -- -D warnings` 均通过。合并仍以 GitHub 最新必需检查结果为准。

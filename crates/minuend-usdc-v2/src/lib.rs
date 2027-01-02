@@ -1087,7 +1087,13 @@ impl State {
         checkpoint: Checkpoint,
         previous_commitment: Option<String>,
     ) -> Result<AccountStatus> {
-        let mut view = Self::view(book, checkpoint, previous_commitment, self.height(), self.mode)?;
+        let mut view = Self::view(
+            book,
+            checkpoint,
+            previous_commitment,
+            self.height(),
+            self.mode,
+        )?;
         // Expose only fills from this exact replay, never a second file read.
         view.transfer_events_v1 = self
             .events
@@ -1263,26 +1269,28 @@ impl State {
         let end = self.height();
         let mut previous = None;
         let mut mismatch = None;
-        let (book, head) = self.replay_observing(Mode::Rehearsal, |height, book, domain| {
-            // The executor computes the last commitment on the full State below.
-            if height < end {
-                let point = self.prefix_checkpoint(height, book, domain);
-                if point.commitment != pins[height] {
-                    mismatch = Some(height);
-                    return Err("checkpoint mismatch");
+        let (book, head) = self
+            .replay_observing(Mode::Rehearsal, |height, book, domain| {
+                // The executor computes the last commitment on the full State below.
+                if height < end {
+                    let point = self.prefix_checkpoint(height, book, domain);
+                    if point.commitment != pins[height] {
+                        mismatch = Some(height);
+                        return Err("checkpoint mismatch");
+                    }
+                    previous = Some(point.commitment);
                 }
-                previous = Some(point.commitment);
-            }
-            Ok(())
-        })
-        .map_err(|reason| match mismatch {
-            Some(height) => format!("{reason} at {height}"),
-            None => reason.to_owned(),
-        })?;
+                Ok(())
+            })
+            .map_err(|reason| match mismatch {
+                Some(height) => format!("{reason} at {height}"),
+                None => reason.to_owned(),
+            })?;
         if head.commitment != pins[end] {
             return Err(format!("checkpoint mismatch at {end}"));
         }
-        self.status_from_replay(&book, head, previous).map_err(str::to_owned)
+        self.status_from_replay(&book, head, previous)
+            .map_err(str::to_owned)
     }
 
     fn replay_book(&self, expected: Mode) -> Result<(Book, Checkpoint)> {

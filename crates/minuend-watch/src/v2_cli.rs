@@ -73,14 +73,22 @@ pub fn run() -> Result<()> {
         | ("core-result", 13 | 14)
         | ("record-fill", 14)
         | ("reserve-risk" | "reserve-portfolio", 6)
-        | ("status-at" | "status-holds-at", 7) | ("cash-window", 7 | 8) | ("export-tail" | "cash-page", 6) | (
-            "apply" | "replay" | "status" | "status-holds" | "risk" | "portfolio-risk" | "plan-portfolio"
-            | "plan-risk" | "export-history" | "verify-history" | "import-history" | "catch-up-history" | "import-tail",
+        | ("status-at" | "status-holds-at", 7)
+        | ("cash-window", 7 | 8)
+        | ("export-tail" | "cash-page", 6)
+        | (
+            "apply" | "replay" | "status" | "status-holds" | "risk" | "portfolio-risk"
+            | "plan-portfolio" | "plan-risk" | "export-history" | "verify-history"
+            | "import-history" | "catch-up-history" | "import-tail",
             5,
         ) => {
             let catch_up = args[0] == "catch-up-history";
             let import_tail = args[0] == "import-tail";
-            let height: usize = if catch_up || import_tail { 0 } else { args[3].parse()? };
+            let height: usize = if catch_up || import_tail {
+                0
+            } else {
+                args[3].parse()?
+            };
             let bytes = read(File::open(dir.join(format!("{height}.json")))?)?;
             let state: State = serde_json::from_slice(&bytes)?;
             ensure!(
@@ -89,7 +97,11 @@ pub fn run() -> Result<()> {
             );
             if args[0] == "cash-window" {
                 ensure!(mode == Mode::Rehearsal, "rehearsal only");
-                let pages = args.get(7).map(|n| n.parse::<usize>()).transpose()?.unwrap_or(1);
+                let pages = args
+                    .get(7)
+                    .map(|n| n.parse::<usize>())
+                    .transpose()?
+                    .unwrap_or(1);
                 let page = state
                     .cash_windows(&args[4], args[5].parse()?, &args[6], pages)
                     .map_err(err)?;
@@ -98,7 +110,9 @@ pub fn run() -> Result<()> {
             }
             if args[0] == "cash-page" {
                 ensure!(mode == Mode::Rehearsal, "rehearsal only");
-                let page = state.rehearsal_page(&args[4], args[5].parse()?).map_err(err)?;
+                let page = state
+                    .rehearsal_page(&args[4], args[5].parse()?)
+                    .map_err(err)?;
                 println!("{}", serde_json::to_string(&page)?);
                 return Ok(());
             }
@@ -119,26 +133,41 @@ pub fn run() -> Result<()> {
                 std::io::stdout().write_all(&data)?;
                 return Ok(());
             }
-            if catch_up || import_tail || matches!(args[0].as_str(), "verify-history" | "import-history") {
-                ensure!(mode == Mode::Rehearsal && height == 0, "requires rehearsal genesis");
+            if catch_up
+                || import_tail
+                || matches!(args[0].as_str(), "verify-history" | "import-history")
+            {
+                ensure!(
+                    mode == Mode::Rehearsal && height == 0,
+                    "requires rehearsal genesis"
+                );
                 let pins: Vec<String> = serde_json::from_slice(&read(File::open(&args[4])?)?)?;
                 let history: History = if import_tail {
                     let start: usize = args[3].parse()?;
                     ensure!(start < pins.len(), "missing start commitment");
                     let tail: History = serde_json::from_slice(&read(std::io::stdin())?)?;
                     ensure!(tail.domain == TAIL, "wrong rehearsal tail domain");
-                    ensure!(tail.events.len() == pins.len() - start - 1, "wrong tail length");
+                    ensure!(
+                        tail.events.len() == pins.len() - start - 1,
+                        "wrong tail length"
+                    );
                     let prefix: State = serde_json::from_slice(&read(File::open(
                         dir.join(format!("{start}.json")),
                     )?)?)?;
                     ensure!(prefix.height() == start, "wrong prefix height");
                     let mut events = prefix.rehearsal_events(&pins[start]).map_err(err)?.to_vec();
                     events.extend(tail.events);
-                    History { domain: HISTORY.into(), events }
+                    History {
+                        domain: HISTORY.into(),
+                        events,
+                    }
                 } else if catch_up {
                     // Only the independently supplied pins choose a target. If present,
                     // validate our entire prefix without opening the source at all.
-                    let target = pins.len().checked_sub(1).ok_or_else(|| anyhow!("missing pins"))?;
+                    let target = pins
+                        .len()
+                        .checked_sub(1)
+                        .ok_or_else(|| anyhow!("missing pins"))?;
                     let name = format!("{target}.json");
                     let mut path = dir.join(&name);
                     if !path.try_exists()? {
@@ -154,13 +183,19 @@ pub fn run() -> Result<()> {
                     );
                     History {
                         domain: HISTORY.into(),
-                        events: snapshot.rehearsal_events(&pins[target]).map_err(err)?.to_vec(),
+                        events: snapshot
+                            .rehearsal_events(&pins[target])
+                            .map_err(err)?
+                            .to_vec(),
                     }
                 } else {
                     serde_json::from_slice(&read(std::io::stdin())?)?
                 };
                 ensure!(history.domain == HISTORY, "wrong history domain");
-                ensure!(pins.len() == history.events.len() + 1, "wrong checkpoint count");
+                ensure!(
+                    pins.len() == history.events.len() + 1,
+                    "wrong checkpoint count"
+                );
                 if args[0] == "verify-history" {
                     let view = state
                         .verify_rehearsal_history(history.events, &pins)
@@ -177,7 +212,11 @@ pub fn run() -> Result<()> {
                     let (next, head) =
                         minuend_exec::v2::execute(cursor, mode, &pins[i], Some(event.clone()))
                             .map_err(err)?;
-                    ensure!(head.commitment == pins[i + 1], "checkpoint mismatch at {}", i + 1);
+                    ensure!(
+                        head.commitment == pins[i + 1],
+                        "checkpoint mismatch at {}",
+                        i + 1
+                    );
                     if importing {
                         let path = dir.join(format!("{}.json", i + 1));
                         let data = serde_json::to_vec(&next)?;
@@ -248,7 +287,10 @@ pub fn run() -> Result<()> {
                     Some(event),
                 )
                 .map_err(err)?;
-                ensure!(checkpoint.commitment == args[5], "reservation result mismatch");
+                ensure!(
+                    checkpoint.commitment == args[5],
+                    "reservation result mismatch"
+                );
                 publish(&dir, next.height(), &next)?;
                 println!("{}", serde_json::to_string(&checkpoint)?);
                 return Ok(());
@@ -268,7 +310,13 @@ pub fn run() -> Result<()> {
             }
             if matches!(args[0].as_str(), "status-at" | "status-holds-at") {
                 let view = state
-                    .status_at_detail(mode, &args[4], args[5].parse()?, &args[6], args[0] == "status-holds-at")
+                    .status_at_detail(
+                        mode,
+                        &args[4],
+                        args[5].parse()?,
+                        &args[6],
+                        args[0] == "status-holds-at",
+                    )
                     .map_err(err)?;
                 println!("{}", serde_json::to_string(&view)?);
                 return Ok(());
@@ -335,7 +383,9 @@ pub fn run() -> Result<()> {
                         id: args[5].clone(),
                         request: args[6].clone(),
                         block,
-                        outcome: serde_json::from_value(serde_json::Value::String(args[8].clone()))?,
+                        outcome: serde_json::from_value(serde_json::Value::String(
+                            args[8].clone(),
+                        ))?,
                         accepted: args[9].clone().try_into().map_err(err)?,
                         fee: args[10].clone().try_into().map_err(err)?,
                         core: serde_json::from_value(serde_json::json!({
@@ -350,7 +400,10 @@ pub fn run() -> Result<()> {
                     ensure!(block.to_string() == args[5], "expected canonical block");
                     let permit: minuend_state::v2::Permit =
                         serde_json::from_slice(&read(std::io::stdin())?)?;
-                    ensure!(permit.action == minuend_state::v2::Action::ToWallet, "expected to_wallet permit");
+                    ensure!(
+                        permit.action == minuend_state::v2::Action::ToWallet,
+                        "expected to_wallet permit"
+                    );
                     Some(Event::Reserve {
                         permit,
                         amount: args[6].clone().try_into().map_err(err)?,
@@ -394,7 +447,10 @@ pub fn run() -> Result<()> {
                 }
                 "split-portfolio" => {
                     ensure!(mode == Mode::Rehearsal, "rehearsal only");
-                    ensure!(args[6] == "--nonce-invalidated", "confirm simulated invalidation");
+                    ensure!(
+                        args[6] == "--nonce-invalidated",
+                        "confirm simulated invalidation"
+                    );
                     // Decode the original receipt and child permits without inferring
                     // authorizations or amounts from the parent reservation.
                     #[derive(serde::Deserialize)]
@@ -417,7 +473,10 @@ pub fn run() -> Result<()> {
                 }
                 "cancel-unsent" => {
                     ensure!(mode == Mode::Rehearsal, "rehearsal only");
-                    ensure!(args[6] == "--nonce-invalidated", "confirm simulated invalidation");
+                    ensure!(
+                        args[6] == "--nonce-invalidated",
+                        "confirm simulated invalidation"
+                    );
                     Some(Event::CancelUnsent {
                         id: args[5].clone(),
                         receipt: serde_json::from_slice(&read(std::io::stdin())?)?,
